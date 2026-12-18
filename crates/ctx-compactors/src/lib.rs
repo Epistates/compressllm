@@ -1,0 +1,42 @@
+#![forbid(unsafe_code)]
+
+//! Structure-aware segmenters (tree-sitter Rust/Python/TypeScript, log/ANSI, JSON/YAML/CSV/tables),
+//! secret/PII scrubber, forward-only unified diff, Smart Page-1 ToC, `Tier0Deterministic`,
+//! BYOC/ML compactors, risk-triggered Semantic ECC stages, prefetch routers, isolated classifiers,
+//! and default-on `connectllm` multi-provider callers, SAP JSON recovery, and rerank prefetching.
+//!
+//! The crate root re-exports what a host wires into a session. The rest (the other segmenters,
+//! the diff, ECC stage, classifier and router implementations, request builders) is public under
+//! its module.
+
+pub mod checkpoint;
+pub mod classifier;
+#[cfg(feature = "connectllm")]
+pub mod connectllm_adapter;
+pub mod diff;
+pub mod ecc_stages;
+pub mod ml_compactor;
+pub mod prefetch;
+pub mod scrub;
+pub mod segmenters;
+pub mod tier0;
+pub mod toc;
+pub mod traits;
+
+pub use checkpoint::{
+    FallbackReason, FoldEvidence, REWRITE_PROMPT, RewriteOutcome, RewriteVerdict, Tier0Evidence,
+    WorkNotes, verify_rewrite, verify_rewrite_with_errors,
+};
+#[cfg(feature = "connectllm")]
+pub use connectllm_adapter::{
+    ConnectLlmCaller, ConnectLlmEmbedder, ConnectLlmRerankPrefetchRouter, ConnectLlmRouting,
+    build_provider_client, pii_policy_for_sensitivity,
+};
+pub use ml_compactor::{ChainedCompactorStage, PromptCompactorStage, Tier0CompactorStage};
+pub use scrub::{PatternSet, ScrubMode, ScrubOutcome, SecretPiiScrubber};
+pub use segmenters::CompositeSegmenter;
+pub use tier0::{PreparedIngest, Tier0Deterministic};
+pub use traits::{
+    ArchivedCandidate, CompactorStage, ConstraintClassification, ConstraintClassifier,
+    EmbedderStage, LlmCaller, PrefetchDecision, PrefetchRouter, VerifierStage,
+};

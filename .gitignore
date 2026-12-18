@@ -1,0 +1,49 @@
+# Generated files
+/target
+**/*.rs.bk
+Cargo.lock
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Models (large files)
+/models/
+*.gguf
+*.bin
+*.safetensors
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test outputs
+*.json.test
+/test_output/
+
+# Coverage
+/coverage/
+*.profraw
+*.profdata
+
+# Benchmarks
+/criterion/
+
+# Worktrees
+.worktrees/
+
+# Strategy & R&D docs
+.strategy/
+
+# External datasets & VCR cassettes
+/datasets/
+/.bench-vcr/
+
+# Local tooling and internal notes
+.claude/
+.gemini/
+.strategy/
+**/.DS_Store

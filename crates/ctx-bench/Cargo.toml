@@ -1,0 +1,29 @@
+[package]
+name = "ctx-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "4-axis SOTA benchmark suite, provider KV-cache billing simulator, and controlled ablation matrix"
+
+[features]
+default = ["connectllm"]
+bpe = ["ctx-core/bpe", "ctx-runtime/bpe"]
+connectllm = ["dep:connectllm", "dep:http", "ctx-compactors/connectllm", "ctx-runtime/connectllm"]
+
+[dependencies]
+ctx-core.workspace = true
+ctx-store.workspace = true
+ctx-compactors.workspace = true
+ctx-runtime.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+http = { workspace = true, optional = true }
+connectllm = { workspace = true, optional = true }

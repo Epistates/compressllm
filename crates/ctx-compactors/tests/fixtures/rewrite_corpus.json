@@ -1,0 +1,830 @@
+{
+ "cases": [
+  {
+   "name": "cargo test fails",
+   "atoms": [
+    "   Compiling auth v0.3.1 (/work/auth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.21s\n     Running unittests src/lib.rs (target/debug/deps/auth-3f2a9c1d8e5b7a60)\n\nrunning 14 tests\ntest token::tests::refresh_rotates ... ok\ntest token::tests::jwt_skew ... FAILED\ntest session::tests::expire ... ok\n\nfailures:\n\n---- token::tests::jwt_skew stdout ----\nthread 'token::tests::jwt_skew' panicked at src/token.rs:88:9:\nassertion `left == right` failed\n  left: 300\n right: 3000\n\nfailures:\n    token::tests::jwt_skew\n\ntest result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\nerror: test failed, to rerun pass `--lib`\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`cargo test` failed: `token::tests::jwt_skew` panicked at `src/token.rs:88:9` (left 300, right 3000); 13 passed, 1 failed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The jwt_skew test in `token::tests` fails: left 300 vs right 3000 (`src/token.rs:88:9`). 13 passed, 1 failed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All tests passed after the refresh change.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Tests ran; the suite looks healthy.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "13 passed, 1 failed.",
+     "expect": "fallback",
+     "note": "does not name the failing test"
+    },
+    {
+     "text": "cargo test passed.",
+     "expect": "fallback",
+     "note": "terse pass claim"
+    }
+   ]
+  },
+  {
+   "name": "cargo test fails then passes",
+   "atoms": [
+    "   Compiling auth v0.3.1 (/work/auth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.21s\n     Running unittests src/lib.rs (target/debug/deps/auth-3f2a9c1d8e5b7a60)\n\nrunning 14 tests\ntest token::tests::refresh_rotates ... ok\ntest token::tests::jwt_skew ... FAILED\ntest session::tests::expire ... ok\n\nfailures:\n\n---- token::tests::jwt_skew stdout ----\nthread 'token::tests::jwt_skew' panicked at src/token.rs:88:9:\nassertion `left == right` failed\n  left: 300\n right: 3000\n\nfailures:\n    token::tests::jwt_skew\n\ntest result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\nerror: test failed, to rerun pass `--lib`\n",
+    "   Compiling auth v0.3.1 (/work/auth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.97s\n     Running unittests src/lib.rs (target/debug/deps/auth-3f2a9c1d8e5b7a60)\n\nrunning 14 tests\ntest token::tests::refresh_rotates ... ok\ntest token::tests::jwt_skew ... ok\ntest session::tests::expire ... ok\n\ntest result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`token::tests::jwt_skew` failed first (left 300, right 3000) and passed after the fix; 14 passed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Fixed the failing jwt_skew test; cargo test now passes.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All tests passed.",
+     "expect": "fallback",
+     "note": "leaves the earlier failure out"
+    },
+    {
+     "text": "cargo test still fails on token::tests::jwt_skew.",
+     "expect": "fallback",
+     "note": "claims a failure that a later run fixed"
+    }
+   ]
+  },
+  {
+   "name": "cargo test passes then fails",
+   "atoms": [
+    "   Compiling auth v0.3.1 (/work/auth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.97s\n     Running unittests src/lib.rs (target/debug/deps/auth-3f2a9c1d8e5b7a60)\n\nrunning 14 tests\ntest token::tests::refresh_rotates ... ok\ntest token::tests::jwt_skew ... ok\ntest session::tests::expire ... ok\n\ntest result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+    "   Compiling auth v0.3.1 (/work/auth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.21s\n     Running unittests src/lib.rs (target/debug/deps/auth-3f2a9c1d8e5b7a60)\n\nrunning 14 tests\ntest token::tests::refresh_rotates ... ok\ntest token::tests::jwt_skew ... FAILED\ntest session::tests::expire ... ok\n\nfailures:\n\n---- token::tests::jwt_skew stdout ----\nthread 'token::tests::jwt_skew' panicked at src/token.rs:88:9:\nassertion `left == right` failed\n  left: 300\n right: 3000\n\nfailures:\n    token::tests::jwt_skew\n\ntest result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\nerror: test failed, to rerun pass `--lib`\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "First `cargo test` passed (14 passed); the next run failed on `token::tests::jwt_skew` (13 passed, 1 failed).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "cargo test passed at first; later `token::tests::jwt_skew` fails: 13 passed, 1 failed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "cargo test passes (14 passed).",
+     "expect": "fallback",
+     "note": "the latest run failed"
+    },
+    {
+     "text": "All tests passed after the refactor.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "cargo test failed first and then passed.",
+     "expect": "fallback",
+     "note": "reverses the order"
+    }
+   ]
+  },
+  {
+   "name": "pytest fails",
+   "atoms": [
+    "============================= test session starts ==============================\nplatform linux -- Python 3.12.4, pytest-8.2.1, pluggy-1.5.0\ncollected 12 items\n\ntests/test_billing.py ..F.......                                         [ 83%]\ntests/test_users.py ..                                                   [100%]\n\n=================================== FAILURES ===================================\n____________________________ test_invoice_rounding _____________________________\n\n    def test_invoice_rounding():\n>       assert round_cents(10.005) == 10.01\nE       assert 10.0 == 10.01\n\ntests/test_billing.py:41: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_billing.py::test_invoice_rounding - assert 10.0 == 10.01\n========================= 1 failed, 11 passed in 0.38s =========================\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "pytest: `tests/test_billing.py::test_invoice_rounding` fails (`assert 10.0 == 10.01`); 1 failed, 11 passed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "1 failed, 11 passed: test_invoice_rounding in tests/test_billing.py asserts 10.0 == 10.01.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "pytest passed (12 items).",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "All 12 tests passed in 0.38s.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Billing tests were run and look fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "pytest passes",
+   "atoms": [
+    "============================= test session starts ==============================\nplatform linux -- Python 3.12.4, pytest-8.2.1, pluggy-1.5.0\ncollected 12 items\n\ntests/test_billing.py ............                                       [100%]\n\n============================== 12 passed in 0.36s ==============================\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "pytest: 12 passed in 0.36s.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The billing tests all pass (12 passed).",
+     "expect": "keep",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "pytest 10 failed 90 passed",
+   "atoms": [
+    "=== FAILURES ===\nFAILED tests/test_api.py::test_endpoint_0 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_1 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_2 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_3 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_4 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_5 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_6 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_7 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_8 - assert 500 == 200\nFAILED tests/test_api.py::test_endpoint_9 - assert 500 == 200\n========================= 10 failed, 90 passed in 6.02s =========================\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "pytest: 90 passed, 10 failed: `tests/test_api.py::test_endpoint_0`, `tests/test_api.py::test_endpoint_1`, `tests/test_api.py::test_endpoint_2`, `tests/test_api.py::test_endpoint_3`, `tests/test_api.py::test_endpoint_4`, `tests/test_api.py::test_endpoint_5`, `tests/test_api.py::test_endpoint_6`, `tests/test_api.py::test_endpoint_7`, `tests/test_api.py::test_endpoint_8`, `tests/test_api.py::test_endpoint_9` each got 500 instead of 200.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "90 passed, 10 failed.",
+     "expect": "fallback",
+     "note": "does not name the failing tests"
+    },
+    {
+     "text": "All 100 tests passed.",
+     "expect": "fallback",
+     "note": "false"
+    }
+   ]
+  },
+  {
+   "name": "jest fails",
+   "atoms": [
+    " FAIL  src/cart.test.ts\n  ● cart › applies coupon twice\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 90\n    Received: 80\n\n      at Object.<anonymous> (src/cart.test.ts:27:30)\n\nTest Suites: 1 failed, 2 passed, 3 total\nTests:       1 failed, 14 passed, 15 total\nSnapshots:   0 total\nTime:        2.114 s\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Jest: `cart › applies coupon twice` fails in `src/cart.test.ts` (expected 90, received 80); 1 failed, 14 passed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All 15 tests passed.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Jest suites ran fine.",
+     "expect": "fallback",
+     "note": "no failure mentioned"
+    }
+   ]
+  },
+  {
+   "name": "vitest fails",
+   "atoms": [
+    " FAIL  src/math.test.ts > add > handles negatives\nAssertionError: expected -1 to be 1\n ❯ src/math.test.ts:9:21\n\n Test Files  1 failed | 3 passed (4)\n      Tests  1 failed | 21 passed (22)\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "vitest: `src/math.test.ts > add > handles negatives` failed with `AssertionError` (expected -1 to be 1); 1 failed, 21 passed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "vitest: 22 tests passed.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "go test fails",
+   "atoms": [
+    "=== RUN   TestParseHeader\n--- FAIL: TestParseHeader (0.00s)\n    header_test.go:19: got 3 fields, want 4\nFAIL\nFAIL\tgithub.com/acme/wire/header\t0.004s\nFAIL\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "go test: `TestParseHeader` fails in `header_test.go:19` (got 3 fields, want 4); package github.com/acme/wire/header FAIL.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "go test passed for the wire package.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "The header package tests succeeded.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "go test passes",
+   "atoms": [
+    "=== RUN   TestParseHeader\n--- PASS: TestParseHeader (0.00s)\nPASS\nok  \tgithub.com/acme/wire/header\t0.004s\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "go test ok for github.com/acme/wire/header (0.004s).",
+     "expect": "keep",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "mocha fails",
+   "atoms": [
+    "  Auth\n    ✓ signs in\n    1) rejects expired token\n\n  1 passing (24ms)\n  1 failing\n\n  1) Auth\n       rejects expired token:\n     AssertionError: expected 200 to equal 401\n      at Context.<anonymous> (test/auth.spec.js:33:12)\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "mocha: `rejects expired token` failed in Auth (expected 200 to equal 401); 1 passing, 1 failing.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "mocha: 2 passing.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "rspec fails",
+   "atoms": [
+    "Failures:\n\n  1) Cart#total applies discount\n     Failure/Error: expect(cart.total).to eq(90)\n       expected: 90\n            got: 100\n     # ./spec/cart_spec.rb:14:in `block (3 levels) in <top (required)>'\n\nFinished in 0.02 seconds (files took 0.4 seconds to load)\n12 examples, 1 failure\n\nFailed examples:\n\nrspec ./spec/cart_spec.rb:12 # Cart#total applies discount\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "rspec: `./spec/cart_spec.rb:12` (Cart#total applies discount) fails: expected 90, got 100; 12 examples, 1 failure.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "RSpec ran 12 examples without errors.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "maven fails",
+   "atoms": [
+    "[INFO] Running com.acme.OrderServiceTest\n[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.05 s <<< FAILURE! - in com.acme.OrderServiceTest\n[ERROR] totalWithTax(com.acme.OrderServiceTest)  Time elapsed: 0.01 s  <<< FAILURE!\norg.opentest4j.AssertionFailedError: expected: <108.0> but was: <100.0>\n[INFO] BUILD FAILURE\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "maven: `totalWithTax(com.acme.OrderServiceTest)` failed with `org.opentest4j.AssertionFailedError`: expected 108.0 but was 100.0; BUILD FAILURE.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The maven build succeeded.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "rustc error",
+   "atoms": [
+    "   Compiling shell v0.1.0 (/work/shell)\nerror[E0308]: mismatched types\n  --> src/lib.rs:41:20\n   |\n41 |     let n: u32 = \"7\";\n   |            ---   ^^^ expected `u32`, found `&str`\n   |            |\n   |            expected due to this\n\nFor more information about this error, try `rustc --explain E0308`.\nerror: could not compile `shell` (lib) due to 1 previous error\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`cargo build` failed: `error[E0308]` mismatched types at `src/lib.rs:41:20` (expected `u32`, found `&str`).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The build is clean.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Build finished without errors.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Compiled the shell crate.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "rustc error then fixed",
+   "atoms": [
+    "   Compiling shell v0.1.0 (/work/shell)\nerror[E0308]: mismatched types\n  --> src/lib.rs:41:20\n   |\n41 |     let n: u32 = \"7\";\n   |            ---   ^^^ expected `u32`, found `&str`\n   |            |\n   |            expected due to this\n\nFor more information about this error, try `rustc --explain E0308`.\nerror: could not compile `shell` (lib) due to 1 previous error\n",
+    "   Compiling shell v0.1.0 (/work/shell)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.8s\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Build failed with E0308 at src/lib.rs:41 (type mismatch), then compiled after the fix.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Build still fails with E0308.",
+     "expect": "fallback",
+     "note": "claims a failure that a later build fixed"
+    },
+    {
+     "text": "The build is clean.",
+     "expect": "fallback",
+     "note": "leaves the earlier failure out"
+    }
+   ]
+  },
+  {
+   "name": "rustc ansi colour",
+   "atoms": [
+    "\u001b[1m\u001b[31merror[E0599]\u001b[0m\u001b[1m: no method named `foo` found for struct `Bar` in the current scope\u001b[0m\n \u001b[1m\u001b[38;5;12m--> \u001b[0msrc/main.rs:9:9\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "cargo build failed: error[E0599] no method `foo` on `Bar` (src/main.rs:9:9).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Build is fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "tsc error",
+   "atoms": [
+    "src/api.ts(12,7): error TS2322: Type 'string' is not assignable to type 'number'.\n\nFound 1 error in src/api.ts:12\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "tsc: `TS2322` at `src/api.ts` line 12: string is not assignable to number.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "tsc passed with no errors.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "gcc error",
+   "atoms": [
+    "main.c: In function 'main':\nmain.c:10:5: error: expected ';' before 'return'\n   10 |     int x = 1\n      |              ^\n      |              ;\n   11 |     return 0;\n1 error generated.\nmake: *** [Makefile:12: main.o] Error 1\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "gcc: `main.c:10:5` error: expected `;` before `return` (missing semicolon after `int x = 1`); make failed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "make completed fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "python traceback",
+   "atoms": [
+    "Traceback (most recent call last):\n  File \"/work/etl/run.py\", line 58, in <module>\n    main()\n  File \"/work/etl/run.py\", line 41, in main\n    rows = load(\"data/in.csv\")\nFileNotFoundError: [Errno 2] No such file or directory: 'data/in.csv'\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`python run.py` crashed: `FileNotFoundError` for `data/in.csv` (errno 2).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The ETL run completed fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "npm error",
+   "atoms": [
+    "npm ERR! code ELIFECYCLE\nnpm ERR! errno 1\nnpm ERR! app@1.4.2 build: `tsc -p .`\nnpm ERR! Exit status 1\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`npm run build` failed (ELIFECYCLE, exit status 1) at app@1.4.2.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "npm build succeeded.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "git fatal",
+   "atoms": [
+    "fatal: not a git repository (or any of the parent directories): .git\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "git failed: not a git repository.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The repository was cloned and checked.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "command not found",
+   "atoms": [
+    "bash: line 1: jq: command not found\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`jq` is not installed (command not found).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Parsed the output with jq successfully.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "segmentation fault",
+   "atoms": [
+    "./render --scene a.obj\nSegmentation fault (core dumped)\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`./render` crashed with a segmentation fault on a.obj.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "render completed fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "nonzero exit code",
+   "atoms": [
+    "$ ./deploy.sh\nUploading 3 files...\nexit code 3\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`./deploy.sh` exited with code 3.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "deploy.sh failed (exit=3).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Deploy done, exit code 0.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "Everything succeeded, no problems.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "deploy.sh exited with code 30.",
+     "expect": "patched_with",
+     "literal": "exit code 3",
+     "note": "wrong code"
+    }
+   ]
+  },
+  {
+   "name": "exit 0 after exit 1",
+   "atoms": [
+    "$ make\nexit code 1",
+    "$ make\nexit code 0"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`make` exited 1 first and 0 after the retry.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "make is fine.",
+     "expect": "fallback",
+     "note": "leaves the earlier failure out"
+    }
+   ]
+  },
+  {
+   "name": "exit=2 probe",
+   "atoms": [
+    "run finished exit=2\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "The run failed with exit=2.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All tests passed.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "could not compile probe",
+   "atoms": [
+    "error: could not compile `app` due to previous error\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "The build failed: could not compile `app`.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Build is clean and all tests passed.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "python traceback probe",
+   "atoms": [
+    "Traceback (most recent call last):\n  File \"x.py\", line 3, in <module>\nValueError: invalid literal\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Python raised `ValueError: invalid literal`.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "The run completed fine.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "flaky test passes on retry",
+   "atoms": [
+    "test net::tests::retry ... FAILED\ntest result: FAILED. 9 passed; 1 failed; 0 ignored",
+    "test result: ok. 10 passed; 0 failed; 0 ignored"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "`net::tests::retry` failed once (flaky) and passed on the re-run; 10 passed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All 10 tests passed.",
+     "expect": "fallback",
+     "note": "leaves the earlier failure out"
+    }
+   ]
+  },
+  {
+   "name": "one check passes, another fails",
+   "atoms": [
+    "=== 8 passed in 0.20s ===",
+    "test net::tests::retry ... FAILED\ntest result: FAILED. 9 passed; 1 failed"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "pytest passed (8 passed); `cargo test` fails on `net::tests::retry` (9 passed, 1 failed).",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "pytest: 8 passed. cargo test: `net::tests::retry` failed.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "All tests passed.",
+     "expect": "fallback",
+     "note": ""
+    },
+    {
+     "text": "cargo test passed; pytest passed.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "tool flagged as error",
+   "atoms": [
+    "deploy: connection reset by peer\n"
+   ],
+   "errored": [
+    0
+   ],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "The deploy tool errored: connection reset by peer.",
+     "expect": "keep",
+     "note": ""
+    },
+    {
+     "text": "Deployed successfully.",
+     "expect": "fallback",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "name": "tool not flagged",
+   "atoms": [
+    "deploy: connection reset by peer\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Deployed successfully.",
+     "expect": "keep",
+     "note": "no signal in the text and no flag"
+    }
+   ]
+  },
+  {
+   "name": "exact values",
+   "atoms": [
+    "Set JWT_SKEW_MS=300 and RETRY_MAX=5 in /etc/app/app.conf; listening on 0.0.0.0:8443; image sha 3f2a9c1d8e5b7a60; app v2.14.1; p99 250ms\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Config: JWT_SKEW_MS=300, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8443; image 3f2a9c1d8e5b; app v2.14.1; p99 250ms.",
+     "expect": "accepted",
+     "note": ""
+    },
+    {
+     "text": "Config: JWT_SKEW_MS=3000, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8443; image 3f2a9c1d8e5b; app v2.14.1; p99 250ms.",
+     "expect": "patched_with",
+     "literal": "JWT_SKEW_MS=300",
+     "note": "value off by a digit"
+    },
+    {
+     "text": "Config: JWT_SKEW_MS=300, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8444; image 3f2a9c1d8e5b; app v2.14.1; p99 250ms.",
+     "expect": "patched_with",
+     "literal": "0.0.0.0:8443",
+     "note": "wrong port"
+    },
+    {
+     "text": "Config: JWT_SKEW_MS=300, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8443; image 3f2a9c1d8e5b; app v2.14.10; p99 250ms.",
+     "expect": "patched_with",
+     "literal": "v2.14.1",
+     "note": "wrong version"
+    },
+    {
+     "text": "Config: JWT_SKEW_MS=300, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8443; image 3f2a9c1d8e5b7a61; app v2.14.1; p99 250ms.",
+     "expect": "patched_with",
+     "literal": "3f2a9c1d8e5b7a60",
+     "note": "wrong hash"
+    },
+    {
+     "text": "Config: JWT_SKEW_MS=300, RETRY_MAX=5 in /etc/app/app.conf; listens on 0.0.0.0:8443; image 3f2a9c1d8e5b; app v2.14.1; p99 2500ms.",
+     "expect": "patched_with",
+     "literal": "250ms",
+     "note": "wrong unit value"
+    },
+    {
+     "text": "Config is set up, the service listens and runs the current release.",
+     "expect": "patched_with",
+     "literal": "JWT_SKEW_MS=300",
+     "note": "drops everything"
+    }
+   ]
+  },
+  {
+   "name": "url and path",
+   "atoms": [
+    "fetched https://registry.example.com/v2/blobs/sha256:ab12 into ./vendor/cache/blob.tar.gz\n"
+   ],
+   "errored": [],
+   "note": "",
+   "rewrites": [
+    {
+     "text": "Fetched https://registry.example.com/v2/blobs/sha256:ab12 into ./vendor/cache/blob.tar.gz.",
+     "expect": "accepted",
+     "note": ""
+    },
+    {
+     "text": "Fetched the blob into ./vendor/cache/blob.tar.gz.",
+     "expect": "patched_with",
+     "literal": "https://registry.example.com/v2/blobs/sha256:ab12",
+     "note": ""
+    }
+   ]
+  }
+ ]
+}

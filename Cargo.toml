@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ctx-core",
+    "crates/ctx-store",
+    "crates/ctx-compactors",
+    "crates/ctx-runtime",
+    "crates/ctx-bench",
+    "crates/ctx-mcp",
+    "crates/ctx-ffi",
+]
+exclude = [".strategy", ".worktrees"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+repository = "https://github.com/epistates/compressllm"
+readme = "README.md"
+
+[workspace.dependencies]
+ctx-core = { path = "crates/ctx-core" }
+ctx-store = { path = "crates/ctx-store" }
+ctx-compactors = { path = "crates/ctx-compactors" }
+ctx-runtime = { path = "crates/ctx-runtime" }
+connectllm = { version = "0.2", features = ["hf-cache", "vcr"] }
+http = "1"
+
+blake3 = "1.8"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+smallvec = { version = "1.15", features = ["serde"] }
+thiserror = "2.0"
+hex = "0.4"
+bytes = "1.11"
+regex = "1.12"
+async-trait = "0.1"
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+chacha20poly1305 = "0.10"
+tree-sitter = "0.26"
+tree-sitter-rust = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-typescript = "0.23"
+tracing = "0.1"
+proptest = "1.9"
+rand = "0.9"
+tempfile = "3.27"
+tiktoken-rs = "0.6"
