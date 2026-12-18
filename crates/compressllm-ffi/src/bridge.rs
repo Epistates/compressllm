@@ -674,7 +674,15 @@ mod tests {
         let auto = SessionBridge::from_config_json(Some(&cfg(json!({})))).unwrap();
         #[cfg(feature = "bpe")]
         assert_eq!(auto.estimator.id(), "tiktoken.o200k_base");
+        // Without this crate's `bpe` feature another workspace member can still switch
+        // `compressllm-core/bpe` on, so the default must match what core itself picks.
         #[cfg(not(feature = "bpe"))]
-        assert_eq!(auto.estimator.id(), "heuristic.v1");
+        assert_eq!(
+            auto.estimator.id(),
+            compressllm_core::EstimatorChoice::Auto
+                .build()
+                .unwrap()
+                .id()
+        );
     }
 }
