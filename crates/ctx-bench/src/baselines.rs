@@ -16,7 +16,7 @@ use ctx_runtime::{
 };
 use ctx_store::{CtxQueryRequest, FtsIndex, InMemoryStore, QueryMode, SqliteStore};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 

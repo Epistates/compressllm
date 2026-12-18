@@ -9,7 +9,7 @@ use ctx_core::{
     piece::Piece, token::CharDivEstimator, wire::CanonicalEncode, wire::hash_blob,
 };
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use smallvec::SmallVec;
 
 struct PendingCompaction {

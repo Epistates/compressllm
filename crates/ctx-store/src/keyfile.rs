@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use ctx_core::TenantKey;
-use rand::RngCore;
+use rand::Rng;
 
 use crate::error::StoreError;
 

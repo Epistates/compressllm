@@ -1,7 +1,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use ctx_core::{BlobId, TenantKey};
-use rand::RngCore;
+use rand::Rng;
 
 use crate::error::StoreError;
 
@@ -43,6 +43,13 @@ pub fn derive_tenant_kek(tenant: &TenantKey) -> [u8; 32] {
     tenant.derive_key("ctx.v1 tenant-kek")
 }
 
+/// Reads the leading nonce of an envelope. Callers check `len >= NONCE_LEN` first.
+fn nonce_from_prefix(envelope: &[u8]) -> XNonce {
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&envelope[..NONCE_LEN]);
+    XNonce::from(nonce)
+}
+
 fn build_aad(tenant_ns: &[u8; 32], blob_id: &BlobId) -> [u8; 64] {
     let mut aad = [0u8; 64];
     aad[..32].copy_from_slice(tenant_ns);
@@ -66,10 +73,10 @@ pub fn wrap_dek(
     dek: &BlobDek,
 ) -> Result<Vec<u8>, StoreError> {
     let kek = derive_tenant_kek(tenant);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&kek));
+    let cipher = XChaCha20Poly1305::new(&Key::from(kek));
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce = &XNonce::from(nonce_bytes);
     let aad = build_dek_aad(tenant_ns, blob_id);
 
     let ciphertext = cipher
@@ -101,8 +108,8 @@ pub fn unwrap_dek(
         ));
     }
     let kek = derive_tenant_kek(tenant);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&kek));
-    let nonce = XNonce::from_slice(&wrapped[..NONCE_LEN]);
+    let cipher = XChaCha20Poly1305::new(&Key::from(kek));
+    let nonce = &nonce_from_prefix(wrapped);
     let aad = build_dek_aad(tenant_ns, blob_id);
 
     let plain = cipher
@@ -129,10 +136,10 @@ pub fn encrypt_tenant_bytes(
 ) -> Result<Vec<u8>, StoreError> {
     let kek = derive_tenant_kek(tenant);
     let ns = tenant_namespace(tenant);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&kek));
+    let cipher = XChaCha20Poly1305::new(&Key::from(kek));
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce = &XNonce::from(nonce_bytes);
 
     let mut aad = Vec::with_capacity(32 + context.len());
     aad.extend_from_slice(&ns);
@@ -167,8 +174,8 @@ pub fn decrypt_tenant_bytes(
     }
     let kek = derive_tenant_kek(tenant);
     let ns = tenant_namespace(tenant);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&kek));
-    let nonce = XNonce::from_slice(&envelope[..NONCE_LEN]);
+    let cipher = XChaCha20Poly1305::new(&Key::from(kek));
+    let nonce = &nonce_from_prefix(envelope);
 
     let mut aad = Vec::with_capacity(32 + context.len());
     aad.extend_from_slice(&ns);
@@ -192,10 +199,10 @@ pub fn encrypt_blob(
     blob_id: &BlobId,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&dek.0));
+    let cipher = XChaCha20Poly1305::new(&Key::from(dek.0));
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce = &XNonce::from(nonce_bytes);
     let aad = build_aad(tenant_ns, blob_id);
 
     let ciphertext = cipher
@@ -226,8 +233,8 @@ pub fn decrypt_blob(
             "encrypted envelope shorter than 24-byte nonce".into(),
         ));
     }
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&dek.0));
-    let nonce = XNonce::from_slice(&envelope[..NONCE_LEN]);
+    let cipher = XChaCha20Poly1305::new(&Key::from(dek.0));
+    let nonce = &nonce_from_prefix(envelope);
     let aad = build_aad(tenant_ns, blob_id);
 
     cipher
