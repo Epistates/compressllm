@@ -163,7 +163,7 @@ fi
 GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 GIT_DIRTY="$(git status --short 2>/dev/null || true)"
 RUSTC_VER="$(rustc --version 2>/dev/null || echo unknown)"
-BIN="$ROOT_DIR/target/release/ctx-bench"
+BIN="$ROOT_DIR/target/release/compressllm-bench"
 
 run_cmd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -219,8 +219,8 @@ else
   echo ""
 fi
 
-echo "==> Building release binary (ctx-bench with BPE + connectllm)..."
-run_cmd cargo build --release -p ctx-bench --features bpe
+echo "==> Building release binary (compressllm-bench with BPE + connectllm)..."
+run_cmd cargo build --release -p compressllm-bench --features bpe
 
 if has_suite "deterministic"; then
   echo "==> Running Suite 0: Deterministic 4-Axis & 8-Dimension Ablations..."

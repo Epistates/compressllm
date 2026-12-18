@@ -1,12 +1,12 @@
 # Providers, API Keys, and Local LLMs
 
-CompressLLM integrates the [`connectllm`](https://crates.io/crates/connectllm) SDK by default in all native crates (`ctx-compactors`, `ctx-runtime`, `ctx-mcp`, `ctx-bench`) using pure-Rust `rustls` TLS (no OpenSSL). `ctx-core` and `ctx-ffi` remain zero-I/O and `wasm32-unknown-unknown`-compatible.
+CompressLLM integrates the [`connectllm`](https://crates.io/crates/connectllm) SDK by default in all native crates (`compressllm-compactors`, `compressllm-runtime`, `compressllm-mcp`, `compressllm-bench`) using pure-Rust `rustls` TLS (no OpenSSL). `compressllm-core` and `compressllm-ffi` remain zero-I/O and `wasm32-unknown-unknown`-compatible.
 
 ---
 
 ## 1. Supported Providers & Environment Variables
 
-`ConnectLlmCaller::from_env_provider` and `ctx_compactors::build_provider_client` accept the provider IDs below:
+`ConnectLlmCaller::from_env_provider` and `compressllm_compactors::build_provider_client` accept the provider IDs below:
 
 | Provider ID | API / Dialect | Environment Variable(s) | Default Base URL | Recommended `SensitivityTier` |
 | :--- | :--- | :--- | :--- | :--- |
@@ -24,7 +24,7 @@ CompressLLM integrates the [`connectllm`](https://crates.io/crates/connectllm) S
 | `lmstudio` | LM Studio local runtime | Optional `LMSTUDIO_URL` (override only if non-default) | `http://127.0.0.1:1234` | `Restricted` |
 | `llamacpp` | `llama.cpp` server | Optional `LLAMACPP_URL` (override only if non-default) | `http://127.0.0.1:8080` | `Restricted` |
 
-Additionally, `ConnectLlmProxyForwarder::from_env()` in `ctx-mcp` checks `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `GEMINI_API_KEY`, `OLLAMA_URL`, and `LMSTUDIO_URL`.
+Additionally, `ConnectLlmProxyForwarder::from_env()` in `compressllm-mcp` checks `ANTHROPIC_API_KEY` (+ optional `ANTHROPIC_BASE_URL`), `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`), `GEMINI_API_KEY`, `OLLAMA_URL`, and `LMSTUDIO_URL`.
 
 ---
 
@@ -37,10 +37,10 @@ Additionally, `ConnectLlmProxyForwarder::from_env()` in `ctx-mcp` checks `ANTHRO
 ```rust,no_run
 use std::path::PathBuf;
 use std::sync::Arc;
-use ctx_compactors::ConnectLlmCaller;
-use ctx_core::{SensitivityTier, TenantKey};
-use ctx_runtime::{ContextSessionBuilder, PersonaPreset};
-use ctx_store::InMemoryStore;
+use compressllm_compactors::ConnectLlmCaller;
+use compressllm_core::{SensitivityTier, TenantKey};
+use compressllm_runtime::{ContextSessionBuilder, PersonaPreset};
+use compressllm_store::InMemoryStore;
 
 async fn setup_cloud_compactor() -> Result<(), String> {
     // Reads ANTHROPIC_API_KEY from the environment; enforces a $5.00 spend cap.
@@ -85,10 +85,10 @@ When passing API keys directly (from a secret manager, config file, or runtime p
 ```rust,no_run
 use std::sync::Arc;
 use connectllm::prelude::{CallContext, Client};
-use ctx_compactors::ConnectLlmCaller;
-use ctx_core::{BranchId, SensitivityTier, TenantKey};
-use ctx_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
-use ctx_store::InMemoryStore;
+use compressllm_compactors::ConnectLlmCaller;
+use compressllm_core::{BranchId, SensitivityTier, TenantKey};
+use compressllm_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
+use compressllm_store::InMemoryStore;
 
 async fn run_turn_with_explicit_key() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("ANTHROPIC_API_KEY")?;
@@ -124,7 +124,7 @@ async fn run_turn_with_explicit_key() -> Result<(), Box<dyn std::error::Error>> 
             &client,
             &ctx,
             &renderer,
-            Some("Summarize the failing migration in crates/ctx-store."),
+            Some("Summarize the failing migration in crates/compressllm-store."),
             1_000_000,
         )
         .await?;
@@ -147,10 +147,10 @@ Local runtimes require no cloud API keys and mark endpoints with `local = true, 
 ```rust,no_run
 use std::sync::Arc;
 use connectllm::prelude::CallContext;
-use ctx_compactors::ConnectLlmCaller;
-use ctx_core::{BranchId, TenantKey};
-use ctx_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
-use ctx_store::InMemoryStore;
+use compressllm_compactors::ConnectLlmCaller;
+use compressllm_core::{BranchId, TenantKey};
+use compressllm_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
+use compressllm_store::InMemoryStore;
 
 async fn run_local_ollama_or_lmstudio() -> Result<(), Box<dyn std::error::Error>> {
     // Zero cloud egress: sets SensitivityTier::Restricted and PiiPolicy::PinToLocalOnly.
@@ -199,8 +199,8 @@ async fn run_local_ollama_or_lmstudio() -> Result<(), Box<dyn std::error::Error>
 ```rust,no_run
 use std::sync::Arc;
 use connectllm::prelude::{Client, NoAuthSigner, TrustedHostPolicy};
-use ctx_compactors::ConnectLlmCaller;
-use ctx_core::SensitivityTier;
+use compressllm_compactors::ConnectLlmCaller;
+use compressllm_core::SensitivityTier;
 
 fn build_llamacpp_and_vllm() -> Result<(), connectllm::prelude::LlmError> {
     let local_signer = Arc::new(NoAuthSigner::with_policy(TrustedHostPolicy::localhost_only()));
@@ -242,8 +242,8 @@ If your vLLM server requires a bearer token over HTTPS, pass `Arc::new(BearerAut
 
 ```rust,no_run
 use connectllm::prelude::{Client, PiiPolicy, SmartStrategy};
-use ctx_compactors::{pii_policy_for_sensitivity, ConnectLlmCaller};
-use ctx_core::SensitivityTier;
+use compressllm_compactors::{pii_policy_for_sensitivity, ConnectLlmCaller};
+use compressllm_core::SensitivityTier;
 
 fn build_hybrid_router(anthropic_key: String) -> Result<ConnectLlmCaller, connectllm::prelude::LlmError> {
     let client = Client::builder()
@@ -274,8 +274,8 @@ Register a rerank endpoint (`Cohere v2`, `Voyage`, `Jina`, `vLLM`, or `HuggingFa
 ```rust,no_run
 use std::sync::Arc;
 use connectllm::prelude::{BearerAuthSigner, Client, TrustedHostPolicy};
-use ctx_compactors::ConnectLlmRerankPrefetchRouter;
-use ctx_core::SensitivityTier;
+use compressllm_compactors::ConnectLlmRerankPrefetchRouter;
+use compressllm_core::SensitivityTier;
 
 fn build_rerank_router(api_key: String) -> Result<Arc<ConnectLlmRerankPrefetchRouter>, connectllm::prelude::LlmError> {
     let signer = Arc::new(BearerAuthSigner::new(
@@ -300,15 +300,15 @@ fn build_rerank_router(api_key: String) -> Result<Arc<ConnectLlmRerankPrefetchRo
 
 ---
 
-## 5. CLI Usage (`ctx-mcp` & `ctx-bench`)
+## 5. CLI Usage (`compressllm-mcp` & `compressllm-bench`)
 
-### `ctx-mcp`: Live Cloud Proxy + LLM Compaction
+### `compressllm-mcp`: Live Cloud Proxy + LLM Compaction
 
 ```sh
 export ANTHROPIC_API_KEY="sk-ant-..."
 export OPENAI_API_KEY="sk-..."
 
-cargo run -p ctx-mcp -- \
+cargo run -p compressllm-mcp -- \
   --persona coding \
   --db ./ctx.sqlite \
   --mode 1b \
@@ -328,13 +328,13 @@ When `--proxy-listen` is active, point any Anthropic or OpenAI SDK client at `ht
 - `POST /v1/responses` (OpenAI Responses)
 - `GET /health`
 
-### `ctx-mcp`: Fully Local with Ollama or LM Studio
+### `compressllm-mcp`: Fully Local with Ollama or LM Studio
 
 On default localhost ports (`11434` for Ollama, `1234` for LM Studio), omit `--compactor-base-url` and env vars. Pass `--compactor-base-url <url>` (or set `OLLAMA_URL` / `LMSTUDIO_URL`) only if you changed the default host or port:
 
 ```sh
 # Ollama on default port (http://127.0.0.1:11434)
-cargo run -p ctx-mcp -- \
+cargo run -p compressllm-mcp -- \
   --persona edge \
   --db ./ctx.sqlite \
   --mode 1b \
@@ -344,7 +344,7 @@ cargo run -p ctx-mcp -- \
   --compactor-model qwen/qwen3.5-8b
 
 # LM Studio on default port (http://127.0.0.1:1234)
-cargo run -p ctx-mcp -- \
+cargo run -p compressllm-mcp -- \
   --persona edge \
   --db ./ctx.sqlite \
   --mode 1b \
@@ -354,11 +354,11 @@ cargo run -p ctx-mcp -- \
   --compactor-model qwen/qwen3.5-8b
 ```
 
-### `ctx-bench`: Live Evaluation & Catalog Pricing
+### `compressllm-bench`: Live Evaluation & Catalog Pricing
 
 ```sh
 # Live LoCoMo evaluation against Anthropic with $25 spend cap & VCR replay
-ANTHROPIC_API_KEY="sk-ant-..." cargo run -p ctx-bench --features bpe -- \
+ANTHROPIC_API_KEY="sk-ant-..." cargo run -p compressllm-bench --features bpe -- \
   --suite live-locomo \
   --provider anthropic \
   --compactor-model claude-haiku-4-5-20251001 \
@@ -368,14 +368,14 @@ ANTHROPIC_API_KEY="sk-ant-..." cargo run -p ctx-bench --features bpe -- \
   --dataset ./locomo10.json
 
 # Live LongMemEval evaluation against local Ollama or LM Studio (default ports; pass --base-url only if customized)
-cargo run -p ctx-bench --features bpe -- \
+cargo run -p compressllm-bench --features bpe -- \
   --suite live-longmemeval \
   --provider ollama \
   --compactor-model qwen/qwen3.5-8b \
   --answer-model qwen/qwen3.5-8b \
   --dataset ./longmemeval_oracle.json
 
-cargo run -p ctx-bench --features bpe -- \
+cargo run -p compressllm-bench --features bpe -- \
   --suite live-longmemeval \
   --provider lmstudio \
   --compactor-model qwen/qwen3.5-8b \
@@ -389,7 +389,7 @@ In Rust code, `PricingProfile::from_builtin_catalog("claude-sonnet-4-6")` (or `"
 
 ## 6. Context Window Auto-Sizing, HF Local Cache & Pre-Flight Token Counting
 
-`ctx-runtime` integrates ConnectLLM's live runtime discovery, `Catalog`, local HuggingFace Hub cache (`HfCache`), and provider `count_tokens` endpoints:
+`compressllm-runtime` integrates ConnectLLM's live runtime discovery, `Catalog`, local HuggingFace Hub cache (`HfCache`), and provider `count_tokens` endpoints:
 
 - **Context Window Resolution Precedence (`resolve_model_info` / `with_connectllm_auto_budget`)**:
   1. **Live local runtime** (`client.list_local_models` `active_context_window` from Ollama `/api/ps`, LM Studio `/api/v1/models`, `llama.cpp` `/props`, vLLM `/v1/models`) — most accurate when a local model is loaded with a VRAM-constrained context window.
@@ -397,15 +397,15 @@ In Rust code, `PricingProfile::from_builtin_catalog("claude-sonnet-4-6")` (or `"
   3. **Local HuggingFace Hub cache** (`$HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → OS default `~/.cache/huggingface/hub` / `%USERPROFILE%\.cache\huggingface\hub`), reading `config.json` (`context_window` / `max_position_embeddings`) and resolving cached `tokenizer.json` (`ResolvedModelInfo::tokenizer_path`).
 - **Pre-Flight Turn-1 Token Calibration (`count_tokens_with_connectllm` / `preflight_calibrate_if_supported`)**:
   - Calls `connectllm::Client::count_tokens` (Anthropic `/v1/messages/count_tokens`, Gemini `:countTokens`, `llama.cpp` `/tokenize`, vLLM `/tokenize`) when supported by the endpoint and feeds the exact count directly into `TokenCalibrator` before Turn 1 executes.
-- **CLI Flag**: Pass `--auto-budget` to `ctx-mcp` (alongside `--compactor-provider` / `--compactor-model`) to auto-size the session `TokenBudget` at startup.
+- **CLI Flag**: Pass `--auto-budget` to `compressllm-mcp` (alongside `--compactor-provider` / `--compactor-model`) to auto-size the session `TokenBudget` at startup.
 
 ```rust,no_run
 use std::sync::Arc;
 use connectllm::prelude::CallContext;
-use ctx_compactors::ConnectLlmCaller;
-use ctx_core::{BranchId, TenantKey};
-use ctx_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
-use ctx_store::InMemoryStore;
+use compressllm_compactors::ConnectLlmCaller;
+use compressllm_core::{BranchId, TenantKey};
+use compressllm_runtime::{ConnectLlmRenderer, ContextSessionBuilder, PersonaPreset};
+use compressllm_store::InMemoryStore;
 
 async fn auto_sized_session() -> Result<(), Box<dyn std::error::Error>> {
     let (caller, _budget) = ConnectLlmCaller::ollama("qwen/qwen3.5-8b", None, None)
@@ -448,11 +448,11 @@ async fn auto_sized_session() -> Result<(), Box<dyn std::error::Error>> {
 If you want purely deterministic Tier 0 compaction with zero network/HTTP dependencies:
 
 ```sh
-cargo check -p ctx-compactors -p ctx-runtime -p ctx-mcp -p ctx-bench --no-default-features
+cargo check -p compressllm-compactors -p compressllm-runtime -p compressllm-mcp -p compressllm-bench --no-default-features
 ```
 
-The kernel (`ctx-core`) and FFI bridge (`ctx-ffi`) never depend on `connectllm` and compile directly to `wasm32-unknown-unknown`:
+The kernel (`compressllm-core`) and FFI bridge (`compressllm-ffi`) never depend on `connectllm` and compile directly to `wasm32-unknown-unknown`:
 
 ```sh
-cargo check -p ctx-core -p ctx-ffi --target wasm32-unknown-unknown
+cargo check -p compressllm-core -p compressllm-ffi --target wasm32-unknown-unknown
 ```

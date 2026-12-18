@@ -1,0 +1,690 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use compressllm_core::{
+    AssembledPrompt, KernelError, LsmLevel, ProviderCacheProfile, TurnRole,
+    assembler::DefaultProviderRenderer, assembler::ProviderPayload, assembler::ProviderRenderer,
+    assembler::RenderedBlock,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Provider-ready rendered wire payload with explicit cache breakpoints & hit tracking metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderWireOutput {
+    pub profile: ProviderCacheProfile,
+    pub payload: Value,
+    pub prefix_units: Vec<CacheUnit>,
+    pub total_tokens: u64,
+    pub prompt_cache_key: String,
+    pub tool_schema_hash: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct CacheUnit {
+    pub role: String,
+    pub text: String,
+    pub tokens: u64,
+    pub is_ephemeral_tail: bool,
+}
+
+/// Original client messages, already written in the target dialect, that stand in for the text
+/// blocks of the turns they cover.
+///
+/// The kernel keeps every message as text. A host that still holds the structured message (tool
+/// calls, tool results, images, reasoning blocks) can pass it here, so the model receives the real
+/// thing for what the kernel kept word for word. The host decides which messages qualify, and a
+/// message must be given whole: all of its turns, and for a tool call its results too.
+///
+/// For the OpenAI renderer an entry may be a JSON array. It stands for several wire items that
+/// were one client message, and is written as those items in order. The Anthropic renderer takes
+/// objects only.
+#[derive(Clone, Debug, Default)]
+pub struct NativeHistory {
+    entries: Vec<Value>,
+    by_turn: BTreeMap<u64, usize>,
+}
+
+impl NativeHistory {
+    /// Sends `message` in place of the verbatim blocks of `turns`.
+    pub fn push(&mut self, message: Value, turns: &[u64]) {
+        let idx = self.entries.len();
+        self.entries.push(message);
+        for t in turns {
+            self.by_turn.insert(*t, idx);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn index_of(&self, turn: u64) -> Option<usize> {
+        self.by_turn.get(&turn).copied()
+    }
+}
+
+/// One Anthropic message under construction.
+struct AnthropicGroup {
+    role: String,
+    parts: Vec<Value>,
+    /// Keys of the client's message besides `role` and `content`.
+    extra: serde_json::Map<String, Value>,
+    /// Text blocks are not merged into a sealed message.
+    sealed: bool,
+}
+
+impl AnthropicGroup {
+    fn plain(role: &str, parts: Vec<Value>) -> Self {
+        Self {
+            role: role.to_owned(),
+            parts,
+            extra: serde_json::Map::new(),
+            sealed: false,
+        }
+    }
+
+    fn native(message: &Value, cached: bool) -> Self {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_owned();
+        let mut parts = match message.get("content") {
+            Some(Value::Array(a)) => a.clone(),
+            Some(Value::String(s)) => vec![json!({ "type": "text", "text": s })],
+            _ => Vec::new(),
+        };
+        if cached {
+            // Reasoning blocks cannot carry a cache marker; put it on the last block that can.
+            if let Some(part) = parts.iter_mut().rev().find(|p| {
+                !matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                ) && p.is_object()
+            }) {
+                part["cache_control"] = json!({ "type": "ephemeral" });
+            }
+        }
+        let extra = message
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter(|(k, _)| k.as_str() != "role" && k.as_str() != "content")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            role,
+            parts,
+            extra,
+            sealed: true,
+        }
+    }
+
+    fn into_json(self) -> Value {
+        let mut obj = self.extra;
+        obj.insert("role".into(), json!(self.role));
+        obj.insert("content".into(), Value::Array(self.parts));
+        Value::Object(obj)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnthropicRenderer {
+    pub model: String,
+    pub max_tokens: u32,
+}
+
+impl Default for AnthropicRenderer {
+    fn default() -> Self {
+        Self {
+            model: "claude-sonnet-4-6".into(),
+            max_tokens: 4096,
+        }
+    }
+}
+
+impl ProviderRenderer for AnthropicRenderer {
+    fn render(&self, assembled: &AssembledPrompt) -> Result<ProviderPayload, KernelError> {
+        DefaultProviderRenderer {
+            profile: ProviderCacheProfile::Anthropic,
+        }
+        .render(assembled)
+    }
+}
+
+impl AnthropicRenderer {
+    /// Emits Anthropic Messages JSON:
+    /// - `system`: strictly `L-Pin` ONLY (1st cache_control breakpoint).
+    /// - `messages`: coalesces alternating turns while keeping Breakpoint #4 right AFTER `L0`
+    ///   and BEFORE the post-turn `[TAIL]` text block so Turn N's user/tool content stays cached!
+    pub fn render_wire(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+    ) -> Result<ProviderWireOutput, KernelError> {
+        self.render_wire_with(assembled, tools, &NativeHistory::default())
+    }
+
+    /// [`Self::render_wire`], sending each message in `native` in place of the text blocks of the
+    /// turns it covers. A native message is never merged with its neighbors, and the cache
+    /// breakpoint of any block it covers lands on its last block that can carry one.
+    pub fn render_wire_with(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+        native: &NativeHistory,
+    ) -> Result<ProviderWireOutput, KernelError> {
+        let payload = self.render(assembled)?;
+        let mut units = Vec::new();
+
+        let mut system_json = Vec::new();
+        for (i, blk) in assembled.system_l_pin.iter().enumerate() {
+            let mut obj = json!({ "type": "text", "text": blk.text });
+            if i + 1 == assembled.system_l_pin.len() {
+                obj["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            system_json.push(obj);
+            units.push(CacheUnit {
+                role: "system".into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        // Partition history vs strictly post-turn ephemeral tail.
+        let mut stable_history: Vec<(TurnRole, String, bool, Option<u64>)> = Vec::new();
+        for blk in assembled
+            .history_l3
+            .iter()
+            .chain(assembled.history_l2.iter())
+            .chain(assembled.history_l1.iter())
+            .chain(assembled.history_l0.iter())
+        {
+            let is_bp =
+                payload.cache_breakpoints.contains(&stable_history.len()) || blk.cache_breakpoint;
+            stable_history.push((blk.role, blk.text.clone(), is_bp, blk.source_turn));
+            units.push(CacheUnit {
+                role: role_str(blk.role).into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        // Coalesce consecutive same-role messages for Anthropic turn alternation while preserving breakpoints
+        // and keeping at most 3 breakpoints in messages (+1 in system = 4 total).
+        let mut msg_groups: Vec<AnthropicGroup> = Vec::new();
+        let max_msg_bps = 4usize.saturating_sub(usize::from(!system_json.is_empty()));
+        let mut total_bp_indices: Vec<usize> = stable_history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, _, bp, _))| if *bp { Some(i) } else { None })
+            .collect();
+        while total_bp_indices.len() > max_msg_bps {
+            total_bp_indices.remove(0);
+        }
+        let bp_set: BTreeSet<usize> = total_bp_indices.into_iter().collect();
+        // A native message is cached if a breakpoint falls on any block it covers.
+        let mut native_bp: BTreeSet<usize> = BTreeSet::new();
+        for (idx, (_, _, _, turn)) in stable_history.iter().enumerate() {
+            if let Some(n) = turn.and_then(|t| native.index_of(t))
+                && bp_set.contains(&idx)
+            {
+                native_bp.insert(n);
+            }
+        }
+        let mut native_emitted: BTreeSet<usize> = BTreeSet::new();
+
+        for (idx, (role, text, _, turn)) in stable_history.into_iter().enumerate() {
+            if let Some(n) = turn.and_then(|t| native.index_of(t)) {
+                if native_emitted.insert(n) {
+                    msg_groups.push(AnthropicGroup::native(
+                        &native.entries[n],
+                        native_bp.contains(&n),
+                    ));
+                }
+                continue;
+            }
+            let r = match role {
+                TurnRole::Assistant => "assistant",
+                TurnRole::User | TurnRole::Tool | TurnRole::System => "user",
+            };
+            let mut part = json!({ "type": "text", "text": text });
+            if bp_set.contains(&idx) {
+                part["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            if let Some(g) = msg_groups.last_mut()
+                && g.role == r
+                && !g.sealed
+            {
+                g.parts.push(part);
+                continue;
+            }
+            msg_groups.push(AnthropicGroup::plain(r, vec![part]));
+        }
+
+        // Append Ephemeral Post-Turn Tail strictly AFTER L0 breakpoint without disturbing L0 blocks.
+        if !assembled.ephemeral_post_turn_tail.is_empty() {
+            let mut tail_parts = Vec::new();
+            for t in &assembled.ephemeral_post_turn_tail {
+                tail_parts.push(json!({ "type": "text", "text": t.text }));
+                units.push(CacheUnit {
+                    role: "tail".into(),
+                    text: t.text.clone(),
+                    tokens: t.calibrated_tokens,
+                    is_ephemeral_tail: true,
+                });
+            }
+            // Text after the tool results of a user message is allowed, so the tail may join a
+            // native message.
+            if let Some(g) = msg_groups.last_mut() {
+                if g.role == "user" {
+                    g.parts.extend(tail_parts);
+                } else {
+                    msg_groups.push(AnthropicGroup::plain("user", tail_parts));
+                }
+            } else {
+                msg_groups.push(AnthropicGroup::plain("user", tail_parts));
+            }
+        }
+
+        let messages_json: Vec<Value> = msg_groups
+            .into_iter()
+            .map(AnthropicGroup::into_json)
+            .collect();
+
+        let wire = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system_json,
+            "tools": tools,
+            "messages": messages_json,
+        });
+
+        Ok(ProviderWireOutput {
+            profile: ProviderCacheProfile::Anthropic,
+            payload: wire,
+            prefix_units: units,
+            total_tokens: assembled.total_calibrated_tokens,
+            prompt_cache_key: assembled.cache_key_material.clone(),
+            tool_schema_hash: assembled.tool_schema_hash,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenAiRenderer {
+    pub model: String,
+    pub max_tokens: u32,
+}
+
+impl Default for OpenAiRenderer {
+    fn default() -> Self {
+        Self {
+            model: "gpt-4o".into(),
+            max_tokens: 4096,
+        }
+    }
+}
+
+impl ProviderRenderer for OpenAiRenderer {
+    fn render(&self, assembled: &AssembledPrompt) -> Result<ProviderPayload, KernelError> {
+        DefaultProviderRenderer {
+            profile: ProviderCacheProfile::OpenAi,
+        }
+        .render(assembled)
+    }
+}
+
+impl OpenAiRenderer {
+    pub fn render_wire(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+    ) -> Result<ProviderWireOutput, KernelError> {
+        self.render_wire_with(assembled, tools, &NativeHistory::default())
+    }
+
+    /// [`Self::render_wire`], sending each message in `native` in place of the text blocks of the
+    /// turns it covers.
+    pub fn render_wire_with(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+        native: &NativeHistory,
+    ) -> Result<ProviderWireOutput, KernelError> {
+        let _ = self.render(assembled)?;
+        let mut messages = Vec::new();
+        let mut units = Vec::new();
+        let mut native_emitted: BTreeSet<usize> = BTreeSet::new();
+
+        for blk in &assembled.system_l_pin {
+            if !blk.trust_mask.is_high_integrity() || blk.level != LsmLevel::LPin {
+                return Err(KernelError::ChannelIsolationViolation(
+                    "OpenAI system channel attempted to include non-L-Pin block".into(),
+                ));
+            }
+            messages.push(json!({ "role": "system", "content": blk.text }));
+            units.push(CacheUnit {
+                role: "system".into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        for blk in assembled
+            .history_l3
+            .iter()
+            .chain(assembled.history_l2.iter())
+            .chain(assembled.history_l1.iter())
+            .chain(assembled.history_l0.iter())
+        {
+            let r = role_str(blk.role);
+            match blk.source_turn.and_then(|t| native.index_of(t)) {
+                Some(n) => {
+                    if native_emitted.insert(n) {
+                        match &native.entries[n] {
+                            // One client message that is several wire items (a run of
+                            // Responses items) goes out as those items, in order.
+                            Value::Array(items) => messages.extend(items.iter().cloned()),
+                            one => messages.push(one.clone()),
+                        }
+                    }
+                }
+                None => messages.push(json!({ "role": r, "content": blk.text })),
+            }
+            units.push(CacheUnit {
+                role: r.into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        for t in &assembled.ephemeral_post_turn_tail {
+            messages.push(json!({ "role": "user", "content": t.text }));
+            units.push(CacheUnit {
+                role: "tail".into(),
+                text: t.text.clone(),
+                tokens: t.calibrated_tokens,
+                is_ephemeral_tail: true,
+            });
+        }
+
+        let wire = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "prompt_cache_key": assembled.cache_key_material,
+            "tools": tools,
+            "messages": messages,
+        });
+
+        Ok(ProviderWireOutput {
+            profile: ProviderCacheProfile::OpenAi,
+            payload: wire,
+            prefix_units: units,
+            total_tokens: assembled.total_calibrated_tokens,
+            prompt_cache_key: assembled.cache_key_material.clone(),
+            tool_schema_hash: assembled.tool_schema_hash,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GeminiRenderer {
+    pub model: String,
+    pub max_output_tokens: u32,
+}
+
+impl Default for GeminiRenderer {
+    fn default() -> Self {
+        Self {
+            model: "gemini-2.5-pro".into(),
+            max_output_tokens: 4096,
+        }
+    }
+}
+
+impl ProviderRenderer for GeminiRenderer {
+    fn render(&self, assembled: &AssembledPrompt) -> Result<ProviderPayload, KernelError> {
+        DefaultProviderRenderer {
+            profile: ProviderCacheProfile::Gemini,
+        }
+        .render(assembled)
+    }
+}
+
+impl GeminiRenderer {
+    pub fn render_wire(
+        &self,
+        assembled: &AssembledPrompt,
+    ) -> Result<ProviderWireOutput, KernelError> {
+        let _ = self.render(assembled)?;
+        let mut sys_parts = Vec::new();
+        let mut units = Vec::new();
+
+        for blk in &assembled.system_l_pin {
+            sys_parts.push(json!({ "text": blk.text }));
+            units.push(CacheUnit {
+                role: "system".into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        let mut contents = Vec::new();
+        for blk in assembled
+            .history_l3
+            .iter()
+            .chain(assembled.history_l2.iter())
+            .chain(assembled.history_l1.iter())
+            .chain(assembled.history_l0.iter())
+        {
+            let r = match blk.role {
+                TurnRole::Assistant => "model",
+                _ => "user",
+            };
+            contents.push(json!({ "role": r, "parts": [{ "text": blk.text }] }));
+            units.push(CacheUnit {
+                role: r.into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+        for t in &assembled.ephemeral_post_turn_tail {
+            contents.push(json!({ "role": "user", "parts": [{ "text": t.text }] }));
+            units.push(CacheUnit {
+                role: "tail".into(),
+                text: t.text.clone(),
+                tokens: t.calibrated_tokens,
+                is_ephemeral_tail: true,
+            });
+        }
+
+        let wire = json!({
+            "model": self.model,
+            "generationConfig": { "maxOutputTokens": self.max_output_tokens },
+            "systemInstruction": { "parts": sys_parts },
+            "contents": contents,
+        });
+
+        Ok(ProviderWireOutput {
+            profile: ProviderCacheProfile::Gemini,
+            payload: wire,
+            prefix_units: units,
+            total_tokens: assembled.total_calibrated_tokens,
+            prompt_cache_key: assembled.cache_key_material.clone(),
+            tool_schema_hash: assembled.tool_schema_hash,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VllmRadixRenderer {
+    pub inner: OpenAiRenderer,
+}
+
+impl ProviderRenderer for VllmRadixRenderer {
+    fn render(&self, assembled: &AssembledPrompt) -> Result<ProviderPayload, KernelError> {
+        DefaultProviderRenderer {
+            profile: ProviderCacheProfile::VllmRadix,
+        }
+        .render(assembled)
+    }
+}
+
+impl VllmRadixRenderer {
+    pub fn render_wire(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+    ) -> Result<ProviderWireOutput, KernelError> {
+        let mut out = self.inner.render_wire(assembled, tools)?;
+        out.profile = ProviderCacheProfile::VllmRadix;
+        Ok(out)
+    }
+}
+
+/// [`render_for_profile`], with client messages sent as they are in place of the text of the turns
+/// they cover. Only the Anthropic and OpenAI chat shapes carry them; other profiles render text.
+pub fn render_for_profile_with(
+    profile: ProviderCacheProfile,
+    assembled: &AssembledPrompt,
+    tools: &[Value],
+    native: &NativeHistory,
+) -> Result<ProviderWireOutput, KernelError> {
+    match profile {
+        ProviderCacheProfile::Anthropic => {
+            AnthropicRenderer::default().render_wire_with(assembled, tools, native)
+        }
+        ProviderCacheProfile::OpenAi => {
+            OpenAiRenderer::default().render_wire_with(assembled, tools, native)
+        }
+        ProviderCacheProfile::VllmRadix => {
+            let mut out = OpenAiRenderer::default().render_wire_with(assembled, tools, native)?;
+            out.profile = ProviderCacheProfile::VllmRadix;
+            Ok(out)
+        }
+        // Gemini, and any profile added later, renders text only.
+        other => render_for_profile(other, assembled, tools),
+    }
+}
+
+pub fn render_for_profile(
+    profile: ProviderCacheProfile,
+    assembled: &AssembledPrompt,
+    tools: &[Value],
+) -> Result<ProviderWireOutput, KernelError> {
+    match profile {
+        ProviderCacheProfile::Anthropic => {
+            AnthropicRenderer::default().render_wire(assembled, tools)
+        }
+        ProviderCacheProfile::OpenAi => OpenAiRenderer::default().render_wire(assembled, tools),
+        ProviderCacheProfile::Gemini => GeminiRenderer::default().render_wire(assembled),
+        ProviderCacheProfile::VllmRadix => {
+            VllmRadixRenderer::default().render_wire(assembled, tools)
+        }
+        other => Err(KernelError::InvariantViolation(format!(
+            "no renderer for cache profile {other:?}"
+        ))),
+    }
+}
+
+fn role_str(role: TurnRole) -> &'static str {
+    match role {
+        TurnRole::System => "system",
+        TurnRole::User => "user",
+        TurnRole::Assistant => "assistant",
+        TurnRole::Tool => "user",
+    }
+}
+
+/// Stateful provider KV-cache simulator tracking longest matching prefix tokens across turns.
+#[derive(Clone, Debug, Default)]
+pub struct KvCacheSimulator {
+    cached_prefixes: Vec<([u8; 32], Vec<CacheUnit>)>,
+    pub total_input_tokens: u64,
+    pub total_cached_hit_tokens: u64,
+    pub turn_count: u64,
+}
+
+impl KvCacheSimulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_turn(&mut self, wire: &ProviderWireOutput) -> u64 {
+        let mut best_hit = 0u64;
+        for (schema_hash, cached_units) in &self.cached_prefixes {
+            if *schema_hash != wire.tool_schema_hash {
+                continue;
+            }
+            let mut hit = 0u64;
+            for (cur, prev) in wire.prefix_units.iter().zip(cached_units.iter()) {
+                if cur.role == prev.role && cur.text == prev.text && !cur.is_ephemeral_tail {
+                    hit = hit.saturating_add(cur.tokens);
+                } else {
+                    break;
+                }
+            }
+            if hit > best_hit {
+                best_hit = hit;
+            }
+        }
+
+        let turn_total: u64 = wire.prefix_units.iter().map(|u| u.tokens).sum();
+        self.total_input_tokens = self.total_input_tokens.saturating_add(turn_total);
+        self.total_cached_hit_tokens = self.total_cached_hit_tokens.saturating_add(best_hit);
+        self.turn_count += 1;
+
+        // Cache non-tail prefix units for subsequent turns.
+        let cacheable: Vec<CacheUnit> = wire
+            .prefix_units
+            .iter()
+            .filter(|u| !u.is_ephemeral_tail)
+            .cloned()
+            .collect();
+        self.cached_prefixes
+            .push((wire.tool_schema_hash, cacheable));
+
+        best_hit
+    }
+
+    /// Cumulative prefix-cache hit ratio across turns (`cached_tokens / total_input_tokens`).
+    pub fn prefix_hit_ratio(&self) -> f64 {
+        if self.total_input_tokens == 0 {
+            0.0
+        } else {
+            self.total_cached_hit_tokens as f64 / self.total_input_tokens as f64
+        }
+    }
+
+    /// Hit ratio excluding turn 1 cold-start warmup (`total_cached / (total_input - turn1_tokens)`).
+    pub fn steady_state_hit_ratio(&self) -> f64 {
+        let warmup: u64 = self
+            .cached_prefixes
+            .first()
+            .map(|(_, u)| u.iter().map(|x| x.tokens).sum())
+            .unwrap_or(0);
+        let denom = self.total_input_tokens.saturating_sub(warmup);
+        if denom == 0 {
+            0.0
+        } else {
+            self.total_cached_hit_tokens as f64 / denom as f64
+        }
+    }
+}
+
+pub fn blocks_summary_text(blocks: &[RenderedBlock]) -> String {
+    blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

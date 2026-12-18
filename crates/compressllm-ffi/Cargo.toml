@@ -1,0 +1,27 @@
+[package]
+name = "compressllm-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Synchronous JSON bridge, panic-safe C ABI, and Python/TypeScript bindings for the CompressLLM kernel"
+
+[features]
+default = ["bpe"]
+# Build with --no-default-features for targets that cannot carry the tokenizer tables (wasm).
+bpe = ["compressllm-core/bpe"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+compressllm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+hex.workspace = true

@@ -1,0 +1,284 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use compressllm_core::{
+    CompactionDraft, CompactionFailure, CompactionJob, SensitivityTier, align::format_tagged_atoms,
+};
+
+use crate::tier0::Tier0Deterministic;
+use crate::traits::{CompactorStage, LlmCaller};
+
+/// Zero-LLM deterministic compactor stage permitted on `SensitivityTier::Restricted` data.
+#[derive(Clone, Debug, Default)]
+pub struct Tier0CompactorStage {
+    pub engine: Tier0Deterministic,
+}
+
+#[async_trait]
+impl CompactorStage for Tier0CompactorStage {
+    fn name(&self) -> &str {
+        "tier0.deterministic"
+    }
+
+    fn max_allowed_sensitivity(&self) -> SensitivityTier {
+        SensitivityTier::Restricted
+    }
+
+    async fn compact(&self, job: &CompactionJob) -> Result<CompactionDraft, CompactionFailure> {
+        Ok(self.engine.compact_job_deterministic(job))
+    }
+}
+
+/// Pluggable ML/API compactor stage wrapping any BYOC `LlmCaller` with strict `[id]` & egress checks.
+pub struct PromptCompactorStage<C: LlmCaller> {
+    pub stage_name: String,
+    pub caller: Arc<C>,
+}
+
+impl<C: LlmCaller> PromptCompactorStage<C> {
+    pub fn new(stage_name: impl Into<String>, caller: Arc<C>) -> Self {
+        Self {
+            stage_name: stage_name.into(),
+            caller,
+        }
+    }
+}
+
+#[async_trait]
+impl<C: LlmCaller + 'static> CompactorStage for PromptCompactorStage<C> {
+    fn name(&self) -> &str {
+        &self.stage_name
+    }
+
+    fn max_allowed_sensitivity(&self) -> SensitivityTier {
+        self.caller.max_allowed_sensitivity()
+    }
+
+    async fn compact(&self, job: &CompactionJob) -> Result<CompactionDraft, CompactionFailure> {
+        if !job
+            .max_sensitivity
+            .can_egress_to(self.caller.max_allowed_sensitivity())
+        {
+            return Err(CompactionFailure::SafetyRefusal);
+        }
+
+        let tagged_text = format_tagged_atoms(&job.tagged_atoms);
+        let sys_prompt = "You are an Observational Memory context compactor. Distill the tagged turns \
+            into concise atomic bullet observations (`- ...`), one distinct fact per line. \
+            On EVERY bullet line, copy the EXACT session date if shown in the input header \
+            (NEVER invent or alter dates), preserve relative time phrases AND resolved entities \
+            (replace pronouns with exact names/stores/tools), preserve ALL named events, open \
+            errands/tasks, user preferences, projects/roles, incidents/errors, non-zero exit codes, \
+            file:line refs, currency amounts, and counts, and END every bullet with its source tag \
+            such as [1] or [2]. \
+            For tables/schedules/lists, preserve the title and key entity names so exact rows can be recalled. \
+            Whenever a user preference, location, tool choice, metric, or status is stated or updated, \
+            also emit a separate line `FACT_SLOT: key=value`. \
+            For key people, places, organizations, or projects, also emit structured entity facts \
+            (biographical origin/location, family/relationship status, career/education, and recurring \
+            hobbies/activities) on separate lines: `ENTITY_FACT: Subject | attribute | value` \
+            (e.g. `ENTITY_FACT: Alice | birthplace | Canada`, `ENTITY_FACT: Bob | hobby | cycling`, \
+            `ENTITY_FACT: Alice | role | team lead`). ONLY emit ENTITY_FACT lines for facts explicitly \
+            stated in the tagged input; NEVER copy example values or swap speakers. \
+            Mark elided boilerplate with `(details elided [id])`.";
+
+        let raw_response = self
+            .caller
+            .complete(
+                sys_prompt,
+                &tagged_text,
+                u32::try_from(job.budget_tokens.clamp(256, 2048)).unwrap_or(512),
+            )
+            .await?;
+
+        Ok(parse_compaction_response(&raw_response))
+    }
+}
+
+fn push_entity_pipe_fact(out: &mut Vec<(String, String)>, rest: &str) {
+    let parts: Vec<&str> = rest
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 3 {
+        let subj = parts[0];
+        let attr = parts[1];
+        let val = if parts.len() >= 4 {
+            format!("{} ({})", parts[2], parts[3])
+        } else {
+            parts[2].to_owned()
+        };
+        out.push((format!("entity:{subj}|{attr}"), val));
+    }
+}
+
+fn parse_compaction_response(raw: &str) -> CompactionDraft {
+    let mut prose_lines = Vec::new();
+    let mut fact_slot_updates = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let slot_candidate = trimmed.strip_prefix("FACT_SLOT:").or_else(|| {
+            trimmed
+                .trim_start_matches(['-', '*', ' '])
+                .strip_prefix("FACT_SLOT:")
+        });
+        let entity_candidate = trimmed.strip_prefix("ENTITY_FACT:").or_else(|| {
+            trimmed
+                .trim_start_matches(['-', '*', ' '])
+                .strip_prefix("ENTITY_FACT:")
+        });
+        if let Some(rest) = slot_candidate {
+            let trimmed_rest = rest.trim();
+            if trimmed_rest.contains('|') && !trimmed_rest.contains('=') {
+                push_entity_pipe_fact(&mut fact_slot_updates, trimmed_rest);
+            } else if let Some((k, v)) = trimmed_rest.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    fact_slot_updates.push((key.to_owned(), val.to_owned()));
+                }
+            } else if trimmed_rest.contains('|') {
+                push_entity_pipe_fact(&mut fact_slot_updates, trimmed_rest);
+            }
+        } else if let Some(rest) = entity_candidate {
+            push_entity_pipe_fact(&mut fact_slot_updates, rest);
+        } else if !trimmed.is_empty() {
+            prose_lines.push(trimmed.to_owned());
+        }
+    }
+
+    if prose_lines.is_empty() && !fact_slot_updates.is_empty() {
+        for (k, v) in &fact_slot_updates {
+            if let Some(rest) = k.strip_prefix("entity:") {
+                let display_key = rest.replace('|', " ");
+                prose_lines.push(format!("- {display_key}: {v}"));
+            } else {
+                prose_lines.push(format!("- {k}: {v}"));
+            }
+        }
+    }
+
+    CompactionDraft {
+        text: prose_lines.join("\n"),
+        fact_slot_updates,
+    }
+}
+
+/// Composable hybrid compactor pipeline with automatic `SensitivityTier` bypass + `Tier 0` fallback.
+pub struct ChainedCompactorStage {
+    pub primary: Arc<dyn CompactorStage>,
+    pub fallback: Arc<dyn CompactorStage>,
+}
+
+impl ChainedCompactorStage {
+    pub fn with_tier0_fallback(primary: Arc<dyn CompactorStage>) -> Self {
+        Self {
+            primary,
+            fallback: Arc::new(Tier0CompactorStage::default()),
+        }
+    }
+}
+
+#[async_trait]
+impl CompactorStage for ChainedCompactorStage {
+    fn name(&self) -> &str {
+        "compactor.chained"
+    }
+
+    fn max_allowed_sensitivity(&self) -> SensitivityTier {
+        self.primary
+            .max_allowed_sensitivity()
+            .join(self.fallback.max_allowed_sensitivity())
+    }
+
+    async fn compact(&self, job: &CompactionJob) -> Result<CompactionDraft, CompactionFailure> {
+        if job
+            .max_sensitivity
+            .can_egress_to(self.primary.max_allowed_sensitivity())
+            && let Ok(draft) = self.primary.compact(job).await
+            && !draft.text.trim().is_empty()
+        {
+            return Ok(draft);
+        }
+        self.fallback.compact(job).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_compaction_response_extracts_bulleted_fact_slots_and_preserves_observations() {
+        let raw = "- [2023-05-27] User redeemed $5 coupon at Target [1, 2]\n\
+                   - [2023-05-28] Moved to Seattle and started Rust work [3]\n\
+                   - FACT_SLOT: user_city=Seattle\n\
+                   * FACT_SLOT: empty_val=\n\
+                   FACT_SLOT: coupon_store = Target\n";
+        let draft = parse_compaction_response(raw);
+        assert_eq!(
+            draft.text,
+            "- [2023-05-27] User redeemed $5 coupon at Target [1, 2]\n- [2023-05-28] Moved to Seattle and started Rust work [3]"
+        );
+        assert_eq!(
+            draft.fact_slot_updates,
+            vec![
+                ("user_city".to_owned(), "Seattle".to_owned()),
+                ("coupon_store".to_owned(), "Target".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_compaction_response_synthesizes_prose_from_fact_slot_only_draft() {
+        let raw = "FACT_SLOT: user_city=Seattle\n- FACT_SLOT: favorite_tea = oolong";
+        let draft = parse_compaction_response(raw);
+        assert_eq!(
+            draft.fact_slot_updates,
+            vec![
+                ("user_city".to_owned(), "Seattle".to_owned()),
+                ("favorite_tea".to_owned(), "oolong".to_owned()),
+            ]
+        );
+        assert_eq!(draft.text, "- user_city: Seattle\n- favorite_tea: oolong");
+    }
+
+    #[test]
+    fn parse_compaction_response_extracts_entity_facts_and_dates() {
+        let raw = "- [2023-06-27] Caroline talked about grandma's necklace from Sweden [1]\n\
+                   ENTITY_FACT: Caroline | home_country | Sweden | 2023-06-27\n\
+                   - ENTITY_FACT: Melanie | activity | swimming\n";
+        let draft = parse_compaction_response(raw);
+        assert_eq!(
+            draft.text,
+            "- [2023-06-27] Caroline talked about grandma's necklace from Sweden [1]"
+        );
+        assert_eq!(
+            draft.fact_slot_updates,
+            vec![
+                (
+                    "entity:Caroline|home_country".to_owned(),
+                    "Sweden (2023-06-27)".to_owned()
+                ),
+                ("entity:Melanie|activity".to_owned(), "swimming".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_compaction_response_recovers_pipe_delimited_fact_slots() {
+        let raw = "- [2023-07-01] Bob enjoys cycling on weekends [1]\n\
+                   FACT_SLOT: Bob | hobby | cycling\n\
+                   ENTITY_FACT: Alice | birthplace | Canada\n";
+        let draft = parse_compaction_response(raw);
+        assert_eq!(
+            draft.fact_slot_updates,
+            vec![
+                ("entity:Bob|hobby".to_owned(), "cycling".to_owned()),
+                ("entity:Alice|birthplace".to_owned(), "Canada".to_owned()),
+            ]
+        );
+    }
+}

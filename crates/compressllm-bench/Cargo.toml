@@ -1,0 +1,32 @@
+[package]
+name = "compressllm-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "4-axis SOTA benchmark suite, provider KV-cache billing simulator, and controlled ablation matrix"
+
+[features]
+default = ["connectllm"]
+bpe = ["compressllm-core/bpe", "compressllm-runtime/bpe"]
+connectllm = ["dep:connectllm", "dep:http", "compressllm-compactors/connectllm", "compressllm-runtime/connectllm"]
+
+[dependencies]
+compressllm-core.workspace = true
+compressllm-store.workspace = true
+compressllm-compactors.workspace = true
+compressllm-runtime.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+http = { workspace = true, optional = true }
+connectllm = { workspace = true, optional = true }

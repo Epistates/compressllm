@@ -1,0 +1,43 @@
+[package]
+name = "compressllm-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "MCP server and local API proxy for CompressLLM context compaction"
+
+[features]
+default = ["connectllm", "bpe"]
+bpe = ["compressllm-core/bpe", "compressllm-runtime/bpe"]
+connectllm = ["dep:connectllm", "compressllm-compactors/connectllm", "compressllm-runtime/connectllm"]
+
+[dependencies]
+compressllm-core.workspace = true
+compressllm-store.workspace = true
+compressllm-compactors.workspace = true
+compressllm-runtime.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "io-std", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+hex.workspace = true
+base64 = "0.23"
+blake3.workspace = true
+http.workspace = true
+bytes.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = "0.3"
+connectllm = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
