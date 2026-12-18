@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Structure-aware segmenters, BYOC/ML compactors, risk-triggered ECC, prefetch routers, and Tier0Deterministic"
 
 [features]

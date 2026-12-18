@@ -17,13 +17,15 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"
 repository = "https://github.com/epistates/compressllm"
+keywords = ["llm", "context", "compaction", "agents", "kv-cache"]
+categories = ["algorithms", "data-structures", "development-tools"]
 readme = "README.md"
 
 [workspace.dependencies]
-ctx-core = { path = "crates/ctx-core" }
-ctx-store = { path = "crates/ctx-store" }
-ctx-compactors = { path = "crates/ctx-compactors" }
-ctx-runtime = { path = "crates/ctx-runtime" }
+ctx-core = { version = "0.1.0", path = "crates/ctx-core" }
+ctx-store = { version = "0.1.0", path = "crates/ctx-store" }
+ctx-compactors = { version = "0.1.0", path = "crates/ctx-compactors" }
+ctx-runtime = { version = "0.1.0", path = "crates/ctx-runtime" }
 connectllm = { version = "0.2", features = ["hf-cache", "vcr"] }
 http = "1"
 

@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "MCP server and local API proxy for CompressLLM context compaction"
 
 [features]

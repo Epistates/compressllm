@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Tenant-keyed CAS, SQLite + FTS5 index, per-blob crypto-shredding, and GC for CompressLLM vNext"
 
 [dependencies]
