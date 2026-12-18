@@ -455,7 +455,7 @@ impl<S: BlobStore + RefStore + FtsIndex + ConversationStore + 'static> LocalApiP
             return;
         }
         let writes = self.state.writes.fetch_add(1, Ordering::Relaxed) + 1;
-        if writes % PRUNE_EVERY_WRITES == 0 {
+        if writes.is_multiple_of(PRUNE_EVERY_WRITES) {
             self.prune_conversations().await;
         }
     }
@@ -928,11 +928,11 @@ impl<S: BlobStore + RefStore + FtsIndex + ConversationStore + 'static> LocalApiP
         };
         // The proxy's own tools are defined in the Anthropic shape. The OpenAI APIs take
         // `{"type":"function",...}`, and reject a tool without a type.
-        if dialect != Dialect::AnthropicMessages {
-            if let Some(list) = wire.get_mut("tools").and_then(Value::as_array_mut) {
-                for t in list.iter_mut() {
-                    *t = openai_tool(dialect, t);
-                }
+        if dialect != Dialect::AnthropicMessages
+            && let Some(list) = wire.get_mut("tools").and_then(Value::as_array_mut)
+        {
+            for t in list.iter_mut() {
+                *t = openai_tool(dialect, t);
             }
         }
         overlay_client_fields(dialect, body, &mut wire);
@@ -949,16 +949,14 @@ impl<S: BlobStore + RefStore + FtsIndex + ConversationStore + 'static> LocalApiP
         assistant_text: Option<String>,
         usage: Option<&Value>,
     ) {
-        if let Some(actual) = usage.and_then(|u| prompt_tokens_from_usage(dialect, u)) {
-            if actual > 0 {
-                if let Err(e) = self
-                    .session
-                    .observe_provider_usage(meta.estimated_tokens, actual)
-                    .await
-                {
-                    warn!(error = %e, "could not record provider usage");
-                }
-            }
+        if let Some(actual) = usage.and_then(|u| prompt_tokens_from_usage(dialect, u))
+            && actual > 0
+            && let Err(e) = self
+                .session
+                .observe_provider_usage(meta.estimated_tokens, actual)
+                .await
+        {
+            warn!(error = %e, "could not record provider usage");
         }
         let Some(text) = assistant_text else {
             return;
@@ -1180,26 +1178,26 @@ fn overlay_client_fields(dialect: Dialect, body: &Value, wire: &mut Value) {
             dst.insert(k.clone(), v.clone());
         }
     }
-    if let Some(client_tools) = src.get("tools").and_then(Value::as_array) {
-        if !client_tools.is_empty() {
-            let mut merged = dst
-                .get("tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for tool in client_tools {
-                let name = tool_def_name(tool);
-                let already_present = name.is_some_and(|n| {
-                    merged
-                        .iter()
-                        .any(|existing| tool_def_name(existing) == Some(n))
-                });
-                if !already_present {
-                    merged.push(tool.clone());
-                }
+    if let Some(client_tools) = src.get("tools").and_then(Value::as_array)
+        && !client_tools.is_empty()
+    {
+        let mut merged = dst
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for tool in client_tools {
+            let name = tool_def_name(tool);
+            let already_present = name.is_some_and(|n| {
+                merged
+                    .iter()
+                    .any(|existing| tool_def_name(existing) == Some(n))
+            });
+            if !already_present {
+                merged.push(tool.clone());
             }
-            dst.insert("tools".to_owned(), Value::Array(merged));
         }
+        dst.insert("tools".to_owned(), Value::Array(merged));
     }
 }
 
@@ -1353,89 +1351,89 @@ impl ConnectLlmProxyForwarder {
 
         let mut builder = Client::builder().with_interceptor(Arc::new(RetryInterceptor::default()));
 
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            if !key.trim().is_empty() {
-                let res = match std::env::var("ANTHROPIC_BASE_URL") {
-                    Ok(url) if !url.trim().is_empty() => {
-                        builder.with_provider("anthropic", Provider::ANTHROPIC.at(url), key)
-                    }
-                    _ => builder.with_provider("anthropic", Provider::ANTHROPIC, key),
-                };
-                if let Ok(b) = res {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+            && !key.trim().is_empty()
+        {
+            let res = match std::env::var("ANTHROPIC_BASE_URL") {
+                Ok(url) if !url.trim().is_empty() => {
+                    builder.with_provider("anthropic", Provider::ANTHROPIC.at(url), key)
                 }
+                _ => builder.with_provider("anthropic", Provider::ANTHROPIC, key),
+            };
+            if let Ok(b) = res {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
             }
         }
 
-        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            if !key.trim().is_empty() {
-                let custom_url = std::env::var("OPENAI_BASE_URL")
-                    .ok()
-                    .filter(|u| !u.trim().is_empty());
-                // OpenAI itself takes `max_completion_tokens`; a custom base URL is an
-                // OpenAI-compatible server, which reads `max_tokens`.
-                let chat = match &custom_url {
-                    Some(url) => builder.with_provider(
-                        "openai",
-                        Provider::openai_compatible(url.clone()),
-                        key.clone(),
-                    ),
-                    None => {
-                        let url = Provider::OPENAI.base_url().to_owned();
-                        TrustedHostPolicy::for_base_url(&url).and_then(|policy| {
-                            let signer = Arc::new(BearerAuthSigner::new(key.clone(), policy));
-                            builder.with_openai_chat("openai", url, signer)
-                        })
-                    }
-                };
-                if let Ok(b) = chat {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
+        if let Ok(key) = std::env::var("OPENAI_API_KEY")
+            && !key.trim().is_empty()
+        {
+            let custom_url = std::env::var("OPENAI_BASE_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty());
+            // OpenAI itself takes `max_completion_tokens`; a custom base URL is an
+            // OpenAI-compatible server, which reads `max_tokens`.
+            let chat = match &custom_url {
+                Some(url) => builder.with_provider(
+                    "openai",
+                    Provider::openai_compatible(url.clone()),
+                    key.clone(),
+                ),
+                None => {
+                    let url = Provider::OPENAI.base_url().to_owned();
+                    TrustedHostPolicy::for_base_url(&url).and_then(|policy| {
+                        let signer = Arc::new(BearerAuthSigner::new(key.clone(), policy));
+                        builder.with_openai_chat("openai", url, signer)
+                    })
                 }
-                let resp_res = match custom_url {
-                    Some(url) => {
-                        builder.with_provider("openai-responses", Provider::OPENAI.at(url), key)
-                    }
-                    None => builder.with_provider("openai-responses", Provider::OPENAI, key),
-                };
-                if let Ok(b) = resp_res {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
+            };
+            if let Ok(b) = chat {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
+            }
+            let resp_res = match custom_url {
+                Some(url) => {
+                    builder.with_provider("openai-responses", Provider::OPENAI.at(url), key)
                 }
+                None => builder.with_provider("openai-responses", Provider::OPENAI, key),
+            };
+            if let Ok(b) = resp_res {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
             }
         }
 
-        if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-            if !key.trim().is_empty() {
-                if let Ok(b) = builder.with_provider("gemini", Provider::GEMINI, key) {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
-                }
+        if let Ok(key) = std::env::var("GEMINI_API_KEY")
+            && !key.trim().is_empty()
+        {
+            if let Ok(b) = builder.with_provider("gemini", Provider::GEMINI, key) {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
             }
         }
 
-        if let Ok(url) = std::env::var("OLLAMA_URL") {
-            if !url.trim().is_empty() {
-                if let Ok(b) = builder.with_ollama("ollama", url) {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
-                }
+        if let Ok(url) = std::env::var("OLLAMA_URL")
+            && !url.trim().is_empty()
+        {
+            if let Ok(b) = builder.with_ollama("ollama", url) {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
             }
         }
 
-        if let Ok(url) = std::env::var("LMSTUDIO_URL") {
-            if !url.trim().is_empty() {
-                if let Ok(b) = builder.with_lmstudio("lmstudio", url) {
-                    builder = b;
-                } else {
-                    return Self::from_client(Client::builder().build());
-                }
+        if let Ok(url) = std::env::var("LMSTUDIO_URL")
+            && !url.trim().is_empty()
+        {
+            if let Ok(b) = builder.with_lmstudio("lmstudio", url) {
+                builder = b;
+            } else {
+                return Self::from_client(Client::builder().build());
             }
         }
 

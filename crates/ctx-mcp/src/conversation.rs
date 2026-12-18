@@ -281,13 +281,13 @@ pub(crate) fn parse_request(dialect: Dialect, body: &Value) -> Option<ParsedRequ
                     .ok()
                     .map(|t| t.messages),
             )?;
-            if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
-                if !inst.is_empty() {
-                    system = Some(match system {
-                        Some(s) => format!("{inst}\n\n{s}"),
-                        None => inst.to_owned(),
-                    });
-                }
+            if let Some(inst) = obj.get("instructions").and_then(Value::as_str)
+                && !inst.is_empty()
+            {
+                system = Some(match system {
+                    Some(s) => format!("{inst}\n\n{s}"),
+                    None => inst.to_owned(),
+                });
             }
             (system, messages)
         }
@@ -504,10 +504,10 @@ fn parse_anthropic(
                             )
                             .tool_result(part),
                         );
-                    } else if let Some(t) = content_text(Some(&Value::Array(vec![block.clone()]))) {
-                        if !t.is_empty() {
-                            user_texts.push(t);
-                        }
+                    } else if let Some(t) = content_text(Some(&Value::Array(vec![block.clone()])))
+                        && !t.is_empty()
+                    {
+                        user_texts.push(t);
                     }
                 }
                 if !user_texts.is_empty() {
@@ -751,12 +751,11 @@ pub(crate) fn anthropic_assistant_text(blocks: &[Value]) -> Option<String> {
                 .map(|v| serde_json::to_string(v).unwrap_or_default())
                 .unwrap_or_default();
             parts.push(format!("[tool_use {name}({id}): {input_json}]"));
-        } else if ty == "text" || ty.is_empty() {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    parts.push(text.to_owned());
-                }
-            }
+        } else if (ty == "text" || ty.is_empty())
+            && let Some(text) = item.get("text").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            parts.push(text.to_owned());
         }
     }
     non_empty(parts.join("\n"))
@@ -766,10 +765,10 @@ pub(crate) fn anthropic_assistant_text(blocks: &[Value]) -> Option<String> {
 /// calls.
 pub(crate) fn chat_assistant_text(msg: &Value) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(content) = content_text(msg.get("content")) {
-        if !content.is_empty() {
-            parts.push(content);
-        }
+    if let Some(content) = content_text(msg.get("content"))
+        && !content.is_empty()
+    {
+        parts.push(content);
     }
     if let Some(r) = msg
         .get("refusal")
@@ -814,12 +813,11 @@ pub(crate) fn responses_assistant_text(items: &[Value]) -> Option<String> {
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
             parts.push(format!("[tool_call {name}({id}): {args}]"));
-        } else if let Some(content) = item.get("content") {
-            if let Some(t) = content_text(Some(content)) {
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-            }
+        } else if let Some(content) = item.get("content")
+            && let Some(t) = content_text(Some(content))
+            && !t.is_empty()
+        {
+            parts.push(t);
         }
     }
     non_empty(parts.join("\n"))

@@ -87,14 +87,14 @@ impl PrefetchRouter for DeterministicGraphRouter {
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.handle.cmp(&b.1.handle)));
 
-        if let Some(mount_thresh) = self.auto_mount_threshold_bps {
-            if scored[0].0 >= mount_thresh {
-                return Ok(PrefetchDecision::Mount {
-                    handle: scored[0].1.handle,
-                    page: 1,
-                    max_tokens: self.mount_budget_tokens,
-                });
-            }
+        if let Some(mount_thresh) = self.auto_mount_threshold_bps
+            && scored[0].0 >= mount_thresh
+        {
+            return Ok(PrefetchDecision::Mount {
+                handle: scored[0].1.handle,
+                page: 1,
+                max_tokens: self.mount_budget_tokens,
+            });
         }
 
         let hints = scored
@@ -148,18 +148,18 @@ impl<C: LlmCaller + 'static> PrefetchRouter for LlmPrefetchRouter<C> {
         let trimmed = resp.trim();
         if let Some(rest) = trimmed.strip_prefix("MOUNT") {
             let mut parts = rest.split_whitespace();
-            if let Some(h_str) = parts.next() {
-                if let Some(handle) = HandleId::parse_rendered(h_str) {
-                    let page = parts
-                        .next()
-                        .and_then(|p| p.parse::<u32>().ok())
-                        .unwrap_or(1);
-                    return Ok(PrefetchDecision::Mount {
-                        handle,
-                        page,
-                        max_tokens: self.mount_budget_tokens,
-                    });
-                }
+            if let Some(h_str) = parts.next()
+                && let Some(handle) = HandleId::parse_rendered(h_str)
+            {
+                let page = parts
+                    .next()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(1);
+                return Ok(PrefetchDecision::Mount {
+                    handle,
+                    page,
+                    max_tokens: self.mount_budget_tokens,
+                });
             }
         } else if let Some(rest) = trimmed.strip_prefix("HINT") {
             let hints = candidates

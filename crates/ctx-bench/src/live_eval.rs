@@ -132,10 +132,10 @@ pub fn parse_live_systems(raw: &str) -> Vec<LiveSystemKind> {
             }
             _ => None,
         };
-        if let Some(k) = kind {
-            if !out.contains(&k) {
-                out.push(k);
-            }
+        if let Some(k) = kind
+            && !out.contains(&k)
+        {
+            out.push(k);
         }
     }
     if out.is_empty() {
@@ -699,11 +699,11 @@ pub async fn run_live_eval_with_client(
 
     let mut trace_writer = match &cfg.trace_out {
         Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("failed creating trace dir: {e}"))?;
-                }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating trace dir: {e}"))?;
             }
             let f = std::fs::File::create(path)
                 .map_err(|e| format!("failed creating trace file {}: {e}", path.display()))?;
@@ -966,10 +966,10 @@ impl Accum {
             replayed_from_vcr: resp.meta.replayed_from_vcr,
         };
 
-        if let Some(w) = trace_writer {
-            if let Ok(line) = serde_json::to_string(&rec) {
-                let _ = writeln!(w, "{line}");
-            }
+        if let Some(w) = trace_writer
+            && let Ok(line) = serde_json::to_string(&rec)
+        {
+            let _ = writeln!(w, "{line}");
         }
         if judge.verdict != Some(true) && self.sample_misses.len() < 5 {
             self.sample_misses.push(rec);
@@ -1919,16 +1919,17 @@ pub fn render_live_eval_markdown(report: &LiveEvalReport) -> String {
         .results
         .iter()
         .find(|r| r.system_name == LiveSystemKind::CompressLlmVNext.display_name());
-    if let (Some(raw), Some(cmp)) = (raw_sys, cmp_sys) {
-        if cmp.total_input_tokens > 0 && raw.total_input_tokens > 0 {
-            let ratio = raw.total_input_tokens as f64 / cmp.total_input_tokens as f64;
-            let saved_pct = ((raw.total_input_tokens as f64 - cmp.total_input_tokens as f64)
-                / raw.total_input_tokens as f64)
-                * 100.0;
-            out.push_str(&format!(
+    if let (Some(raw), Some(cmp)) = (raw_sys, cmp_sys)
+        && cmp.total_input_tokens > 0
+        && raw.total_input_tokens > 0
+    {
+        let ratio = raw.total_input_tokens as f64 / cmp.total_input_tokens as f64;
+        let saved_pct = ((raw.total_input_tokens as f64 - cmp.total_input_tokens as f64)
+            / raw.total_input_tokens as f64)
+            * 100.0;
+        out.push_str(&format!(
                 "- Input Compression (CompressLLM vNext vs RawFullContext): **{ratio:.2}x** (`{saved_pct:.1}%` fewer input tokens)\n"
             ));
-        }
     }
 
     let total_trunc_ans: usize = report

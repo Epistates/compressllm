@@ -230,10 +230,10 @@ impl AnthropicRenderer {
         // A native message is cached if a breakpoint falls on any block it covers.
         let mut native_bp: BTreeSet<usize> = BTreeSet::new();
         for (idx, (_, _, _, turn)) in stable_history.iter().enumerate() {
-            if let Some(n) = turn.and_then(|t| native.index_of(t)) {
-                if bp_set.contains(&idx) {
-                    native_bp.insert(n);
-                }
+            if let Some(n) = turn.and_then(|t| native.index_of(t))
+                && bp_set.contains(&idx)
+            {
+                native_bp.insert(n);
             }
         }
         let mut native_emitted: BTreeSet<usize> = BTreeSet::new();
@@ -256,11 +256,12 @@ impl AnthropicRenderer {
             if bp_set.contains(&idx) {
                 part["cache_control"] = json!({ "type": "ephemeral" });
             }
-            if let Some(g) = msg_groups.last_mut() {
-                if g.role == r && !g.sealed {
-                    g.parts.push(part);
-                    continue;
-                }
+            if let Some(g) = msg_groups.last_mut()
+                && g.role == r
+                && !g.sealed
+            {
+                g.parts.push(part);
+                continue;
             }
             msg_groups.push(AnthropicGroup::plain(r, vec![part]));
         }

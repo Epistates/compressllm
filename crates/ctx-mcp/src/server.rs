@@ -266,12 +266,11 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> McpServer<S> {
 
     /// Handles one decoded message. Responses from the client (no `method`) are ignored.
     async fn handle_value(&self, value: Value) -> Option<JsonRpcResponse> {
-        if let Value::Object(map) = &value {
-            if !map.contains_key("method")
-                && (map.contains_key("result") || map.contains_key("error"))
-            {
-                return None;
-            }
+        if let Value::Object(map) = &value
+            && !map.contains_key("method")
+            && (map.contains_key("result") || map.contains_key("error"))
+        {
+            return None;
         }
         let req: JsonRpcRequest = match serde_json::from_value(value) {
             Ok(r) => r,

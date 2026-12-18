@@ -76,17 +76,16 @@ pub fn load_locomo_json(raw: &str) -> Result<Vec<ExternalConversation>, String> 
 
         let mut sessions: BTreeMap<u32, (&Vec<Value>, Option<String>)> = BTreeMap::new();
         for (k, v) in conv {
-            if let Some(rest) = k.strip_prefix("session_") {
-                if let Ok(num) = rest.parse::<u32>() {
-                    if let Some(arr) = v.as_array() {
-                        let ts_key = format!("session_{num}_date_time");
-                        let ts = conv
-                            .get(&ts_key)
-                            .map(value_to_clean_string)
-                            .filter(|s| !s.is_empty());
-                        sessions.insert(num, (arr, ts));
-                    }
-                }
+            if let Some(rest) = k.strip_prefix("session_")
+                && let Ok(num) = rest.parse::<u32>()
+                && let Some(arr) = v.as_array()
+            {
+                let ts_key = format!("session_{num}_date_time");
+                let ts = conv
+                    .get(&ts_key)
+                    .map(value_to_clean_string)
+                    .filter(|s| !s.is_empty());
+                sessions.insert(num, (arr, ts));
             }
         }
 
@@ -300,11 +299,11 @@ pub fn token_f1_score(prediction: &str, reference: &str) -> f64 {
 
     let mut common = 0usize;
     for t in &ref_toks {
-        if let Some(cnt) = pred_counts.get_mut(t.as_str()) {
-            if *cnt > 0 {
-                *cnt -= 1;
-                common += 1;
-            }
+        if let Some(cnt) = pred_counts.get_mut(t.as_str())
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            common += 1;
         }
     }
 

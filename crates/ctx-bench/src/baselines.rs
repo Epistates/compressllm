@@ -105,7 +105,7 @@ impl LlmCaller for BenchLlm {
         let n = self
             .attempt
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if user_prompt.contains("FAILED") && n % 3 == 0 {
+        if user_prompt.contains("FAILED") && n.is_multiple_of(3) {
             return Ok("All tests passed cleanly with 0 errors [1]".into());
         }
         Ok("Summary preserving state changes and outcomes [1]".into())

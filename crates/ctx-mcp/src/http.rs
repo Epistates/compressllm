@@ -153,10 +153,9 @@ fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     if let Some(v) = headers
         .get(hyper::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+        && let Some(rest) = v.trim().strip_prefix("Bearer ")
     {
-        if let Some(rest) = v.trim().strip_prefix("Bearer ") {
-            candidates.push(rest.trim());
-        }
+        candidates.push(rest.trim());
     }
     candidates
         .iter()
@@ -243,10 +242,10 @@ impl<S: BlobStore + RefStore + FtsIndex + ConversationStore + 'static> LocalApiP
         let path = parts.uri.path().to_owned();
         let dialect = Dialect::from_path(&path);
 
-        if let Some(expected) = &self.config.auth_token {
-            if !token_matches(&parts.headers, expected) {
-                return error_response(dialect, 401, "missing or invalid proxy token");
-            }
+        if let Some(expected) = &self.config.auth_token
+            && !token_matches(&parts.headers, expected)
+        {
+            return error_response(dialect, 401, "missing or invalid proxy token");
         }
 
         match (&parts.method, path.as_str()) {

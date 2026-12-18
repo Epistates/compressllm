@@ -202,18 +202,18 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
             (k.config().tenant.clone(), k.config().session_tag.clone())
         };
 
-        if let Some(scope_bytes) = session.store.get_state_kv(&tenant, "scopes:v1").await? {
-            if let Ok(facts) = serde_json::from_slice::<Vec<PromotedFact>>(&scope_bytes) {
-                session.scopes.import_facts(&tenant, facts)?;
-            }
+        if let Some(scope_bytes) = session.store.get_state_kv(&tenant, "scopes:v1").await?
+            && let Ok(facts) = serde_json::from_slice::<Vec<PromotedFact>>(&scope_bytes)
+        {
+            session.scopes.import_facts(&tenant, facts)?;
         }
 
         let audit_key = format!("audit:{session_tag}");
-        if let Some(audit_bytes) = session.store.get_state_kv(&tenant, &audit_key).await? {
-            if let Ok(records) = serde_json::from_slice::<Vec<TurnAuditRecord>>(&audit_bytes) {
-                let mut log = session.audit_log.lock().await;
-                log.import_records(records);
-            }
+        if let Some(audit_bytes) = session.store.get_state_kv(&tenant, &audit_key).await?
+            && let Ok(records) = serde_json::from_slice::<Vec<TurnAuditRecord>>(&audit_bytes)
+        {
+            let mut log = session.audit_log.lock().await;
+            log.import_records(records);
         }
 
         if let Some(resumed) = persist::resume(
@@ -384,43 +384,36 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             .index_atoms(&tenant, branch_id, next_turn_est, blob_id, &atoms)
             .await?;
 
-        if self.policy.auto_embed_on_ingest {
-            if let Some(emb) = &self.embedder {
-                if eff_sensitivity.can_egress_to(emb.max_allowed_sensitivity()) && !atoms.is_empty()
-                {
-                    let texts: Vec<String> = atoms.iter().map(|a| a.text.clone()).collect();
-                    match emb.embed_documents(&texts).await {
-                        Ok(vecs) if vecs.len() == atoms.len() => {
-                            let pairs: Vec<(ctx_core::AtomId, Vec<f32>)> = atoms
-                                .iter()
-                                .zip(vecs)
-                                .map(|(a, v)| (a.atom_id, v))
-                                .collect();
-                            if let Err(e) = self
-                                .store
-                                .index_atom_embeddings(
-                                    &tenant,
-                                    branch_id,
-                                    next_turn_est,
-                                    blob_id,
-                                    &pairs,
-                                )
-                                .await
-                            {
-                                warn!(error = %e, "non-fatal embedding persistence failure");
-                            }
-                        }
-                        Ok(vecs) => {
-                            warn!(
-                                expected = atoms.len(),
-                                got = vecs.len(),
-                                "embedder returned unexpected vector count; keeping I8 liveness"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(error = ?e, "non-fatal embedder outage during ingest; keeping I8 liveness");
-                        }
+        if self.policy.auto_embed_on_ingest
+            && let Some(emb) = &self.embedder
+            && eff_sensitivity.can_egress_to(emb.max_allowed_sensitivity())
+            && !atoms.is_empty()
+        {
+            let texts: Vec<String> = atoms.iter().map(|a| a.text.clone()).collect();
+            match emb.embed_documents(&texts).await {
+                Ok(vecs) if vecs.len() == atoms.len() => {
+                    let pairs: Vec<(ctx_core::AtomId, Vec<f32>)> = atoms
+                        .iter()
+                        .zip(vecs)
+                        .map(|(a, v)| (a.atom_id, v))
+                        .collect();
+                    if let Err(e) = self
+                        .store
+                        .index_atom_embeddings(&tenant, branch_id, next_turn_est, blob_id, &pairs)
+                        .await
+                    {
+                        warn!(error = %e, "non-fatal embedding persistence failure");
                     }
+                }
+                Ok(vecs) => {
+                    warn!(
+                        expected = atoms.len(),
+                        got = vecs.len(),
+                        "embedder returned unexpected vector count; keeping I8 liveness"
+                    );
+                }
+                Err(e) => {
+                    warn!(error = ?e, "non-fatal embedder outage during ingest; keeping I8 liveness");
                 }
             }
         }
@@ -448,22 +441,22 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                     isolated_input,
                     ..
                 } => {
-                    if let Ok(class) = self.classifier.classify(&isolated_input).await {
-                        if let Some(rule_text) = class.new_rule {
-                            {
-                                let mut k = self.kernel.lock().await;
-                                let mut rule = ConstraintInput::new(
-                                    branch_id,
-                                    AuthorityTier::User,
-                                    rule_text,
-                                    timestamp_ns,
-                                )
-                                .with_sensitivity(eff_sensitivity);
-                                rule.supersede_id = class.supersedes;
-                                k.pin_constraint(rule, self.estimator.as_ref())?;
-                            }
-                            self.persist_checkpoint().await?;
+                    if let Ok(class) = self.classifier.classify(&isolated_input).await
+                        && let Some(rule_text) = class.new_rule
+                    {
+                        {
+                            let mut k = self.kernel.lock().await;
+                            let mut rule = ConstraintInput::new(
+                                branch_id,
+                                AuthorityTier::User,
+                                rule_text,
+                                timestamp_ns,
+                            )
+                            .with_sensitivity(eff_sensitivity);
+                            rule.supersede_id = class.supersedes;
+                            k.pin_constraint(rule, self.estimator.as_ref())?;
                         }
+                        self.persist_checkpoint().await?;
                     }
                 }
                 Effect::RunCompactionJob(job) => {
@@ -935,260 +928,255 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         active_query: Option<&str>,
     ) -> Result<RenderedTurn, RuntimeError> {
         // 1. Read-time Prefetch Routing (strictly placed into Post-Turn Ephemeral Tail)
-        if let Some(q) = active_query {
-            if !q.trim().is_empty() {
-                let (tenant, page_limit) = {
-                    let k = self.kernel.lock().await;
-                    (
-                        k.config().tenant.clone(),
-                        k.config().budget.page_token_limit,
-                    )
-                };
-                let fts_res = self
-                    .store
-                    .ctx_query(
-                        &tenant,
-                        &CtxQueryRequest {
-                            branch_id,
-                            mode: QueryMode::Bm25 { text: q.to_owned() },
-                            max_samples: 6,
-                            page_token_limit: page_limit,
-                        },
-                    )
-                    .await
-                    .ok();
+        if let Some(q) = active_query
+            && !q.trim().is_empty()
+        {
+            let (tenant, page_limit) = {
+                let k = self.kernel.lock().await;
+                (
+                    k.config().tenant.clone(),
+                    k.config().budget.page_token_limit,
+                )
+            };
+            let fts_res = self
+                .store
+                .ctx_query(
+                    &tenant,
+                    &CtxQueryRequest {
+                        branch_id,
+                        mode: QueryMode::Bm25 { text: q.to_owned() },
+                        max_samples: 6,
+                        page_token_limit: page_limit,
+                    },
+                )
+                .await
+                .ok();
 
-                let fused_samples = if let Some(emb) = &self.embedder {
-                    let mut dense_hits = Vec::new();
-                    if let Ok(q_vec) = emb.embed_query(q).await {
-                        if let Ok(hits) = self
-                            .store
-                            .vector_query(&tenant, branch_id, &q_vec, Some(q), 6)
-                            .await
-                        {
-                            dense_hits = hits;
+            let fused_samples = if let Some(emb) = &self.embedder {
+                let mut dense_hits = Vec::new();
+                if let Ok(q_vec) = emb.embed_query(q).await
+                    && let Ok(hits) = self
+                        .store
+                        .vector_query(&tenant, branch_id, &q_vec, Some(q), 6)
+                        .await
+                {
+                    dense_hits = hits;
+                }
+                let sparse = fts_res.map(|r| r.samples).unwrap_or_default();
+                let combined = fuse_rrf_matches(&sparse, &dense_hits, 6);
+                if combined.is_empty() {
+                    None
+                } else {
+                    Some(combined)
+                }
+            } else {
+                fts_res.map(|r| r.samples)
+            };
+
+            let (candidates, fact_tail_notes) = {
+                let k = self.kernel.lock().await;
+                let b = k.branch(branch_id)?;
+                let hot_l0_blobs: std::collections::BTreeSet<BlobId> = b
+                    .l0()
+                    .to_vec()
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        ctx_core::piece::Piece::Verbatim(v) => Some(v.span.blob_id),
+                        _ => None,
+                    })
+                    .collect();
+
+                let mut blob_to_handle: std::collections::BTreeMap<BlobId, (HandleId, u32)> =
+                    std::collections::BTreeMap::new();
+                for (&h, entry) in b.handles().iter() {
+                    if !entry
+                        .sensitivity
+                        .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
+                    {
+                        continue;
+                    }
+                    if entry
+                        .sources
+                        .iter()
+                        .any(|s| !hot_l0_blobs.contains(&s.blob_id))
+                    {
+                        for s in &entry.sources {
+                            blob_to_handle
+                                .entry(s.blob_id)
+                                .or_insert((h, entry.raw_total_tokens));
                         }
                     }
-                    let sparse = fts_res.map(|r| r.samples).unwrap_or_default();
-                    let combined = fuse_rrf_matches(&sparse, &dense_hits, 6);
-                    if combined.is_empty() {
-                        None
-                    } else {
-                        Some(combined)
-                    }
-                } else {
-                    fts_res.map(|r| r.samples)
-                };
+                }
 
-                let (candidates, fact_tail_notes) = {
-                    let k = self.kernel.lock().await;
-                    let b = k.branch(branch_id)?;
-                    let hot_l0_blobs: std::collections::BTreeSet<BlobId> = b
-                        .l0()
-                        .to_vec()
-                        .into_iter()
-                        .filter_map(|p| match p {
-                            ctx_core::piece::Piece::Verbatim(v) => Some(v.span.blob_id),
-                            _ => None,
-                        })
-                        .collect();
-
-                    let mut blob_to_handle: std::collections::BTreeMap<BlobId, (HandleId, u32)> =
-                        std::collections::BTreeMap::new();
-                    for (&h, entry) in b.handles().iter() {
-                        if !entry
-                            .sensitivity
-                            .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
-                        {
+                let mut cands = Vec::new();
+                let mut seen_handles = std::collections::BTreeSet::new();
+                if let Some(samples) = fused_samples {
+                    for m in samples {
+                        if hot_l0_blobs.contains(&m.blob_id) {
                             continue;
                         }
-                        if entry
-                            .sources
-                            .iter()
-                            .any(|s| !hot_l0_blobs.contains(&s.blob_id))
+                        if let Some(&(h, raw_tokens)) = blob_to_handle.get(&m.blob_id)
+                            && seen_handles.insert(h)
                         {
-                            for s in &entry.sources {
-                                blob_to_handle
-                                    .entry(s.blob_id)
-                                    .or_insert((h, entry.raw_total_tokens));
-                            }
-                        }
-                    }
-
-                    let mut cands = Vec::new();
-                    let mut seen_handles = std::collections::BTreeSet::new();
-                    if let Some(samples) = fused_samples {
-                        for m in samples {
-                            if hot_l0_blobs.contains(&m.blob_id) {
-                                continue;
-                            }
-                            if let Some(&(h, raw_tokens)) = blob_to_handle.get(&m.blob_id) {
-                                if seen_handles.insert(h) {
-                                    cands.push(ArchivedCandidate {
-                                        handle: h,
-                                        excerpt: m.excerpt,
-                                        entities: Vec::new(),
-                                        score_bps: m.score_bps.max(3_500),
-                                        raw_tokens,
-                                    });
-                                    if cands.len() >= 5 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if cands.is_empty() {
-                        let matching_handles: Vec<_> =
-                            b.handles()
-                                .iter()
-                                .filter(|(_, entry)| {
-                                    entry.sensitivity.can_egress_to(
-                                        self.prefetch_router.max_allowed_sensitivity(),
-                                    ) && entry
-                                        .sources
-                                        .iter()
-                                        .any(|s| !hot_l0_blobs.contains(&s.blob_id))
-                                })
-                                .collect();
-                        cands = matching_handles
-                            .into_iter()
-                            .rev()
-                            .take(5)
-                            .map(|(h, entry)| {
-                                let excerpt = entry
-                                    .sources
-                                    .first()
-                                    .and_then(|s| k.blobs().get(&s.blob_id))
-                                    .map(|sb| {
-                                        if sb.bytes.is_empty() {
-                                            sb.preview.clone()
-                                        } else {
-                                            String::from_utf8_lossy(&sb.bytes)
-                                                .chars()
-                                                .take(120)
-                                                .collect()
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                ArchivedCandidate {
-                                    handle: *h,
-                                    excerpt,
-                                    entities: Vec::new(),
-                                    score_bps: 3_000,
-                                    raw_tokens: entry.raw_total_tokens,
-                                }
-                            })
-                            .collect();
-                    }
-
-                    let q_keywords: Vec<String> = q
-                        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                        .map(|t| t.to_ascii_lowercase())
-                        .filter(|t| t.len() >= 3)
-                        .collect();
-                    let active_facts = b.overlay().active_facts_with_previous();
-                    let show_all_facts = active_facts.len() <= 6;
-                    let mut fact_notes = Vec::new();
-                    for (slot, entry, prev) in active_facts {
-                        let val_lower = entry.value.to_ascii_lowercase();
-                        let prev_lower = prev.map(|p| p.value.to_ascii_lowercase());
-                        let relevant = show_all_facts
-                            || q_keywords.iter().any(|kw| {
-                                slot.contains(kw.as_str())
-                                    || val_lower.contains(kw.as_str())
-                                    || prev_lower
-                                        .as_deref()
-                                        .is_some_and(|pv| pv.contains(kw.as_str()))
+                            cands.push(ArchivedCandidate {
+                                handle: h,
+                                excerpt: m.excerpt,
+                                entities: Vec::new(),
+                                score_bps: m.score_bps.max(3_500),
+                                raw_tokens,
                             });
-                        if relevant {
-                            let note = match prev {
-                                Some(p) => format!(
-                                    "[active_fact: {slot}={} (was: {})]",
-                                    entry.value, p.value
-                                ),
-                                None => format!("[active_fact: {slot}={}]", entry.value),
-                            };
-                            fact_notes.push(note);
-                            if fact_notes.len() >= 6 {
+                            if cands.len() >= 5 {
                                 break;
                             }
                         }
                     }
+                }
 
-                    let dossier_entities = collect_query_dossier_entities(b.overlay(), q);
-                    let mut dossier_count = 0usize;
-                    for ent in dossier_entities {
-                        for line in b.overlay().entity_dossier(&ent, 4) {
-                            fact_notes.push(format!("[entity_dossier: {ent}: {line}]"));
-                            dossier_count += 1;
-                            if dossier_count >= 8 {
-                                break;
+                if cands.is_empty() {
+                    let matching_handles: Vec<_> = b
+                        .handles()
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry
+                                .sensitivity
+                                .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
+                                && entry
+                                    .sources
+                                    .iter()
+                                    .any(|s| !hot_l0_blobs.contains(&s.blob_id))
+                        })
+                        .collect();
+                    cands = matching_handles
+                        .into_iter()
+                        .rev()
+                        .take(5)
+                        .map(|(h, entry)| {
+                            let excerpt = entry
+                                .sources
+                                .first()
+                                .and_then(|s| k.blobs().get(&s.blob_id))
+                                .map(|sb| {
+                                    if sb.bytes.is_empty() {
+                                        sb.preview.clone()
+                                    } else {
+                                        String::from_utf8_lossy(&sb.bytes)
+                                            .chars()
+                                            .take(120)
+                                            .collect()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            ArchivedCandidate {
+                                handle: *h,
+                                excerpt,
+                                entities: Vec::new(),
+                                score_bps: 3_000,
+                                raw_tokens: entry.raw_total_tokens,
                             }
+                        })
+                        .collect();
+                }
+
+                let q_keywords: Vec<String> = q
+                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                    .map(|t| t.to_ascii_lowercase())
+                    .filter(|t| t.len() >= 3)
+                    .collect();
+                let active_facts = b.overlay().active_facts_with_previous();
+                let show_all_facts = active_facts.len() <= 6;
+                let mut fact_notes = Vec::new();
+                for (slot, entry, prev) in active_facts {
+                    let val_lower = entry.value.to_ascii_lowercase();
+                    let prev_lower = prev.map(|p| p.value.to_ascii_lowercase());
+                    let relevant = show_all_facts
+                        || q_keywords.iter().any(|kw| {
+                            slot.contains(kw.as_str())
+                                || val_lower.contains(kw.as_str())
+                                || prev_lower
+                                    .as_deref()
+                                    .is_some_and(|pv| pv.contains(kw.as_str()))
+                        });
+                    if relevant {
+                        let note = match prev {
+                            Some(p) => {
+                                format!("[active_fact: {slot}={} (was: {})]", entry.value, p.value)
+                            }
+                            None => format!("[active_fact: {slot}={}]", entry.value),
+                        };
+                        fact_notes.push(note);
+                        if fact_notes.len() >= 6 {
+                            break;
                         }
+                    }
+                }
+
+                let dossier_entities = collect_query_dossier_entities(b.overlay(), q);
+                let mut dossier_count = 0usize;
+                for ent in dossier_entities {
+                    for line in b.overlay().entity_dossier(&ent, 4) {
+                        fact_notes.push(format!("[entity_dossier: {ent}: {line}]"));
+                        dossier_count += 1;
                         if dossier_count >= 8 {
                             break;
                         }
                     }
-
-                    (cands, fact_notes)
-                };
-
-                if let Ok(decision) = self.prefetch_router.route(q, &candidates).await {
-                    match decision {
-                        PrefetchDecision::None => {}
-                        PrefetchDecision::Hints(hints) => {
-                            let mut k = self.kernel.lock().await;
-                            for h in hints {
-                                if k.branch(branch_id)
-                                    .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == h))
-                                {
-                                    k.attach_ephemeral_tail(branch_id, h)?;
-                                }
-                            }
-                        }
-                        PrefetchDecision::Mount {
-                            handle,
-                            page,
-                            max_tokens,
-                        } => {
-                            let _ = self.ensure_handle_hydrated(branch_id, handle).await;
-                            let mut k = self.kernel.lock().await;
-                            if let Ok(rp) = k.recall(
-                                branch_id,
-                                Some(handle),
-                                None,
-                                page,
-                                self.estimator.as_ref(),
-                            ) {
-                                let trimmed = ctx_core::assembler::fit_text_to_tokens(
-                                    &rp.content,
-                                    u64::from(max_tokens),
-                                    self.estimator.as_ref(),
-                                    k.calibrator(),
-                                );
-                                let text = format!("[prefetch {handle}: {trimmed}]");
-                                if k.branch(branch_id)
-                                    .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == text))
-                                {
-                                    k.attach_ephemeral_tail(branch_id, text)?;
-                                }
-                            }
-                        }
-                        // A decision this version does not know carries no prefetch.
-                        _ => {}
+                    if dossier_count >= 8 {
+                        break;
                     }
                 }
 
-                if !fact_tail_notes.is_empty() {
-                    let mut k = self.kernel.lock().await;
-                    for note in fact_tail_notes {
-                        if k.branch(branch_id)
-                            .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == note))
-                        {
-                            k.attach_ephemeral_tail(branch_id, note)?;
+                (cands, fact_notes)
+            };
+
+            if let Ok(decision) = self.prefetch_router.route(q, &candidates).await {
+                match decision {
+                    PrefetchDecision::None => {}
+                    PrefetchDecision::Hints(hints) => {
+                        let mut k = self.kernel.lock().await;
+                        for h in hints {
+                            if k.branch(branch_id)
+                                .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == h))
+                            {
+                                k.attach_ephemeral_tail(branch_id, h)?;
+                            }
                         }
+                    }
+                    PrefetchDecision::Mount {
+                        handle,
+                        page,
+                        max_tokens,
+                    } => {
+                        let _ = self.ensure_handle_hydrated(branch_id, handle).await;
+                        let mut k = self.kernel.lock().await;
+                        if let Ok(rp) =
+                            k.recall(branch_id, Some(handle), None, page, self.estimator.as_ref())
+                        {
+                            let trimmed = ctx_core::assembler::fit_text_to_tokens(
+                                &rp.content,
+                                u64::from(max_tokens),
+                                self.estimator.as_ref(),
+                                k.calibrator(),
+                            );
+                            let text = format!("[prefetch {handle}: {trimmed}]");
+                            if k.branch(branch_id)
+                                .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == text))
+                            {
+                                k.attach_ephemeral_tail(branch_id, text)?;
+                            }
+                        }
+                    }
+                    // A decision this version does not know carries no prefetch.
+                    _ => {}
+                }
+            }
+
+            if !fact_tail_notes.is_empty() {
+                let mut k = self.kernel.lock().await;
+                for note in fact_tail_notes {
+                    if k.branch(branch_id)
+                        .is_ok_and(|b| !b.active_tail().iter().any(|e| e.text == note))
+                    {
+                        k.attach_ephemeral_tail(branch_id, note)?;
                     }
                 }
             }
@@ -1513,32 +1501,28 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                     },
                 )
                 .await
+                && !sub_res.samples.is_empty()
             {
-                if !sub_res.samples.is_empty() {
-                    total_matches = total_matches.max(sub_res.total_matches);
-                    aux_lists.push(sub_res.samples);
-                }
+                total_matches = total_matches.max(sub_res.total_matches);
+                aux_lists.push(sub_res.samples);
             }
         }
 
-        if let Some(emb) = &self.embedder {
-            if let Ok(q_vec) = emb.embed_query(&args.query).await {
-                if let Ok(dense_hits) = self
-                    .store
-                    .vector_query(
-                        &tenant,
-                        branch_id,
-                        &q_vec,
-                        Some(&args.query),
-                        clamped_samples,
-                    )
-                    .await
-                {
-                    if !dense_hits.is_empty() {
-                        aux_lists.push(dense_hits);
-                    }
-                }
-            }
+        if let Some(emb) = &self.embedder
+            && let Ok(q_vec) = emb.embed_query(&args.query).await
+            && let Ok(dense_hits) = self
+                .store
+                .vector_query(
+                    &tenant,
+                    branch_id,
+                    &q_vec,
+                    Some(&args.query),
+                    clamped_samples,
+                )
+                .await
+            && !dense_hits.is_empty()
+        {
+            aux_lists.push(dense_hits);
         }
 
         if !aux_lists.is_empty() {
@@ -1630,11 +1614,10 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                     },
                 )
                 .await
+                && !sub_res.samples.is_empty()
             {
-                if !sub_res.samples.is_empty() {
-                    total_matches = total_matches.max(sub_res.total_matches);
-                    hop2_lists.push(sub_res.samples);
-                }
+                total_matches = total_matches.max(sub_res.total_matches);
+                hop2_lists.push(sub_res.samples);
             }
         }
 
@@ -1649,10 +1632,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                 clamped_samples,
             )
             .await
+            && !ppr_hits.is_empty()
         {
-            if !ppr_hits.is_empty() {
-                hop2_lists.push(ppr_hits);
-            }
+            hop2_lists.push(ppr_hits);
         }
 
         if !hop2_lists.is_empty() {
@@ -2055,10 +2037,10 @@ pub fn extract_recall_subqueries(query: &str) -> Vec<String> {
             let mut right_terms: Vec<String> = rp.into_iter().chain(rc).collect();
             let left_terms: Vec<String> = lp.into_iter().chain(lc).collect();
             if !left_terms.is_empty() && !right_terms.is_empty() {
-                if let Some(anchor) = left_terms.first() {
-                    if !right_terms.iter().any(|t| t.eq_ignore_ascii_case(anchor)) {
-                        right_terms.insert(0, anchor.clone());
-                    }
+                if let Some(anchor) = left_terms.first()
+                    && !right_terms.iter().any(|t| t.eq_ignore_ascii_case(anchor))
+                {
+                    right_terms.insert(0, anchor.clone());
                 }
                 right_terms.truncate(6);
                 push_unique_subquery(&mut out, &raw_lower, right_terms.join(" "));
@@ -2384,44 +2366,44 @@ pub fn extract_hop2_bridge_queries(
         };
         push_unique_subquery(&mut out, &raw_lower, cand);
     }
-    if out.len() < 2 {
-        if let Some(first_bridge) = bridge_entities.first() {
-            let mut terms = Vec::new();
-            if let Some(ref a) = anchor {
-                terms.push(a.clone());
-            }
-            terms.push(first_bridge.clone());
-            for kw in q_common.iter().take(2) {
-                if !terms.iter().any(|t| t.eq_ignore_ascii_case(kw)) {
-                    terms.push(kw.clone());
-                }
-            }
-            push_unique_subquery(&mut out, &raw_lower, terms.join(" "));
+    if out.len() < 2
+        && let Some(first_bridge) = bridge_entities.first()
+    {
+        let mut terms = Vec::new();
+        if let Some(ref a) = anchor {
+            terms.push(a.clone());
         }
+        terms.push(first_bridge.clone());
+        for kw in q_common.iter().take(2) {
+            if !terms.iter().any(|t| t.eq_ignore_ascii_case(kw)) {
+                terms.push(kw.clone());
+            }
+        }
+        push_unique_subquery(&mut out, &raw_lower, terms.join(" "));
     }
-    if out.len() < 2 {
-        if let Some(second_bridge) = bridge_entities.get(1) {
-            let mut terms = Vec::new();
-            if let Some(ref a) = anchor {
-                terms.push(a.clone());
-            }
-            terms.push(second_bridge.clone());
-            if let Some(kw) = q_common.first() {
-                if !terms.iter().any(|t| t.eq_ignore_ascii_case(kw)) {
-                    terms.push(kw.clone());
-                }
-            }
-            push_unique_subquery(&mut out, &raw_lower, terms.join(" "));
+    if out.len() < 2
+        && let Some(second_bridge) = bridge_entities.get(1)
+    {
+        let mut terms = Vec::new();
+        if let Some(ref a) = anchor {
+            terms.push(a.clone());
         }
+        terms.push(second_bridge.clone());
+        if let Some(kw) = q_common.first()
+            && !terms.iter().any(|t| t.eq_ignore_ascii_case(kw))
+        {
+            terms.push(kw.clone());
+        }
+        push_unique_subquery(&mut out, &raw_lower, terms.join(" "));
     }
-    if out.len() < 2 {
-        if let Some(bg2) = nominal_bigrams.get(1) {
-            let cand = match &anchor {
-                Some(a) => format!("{a} \"{bg2}\""),
-                None => format!("\"{bg2}\""),
-            };
-            push_unique_subquery(&mut out, &raw_lower, cand);
-        }
+    if out.len() < 2
+        && let Some(bg2) = nominal_bigrams.get(1)
+    {
+        let cand = match &anchor {
+            Some(a) => format!("{a} \"{bg2}\""),
+            None => format!("\"{bg2}\""),
+        };
+        push_unique_subquery(&mut out, &raw_lower, cand);
     }
 
     out.truncate(2);

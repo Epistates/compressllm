@@ -530,7 +530,7 @@ impl HandleId {
                 format!("{}k", (raw_tokens + 500) / 1000)
             } else if raw_tokens >= 1_000 {
                 let tenths = (raw_tokens + 50) / 100;
-                if tenths % 10 == 0 {
+                if tenths.is_multiple_of(10) {
                     format!("{}k", tenths / 10)
                 } else {
                     format!("{}.{}k", tenths / 10, tenths % 10)

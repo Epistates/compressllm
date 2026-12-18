@@ -454,19 +454,20 @@ fn dst_fault_injected_chaos_simulation() {
                         .unwrap_err();
                     assert!(matches!(err, KernelError::AuthorityViolation(_)));
 
-                    if let Some((bid, _)) = oracle_blobs[&branch_id].first().cloned() {
-                        if !redacted.contains(&bid) && rng.random_bool(0.2) {
-                            kernel
-                                .step(
-                                    KernelEvent::RedactBlob {
-                                        blob_id: bid,
-                                        reason: RedactionReason::Pii,
-                                    },
-                                    active_est.as_ref(),
-                                )
-                                .unwrap();
-                            redacted.insert(bid);
-                        }
+                    if let Some((bid, _)) = oracle_blobs[&branch_id].first().cloned()
+                        && !redacted.contains(&bid)
+                        && rng.random_bool(0.2)
+                    {
+                        kernel
+                            .step(
+                                KernelEvent::RedactBlob {
+                                    blob_id: bid,
+                                    reason: RedactionReason::Pii,
+                                },
+                                active_est.as_ref(),
+                            )
+                            .unwrap();
+                        redacted.insert(bid);
                     }
                 }
                 _ => {

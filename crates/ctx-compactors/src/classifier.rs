@@ -40,31 +40,29 @@ fn find_superseding_target(
     lower: &str,
     active_constraints: &[(ConstraintId, String, ctx_core::AuthorityTier)],
 ) -> Option<ConstraintId> {
-    if let Some(after_from) = lower.split("switch from ").nth(1) {
-        if let Some(old_term) = after_from.split(" to ").next() {
-            let needle = old_term.trim();
-            if needle.len() >= 3 {
-                if let Some((cid, _, _)) = active_constraints
-                    .iter()
-                    .find(|(_, text, _)| text.to_ascii_lowercase().contains(needle))
-                {
-                    return Some(*cid);
-                }
-            }
+    if let Some(after_from) = lower.split("switch from ").nth(1)
+        && let Some(old_term) = after_from.split(" to ").next()
+    {
+        let needle = old_term.trim();
+        if needle.len() >= 3
+            && let Some((cid, _, _)) = active_constraints
+                .iter()
+                .find(|(_, text, _)| text.to_ascii_lowercase().contains(needle))
+        {
+            return Some(*cid);
         }
     }
 
-    if let Some(after_instead) = lower.split("instead of ").nth(1) {
-        if let Some(old_term) = after_instead.split([',', '.', ';']).next() {
-            let needle = old_term.trim();
-            if needle.len() >= 3 {
-                if let Some((cid, _, _)) = active_constraints
-                    .iter()
-                    .find(|(_, text, _)| text.to_ascii_lowercase().contains(needle))
-                {
-                    return Some(*cid);
-                }
-            }
+    if let Some(after_instead) = lower.split("instead of ").nth(1)
+        && let Some(old_term) = after_instead.split([',', '.', ';']).next()
+    {
+        let needle = old_term.trim();
+        if needle.len() >= 3
+            && let Some((cid, _, _)) = active_constraints
+                .iter()
+                .find(|(_, text, _)| text.to_ascii_lowercase().contains(needle))
+        {
+            return Some(*cid);
         }
     }
 
@@ -81,29 +79,27 @@ fn find_superseding_target(
                 .and_then(|s| s.split(" for ").next())
                 .unwrap_or(phrase)
                 .trim();
-            if target_term.len() >= 3 {
-                if let Some((cid, _, _)) = active_constraints
+            if target_term.len() >= 3
+                && let Some((cid, _, _)) = active_constraints
                     .iter()
                     .find(|(_, text, _)| text.to_ascii_lowercase().contains(target_term))
-                {
-                    return Some(*cid);
-                }
+            {
+                return Some(*cid);
             }
         }
     }
 
-    if lower.contains("moved to ")
-        || (lower.contains("live in ") && (lower.contains("actually") || lower.contains("now ")))
-    {
-        if let Some((cid, _, _)) = active_constraints.iter().find(|(_, text, _)| {
+    if (lower.contains("moved to ")
+        || (lower.contains("live in ") && (lower.contains("actually") || lower.contains("now "))))
+        && let Some((cid, _, _)) = active_constraints.iter().find(|(_, text, _)| {
             let t = text.to_ascii_lowercase();
             t.contains("live in")
                 || t.contains("moved to")
                 || t.contains("based in")
                 || t.contains("location")
-        }) {
-            return Some(*cid);
-        }
+        })
+    {
+        return Some(*cid);
     }
 
     if lower.contains("switched to ") || lower.contains("now prefer ") || lower.contains("prefer ")
@@ -138,10 +134,8 @@ fn find_superseding_target(
                     }
                 }
             }
-            if !tied {
-                if let Some((_, cid)) = best {
-                    return Some(cid);
-                }
+            if !tied && let Some((_, cid)) = best {
+                return Some(cid);
             }
         }
     }

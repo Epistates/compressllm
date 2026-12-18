@@ -197,12 +197,10 @@ impl CompactorStage for ChainedCompactorStage {
         if job
             .max_sensitivity
             .can_egress_to(self.primary.max_allowed_sensitivity())
+            && let Ok(draft) = self.primary.compact(job).await
+            && !draft.text.trim().is_empty()
         {
-            if let Ok(draft) = self.primary.compact(job).await {
-                if !draft.text.trim().is_empty() {
-                    return Ok(draft);
-                }
-            }
+            return Ok(draft);
         }
         self.fallback.compact(job).await
     }

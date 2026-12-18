@@ -1022,10 +1022,11 @@ impl SessionKernel {
             if self.redacted_blobs.contains(&src.blob_id) {
                 continue;
             }
-            if let Some(blob) = self.blobs.get(&src.blob_id) {
-                if blob.payload_evicted && seen.insert(src.blob_id) {
-                    missing.push(src.blob_id);
-                }
+            if let Some(blob) = self.blobs.get(&src.blob_id)
+                && blob.payload_evicted
+                && seen.insert(src.blob_id)
+            {
+                missing.push(src.blob_id);
             }
         }
         Ok(missing)
@@ -1275,10 +1276,11 @@ impl SessionKernel {
             if self.redacted_blobs.contains(blob_id) {
                 continue;
             }
-            if let Some(blob) = self.blobs.get(blob_id) {
-                if blob.payload_evicted && seen.insert(*blob_id) {
-                    missing.push(*blob_id);
-                }
+            if let Some(blob) = self.blobs.get(blob_id)
+                && blob.payload_evicted
+                && seen.insert(*blob_id)
+            {
+                missing.push(*blob_id);
             }
         }
         Ok(missing)
@@ -1853,18 +1855,19 @@ impl SessionKernel {
         }
 
         // Isolated constraint extraction effect for verbatim User turns only (`I3`).
-        if role == TurnRole::User && authority == AuthorityTier::User {
-            if let Ok(text_utf8) = std::str::from_utf8(&bytes) {
-                let b = self.branches.get(&branch_id).expect("checked");
-                let isolated_input = b
-                    .constraints
-                    .isolated_superseding_input(text_utf8, authority)?;
-                output.effects.push(Effect::RunConstraintClassifier {
-                    branch_id,
-                    turn_seq,
-                    isolated_input,
-                });
-            }
+        if role == TurnRole::User
+            && authority == AuthorityTier::User
+            && let Ok(text_utf8) = std::str::from_utf8(&bytes)
+        {
+            let b = self.branches.get(&branch_id).expect("checked");
+            let isolated_input = b
+                .constraints
+                .isolated_superseding_input(text_utf8, authority)?;
+            output.effects.push(Effect::RunConstraintClassifier {
+                branch_id,
+                turn_seq,
+                isolated_input,
+            });
         }
 
         // Mint immutable branch-monotonic handle for recallability.
@@ -1991,19 +1994,20 @@ impl SessionKernel {
                     .insert(uri.clone(), (new_pid, blob_id, handle));
             }
 
-            if caller_supplied_entities && matched_historical {
-                if let Some(first_ent) = entities.first() {
-                    let timeline = b.overlay.entity_timeline(first_ent);
-                    if timeline.len() > 1 {
-                        b.active_tail.push(EphemeralTailEntry {
-                            text: format!(
-                                "[hint: {} has {} earlier entries; inspect via recall if needed]",
-                                first_ent.label(),
-                                timeline.len() - 1
-                            ),
-                            remaining_ttl: 1,
-                        });
-                    }
+            if caller_supplied_entities
+                && matched_historical
+                && let Some(first_ent) = entities.first()
+            {
+                let timeline = b.overlay.entity_timeline(first_ent);
+                if timeline.len() > 1 {
+                    b.active_tail.push(EphemeralTailEntry {
+                        text: format!(
+                            "[hint: {} has {} earlier entries; inspect via recall if needed]",
+                            first_ent.label(),
+                            timeline.len() - 1
+                        ),
+                        remaining_ttl: 1,
+                    });
                 }
             }
         }
@@ -3352,14 +3356,13 @@ impl SessionKernel {
                 if let Some(blob) = self.blobs.get(&src.blob_id) {
                     for atom in &blob.atoms {
                         if atom.span.is_subspan_of(src) || src.is_subspan_of(&atom.span) {
-                            if let Some(ref q) = query {
-                                if !atom
+                            if let Some(ref q) = query
+                                && !atom
                                     .text
                                     .to_ascii_lowercase()
                                     .contains(&q.to_ascii_lowercase())
-                                {
-                                    continue;
-                                }
+                            {
+                                continue;
                             }
                             matched_atoms.push(atom.clone());
                         }
@@ -3632,14 +3635,15 @@ impl SessionKernel {
             }
         }
 
-        if let Some(actual) = reported_requested_tokens.filter(|&a| a > 0) {
-            if estimated_tokens > 0 && actual > estimated_tokens {
-                let scaled_actual = actual
-                    .saturating_mul(self.calibrator.multiplier_bps.max(10_000))
-                    .div_ceil(10_000);
-                self.calibrator
-                    .observe_overflow(estimated_tokens, scaled_actual);
-            }
+        if let Some(actual) = reported_requested_tokens.filter(|&a| a > 0)
+            && estimated_tokens > 0
+            && actual > estimated_tokens
+        {
+            let scaled_actual = actual
+                .saturating_mul(self.calibrator.multiplier_bps.max(10_000))
+                .div_ceil(10_000);
+            self.calibrator
+                .observe_overflow(estimated_tokens, scaled_actual);
         }
 
         if self.config.budget.effective_limit(&self.calibrator) >= prev_effective {
@@ -3865,11 +3869,11 @@ fn strip_leading_brackets_and_bullets(mut s: &str) -> &str {
             .trim_start()
             .trim_start_matches(['-', '*', ' '])
             .trim_start();
-        if let Some(rest) = s.strip_prefix('[') {
-            if let Some(end) = rest.find(']') {
-                s = &rest[end + 1..];
-                continue;
-            }
+        if let Some(rest) = s.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            s = &rest[end + 1..];
+            continue;
         }
         return s;
     }
@@ -3971,15 +3975,16 @@ fn is_entity_fact_grounded_in_atoms(subject: &str, value: &str, raw_atoms: &[Log
             if !line_matches_value(&line_lower) {
                 continue;
             }
-            if let Some(spk) = extract_speaker_prefix(line) {
-                if !spk.eq_ignore_ascii_case(subj_trimmed) && !generic_subj {
-                    let after_colon = line
-                        .split_once(':')
-                        .map(|(_, after)| after.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if !contains_whole_word_ci(&after_colon, &subj_lower) {
-                        continue;
-                    }
+            if let Some(spk) = extract_speaker_prefix(line)
+                && !spk.eq_ignore_ascii_case(subj_trimmed)
+                && !generic_subj
+            {
+                let after_colon = line
+                    .split_once(':')
+                    .map(|(_, after)| after.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !contains_whole_word_ci(&after_colon, &subj_lower) {
+                    continue;
                 }
             }
             return true;
@@ -3993,10 +3998,10 @@ fn push_unique_entity(
     first_resource: &mut Option<String>,
     ent: EntityId,
 ) {
-    if first_resource.is_none() {
-        if let EntityId::Resource(ref r) = ent {
-            *first_resource = Some(r.clone());
-        }
+    if first_resource.is_none()
+        && let EntityId::Resource(ref r) = ent
+    {
+        *first_resource = Some(r.clone());
     }
     if out.len() < 4 && !out.contains(&ent) {
         out.push(ent);
@@ -4012,14 +4017,14 @@ pub fn extract_deterministic_entities(text: &str, kind: &BlobKind) -> SmallVec<[
     let mut out: SmallVec<[EntityId; 4]> = SmallVec::new();
     let mut first_resource: Option<String> = None;
 
-    if let BlobKind::CodeSnapshot { uri, .. } = kind {
-        if !uri.trim().is_empty() {
-            push_unique_entity(
-                &mut out,
-                &mut first_resource,
-                EntityId::Resource(uri.clone()),
-            );
-        }
+    if let BlobKind::CodeSnapshot { uri, .. } = kind
+        && !uri.trim().is_empty()
+    {
+        push_unique_entity(
+            &mut out,
+            &mut first_resource,
+            EntityId::Resource(uri.clone()),
+        );
     }
 
     for raw_tok in text.split_whitespace() {
@@ -5199,12 +5204,12 @@ mod tests {
 
         let turn = |i: usize| KernelEvent::IngestTurn {
             branch_id: BranchId::MAIN,
-            role: if i % 2 == 0 {
+            role: if i.is_multiple_of(2) {
                 TurnRole::User
             } else {
                 TurnRole::Assistant
             },
-            authority: if i % 2 == 0 {
+            authority: if i.is_multiple_of(2) {
                 AuthorityTier::User
             } else {
                 AuthorityTier::Assistant

@@ -525,10 +525,10 @@ fn apply(states: &mut Vec<CheckState>, out: &mut Outcome, signal: Signal) {
             }
         }
         Signal::Pass(clears) => {
-            if let Clears::Check(key) = clears {
-                if !out.passing.contains(&key) {
-                    out.passing.push(key);
-                }
+            if let Clears::Check(key) = clears
+                && !out.passing.contains(&key)
+            {
+                out.passing.push(key);
             }
             for state in states.iter_mut() {
                 let hit = match clears {

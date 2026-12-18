@@ -738,46 +738,46 @@ impl FtsIndex for InMemoryStore {
             }
         }
 
-        if scored_matches.is_empty() {
-            if let QueryMode::Bm25 { text } = &req.mode {
-                let keywords: Vec<String> = text
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .map(|t| t.to_ascii_lowercase())
-                    .filter(|t| t.len() >= 2 && !crate::sqlite::is_english_stopword(t))
-                    .collect();
-                if !keywords.is_empty() {
-                    for row in rows {
-                        if guard
-                            .blobs
-                            .get(&(ns, row.blob_id))
-                            .is_some_and(|r| r.redacted_reason.is_some())
-                        {
-                            continue;
-                        }
-                        let lower = row.atom.text.to_ascii_lowercase();
-                        let distinct_hits = keywords
-                            .iter()
-                            .filter(|k| lower.contains(k.as_str()))
-                            .count();
-                        if distinct_hits > 0 {
-                            unique_blobs.insert(row.blob_id);
-                            *per_turn_counts.entry(row.turn_seq).or_insert(0) += 1;
-                            let score =
-                                u32::try_from(((distinct_hits * 10_000) / keywords.len()).max(1))
-                                    .unwrap_or(10_000);
-                            scored_matches.push(QueryMatch {
-                                blob_id: row.blob_id,
-                                atom_id: row.atom.atom_id,
-                                turn_seq: row.turn_seq,
-                                span: row.atom.span.clone(),
-                                excerpt: crate::sqlite::build_query_excerpt(
-                                    &row.atom.text,
-                                    Some(text.as_str()),
-                                    420,
-                                ),
-                                score_bps: score,
-                            });
-                        }
+        if scored_matches.is_empty()
+            && let QueryMode::Bm25 { text } = &req.mode
+        {
+            let keywords: Vec<String> = text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| t.len() >= 2 && !crate::sqlite::is_english_stopword(t))
+                .collect();
+            if !keywords.is_empty() {
+                for row in rows {
+                    if guard
+                        .blobs
+                        .get(&(ns, row.blob_id))
+                        .is_some_and(|r| r.redacted_reason.is_some())
+                    {
+                        continue;
+                    }
+                    let lower = row.atom.text.to_ascii_lowercase();
+                    let distinct_hits = keywords
+                        .iter()
+                        .filter(|k| lower.contains(k.as_str()))
+                        .count();
+                    if distinct_hits > 0 {
+                        unique_blobs.insert(row.blob_id);
+                        *per_turn_counts.entry(row.turn_seq).or_insert(0) += 1;
+                        let score =
+                            u32::try_from(((distinct_hits * 10_000) / keywords.len()).max(1))
+                                .unwrap_or(10_000);
+                        scored_matches.push(QueryMatch {
+                            blob_id: row.blob_id,
+                            atom_id: row.atom.atom_id,
+                            turn_seq: row.turn_seq,
+                            span: row.atom.span.clone(),
+                            excerpt: crate::sqlite::build_query_excerpt(
+                                &row.atom.text,
+                                Some(text.as_str()),
+                                420,
+                            ),
+                            score_bps: score,
+                        });
                     }
                 }
             }

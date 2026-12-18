@@ -413,7 +413,7 @@ fn next_chunk_end(
     let mut round = 0u32;
     while bad - good > 1 && (bad - good) * 32 > (good - pos).max(32) {
         let span = (bad - good) as u128;
-        let mut mid = if round % 2 == 0 && bad_est > good_est {
+        let mut mid = if round.is_multiple_of(2) && bad_est > good_est {
             let num = u128::from(limit - good_est) * span;
             good + (num / u128::from(bad_est - good_est)) as usize
         } else {
@@ -441,13 +441,13 @@ fn next_chunk_end(
         return ceil_char_boundary(text, pos + 1);
     }
     let sub = &text[pos..good];
-    if let Some(nl_rel) = sub.rfind('\n') {
-        if nl_rel >= sub.len() / 2 {
-            let cut = pos + nl_rel + 1;
-            // Shorter than a prefix that fit, so it fits for monotone estimators; check anyway.
-            if est(cut) <= limit {
-                return cut;
-            }
+    if let Some(nl_rel) = sub.rfind('\n')
+        && nl_rel >= sub.len() / 2
+    {
+        let cut = pos + nl_rel + 1;
+        // Shorter than a prefix that fit, so it fits for monotone estimators; check anyway.
+        if est(cut) <= limit {
+            return cut;
         }
     }
     good

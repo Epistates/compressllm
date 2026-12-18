@@ -254,16 +254,14 @@ pub fn build_provider_client(
         }
     };
 
-    if is_local_runtime {
-        if let Some(hf_cache) = HfCache::from_env() {
-            if let Ok(models) = hf_cache.discover_models() {
-                if !models.is_empty() {
-                    let mut catalog = Catalog::builtin();
-                    catalog.overlay_hf_models(&models);
-                    builder = builder.with_catalog(Arc::new(catalog));
-                }
-            }
-        }
+    if is_local_runtime
+        && let Some(hf_cache) = HfCache::from_env()
+        && let Ok(models) = hf_cache.discover_models()
+        && !models.is_empty()
+    {
+        let mut catalog = Catalog::builtin();
+        catalog.overlay_hf_models(&models);
+        builder = builder.with_catalog(Arc::new(catalog));
     }
 
     Ok((builder.build(), endpoint, budget))
@@ -882,14 +880,14 @@ impl PrefetchRouter for ConnectLlmRerankPrefetchRouter {
                 .then_with(|| a.1.handle.cmp(&b.1.handle))
         });
 
-        if let Some(mount_thresh) = self.auto_mount_threshold {
-            if scored[0].0 >= mount_thresh {
-                return Ok(PrefetchDecision::Mount {
-                    handle: scored[0].1.handle,
-                    page: 1,
-                    max_tokens: self.mount_budget_tokens,
-                });
-            }
+        if let Some(mount_thresh) = self.auto_mount_threshold
+            && scored[0].0 >= mount_thresh
+        {
+            return Ok(PrefetchDecision::Mount {
+                handle: scored[0].1.handle,
+                page: 1,
+                max_tokens: self.mount_budget_tokens,
+            });
         }
 
         let hints = scored

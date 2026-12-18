@@ -194,11 +194,11 @@ impl ConnectLlmRenderer {
             } else {
                 ContentBlock::text(&blk.text)
             };
-            if let Some((last_role, blocks)) = msg_groups.last_mut() {
-                if *last_role == role {
-                    blocks.push(block);
-                    continue;
-                }
+            if let Some((last_role, blocks)) = msg_groups.last_mut()
+                && *last_role == role
+            {
+                blocks.push(block);
+                continue;
             }
             msg_groups.push((role, vec![block]));
         }
@@ -388,46 +388,44 @@ pub async fn resolve_model_info(
 
     // 1. Live local runtime active_context_window (most accurate for VRAM-constrained loads).
     let ctx = CallContext::pinned(endpoint, model);
-    if let Ok(instances) = client.list_local_models(&ctx, endpoint).await {
-        if let Some(inst) = instances
+    if let Ok(instances) = client.list_local_models(&ctx, endpoint).await
+        && let Some(inst) = instances
             .iter()
             .find(|i| instance_matches_model(&i.id, model))
-        {
-            if let Some(win) = inst.active_context_window.filter(|&w| w > 0) {
-                return Some(ResolvedModelInfo {
-                    model: model.to_owned(),
-                    context_window: win,
-                    max_output_tokens: None,
-                    source: ContextWindowSource::LiveRuntime,
-                    tokenizer_path,
-                });
-            }
-        }
+        && let Some(win) = inst.active_context_window.filter(|&w| w > 0)
+    {
+        return Some(ResolvedModelInfo {
+            model: model.to_owned(),
+            context_window: win,
+            max_output_tokens: None,
+            source: ContextWindowSource::LiveRuntime,
+            tokenizer_path,
+        });
     }
 
     // 2. Endpoint capabilities or Catalog entry.
-    if let Some(caps) = client.capabilities(endpoint, model) {
-        if caps.context_window > 0 {
-            return Some(ResolvedModelInfo {
-                model: model.to_owned(),
-                context_window: caps.context_window,
-                max_output_tokens: (caps.max_output_tokens > 0).then_some(caps.max_output_tokens),
-                source: ContextWindowSource::Catalog,
-                tokenizer_path,
-            });
-        }
+    if let Some(caps) = client.capabilities(endpoint, model)
+        && caps.context_window > 0
+    {
+        return Some(ResolvedModelInfo {
+            model: model.to_owned(),
+            context_window: caps.context_window,
+            max_output_tokens: (caps.max_output_tokens > 0).then_some(caps.max_output_tokens),
+            source: ContextWindowSource::Catalog,
+            tokenizer_path,
+        });
     }
-    if let Some(entry) = client.catalog().resolve(model) {
-        if entry.capabilities.context_window > 0 {
-            return Some(ResolvedModelInfo {
-                model: entry.id.clone(),
-                context_window: entry.capabilities.context_window,
-                max_output_tokens: (entry.capabilities.max_output_tokens > 0)
-                    .then_some(entry.capabilities.max_output_tokens),
-                source: ContextWindowSource::Catalog,
-                tokenizer_path,
-            });
-        }
+    if let Some(entry) = client.catalog().resolve(model)
+        && entry.capabilities.context_window > 0
+    {
+        return Some(ResolvedModelInfo {
+            model: entry.id.clone(),
+            context_window: entry.capabilities.context_window,
+            max_output_tokens: (entry.capabilities.max_output_tokens > 0)
+                .then_some(entry.capabilities.max_output_tokens),
+            source: ContextWindowSource::Catalog,
+            tokenizer_path,
+        });
     }
 
     // 3. Unloaded local HuggingFace Hub cache fallback.

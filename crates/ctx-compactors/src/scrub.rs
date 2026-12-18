@@ -91,10 +91,10 @@ impl SecretPattern {
             if m.is_empty() {
                 continue;
             }
-            if let Some(validate) = self.validator {
-                if !validate(m.as_bytes()) {
-                    continue;
-                }
+            if let Some(validate) = self.validator
+                && !validate(m.as_bytes())
+            {
+                continue;
             }
             out.push(SecretFinding {
                 kind: self.kind.clone(),
@@ -242,7 +242,7 @@ fn luhn_card(v: &[u8]) -> bool {
         }
         sum += d;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn builtin_patterns() -> Vec<SecretPattern> {

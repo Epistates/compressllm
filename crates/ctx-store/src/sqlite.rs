@@ -1230,18 +1230,18 @@ impl FtsIndex for SqliteStore {
                     if res.total_matches > 0 {
                         return Ok(res);
                     }
-                    if let Some(or_expr) = build_fts5_bm25_or_expr(text) {
-                        if or_expr != and_expr {
-                            let mut stmt = conn.prepare(sql)?;
-                            let mut rows = stmt.query(params![or_expr, ns.as_slice(), bid_i64])?;
-                            return collect_sqlite_matches(
-                                &mut rows,
-                                max_samples,
-                                None,
-                                None,
-                                Some(text.as_str()),
-                            );
-                        }
+                    if let Some(or_expr) = build_fts5_bm25_or_expr(text)
+                        && or_expr != and_expr
+                    {
+                        let mut stmt = conn.prepare(sql)?;
+                        let mut rows = stmt.query(params![or_expr, ns.as_slice(), bid_i64])?;
+                        return collect_sqlite_matches(
+                            &mut rows,
+                            max_samples,
+                            None,
+                            None,
+                            Some(text.as_str()),
+                        );
                     }
                     Ok(res)
                 }
@@ -2272,9 +2272,8 @@ fn dot_product_bytes(unit_query: &[f32], blob_le: &[u8]) -> f32 {
         return 0.0;
     }
     let mut acc = 0.0f32;
-    for (&q, chunk) in unit_query.iter().zip(blob_le.chunks_exact(4)) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        acc += q * v;
+    for (&q, chunk) in unit_query.iter().zip(blob_le.as_chunks::<4>().0) {
+        acc += q * f32::from_le_bytes(*chunk);
     }
     acc
 }
@@ -2535,12 +2534,7 @@ fn decode_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>, StoreError> {
         return Err(StoreError::Serialization("corrupt hash list length".into()));
     }
     let mut out = Vec::with_capacity(count);
-    for chunk in body.chunks_exact(32) {
-        let arr: [u8; 32] = chunk
-            .try_into()
-            .map_err(|_| StoreError::Serialization("corrupt hash entry".into()))?;
-        out.push(arr);
-    }
+    out.extend_from_slice(body.as_chunks::<32>().0);
     Ok(out)
 }
 

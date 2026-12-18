@@ -347,16 +347,15 @@ pub fn apply_ecc_kernel_gate(
         if dropped.literal.trim().is_empty() {
             continue;
         }
-        if let Some(atom) = raw_atoms.iter().find(|a| a.text.contains(&dropped.literal)) {
-            if !verified_parity
+        if let Some(atom) = raw_atoms.iter().find(|a| a.text.contains(&dropped.literal))
+            && !verified_parity
                 .iter()
                 .any(|v: &VerifiedParityNote| v.literal == dropped.literal)
-            {
-                verified_parity.push(VerifiedParityNote {
-                    literal: dropped.literal.clone(),
-                    span: atom.span.clone(),
-                });
-            }
+        {
+            verified_parity.push(VerifiedParityNote {
+                literal: dropped.literal.clone(),
+                span: atom.span.clone(),
+            });
         }
     }
 

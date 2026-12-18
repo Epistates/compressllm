@@ -241,10 +241,10 @@ impl CausalOverlay {
                         .last()
                         .is_some_and(|prev| prev.piece_id == *piece && prev.value == clean_val);
                     if !is_dup {
-                        if let Some(prev) = list.last_mut() {
-                            if prev.superseded_by.is_none() {
-                                prev.superseded_by = Some(*piece);
-                            }
+                        if let Some(prev) = list.last_mut()
+                            && prev.superseded_by.is_none()
+                        {
+                            prev.superseded_by = Some(*piece);
                         }
                         list.push(FactLedgerEntry {
                             value: clean_val.to_owned(),
@@ -426,12 +426,12 @@ impl CausalOverlay {
             if verb.kind.is_live_resource() {
                 let mut stale = BTreeSet::new();
                 for entity in &verb.entities {
-                    if let Some(timeline) = self.entity_timeline_index.get(entity) {
-                        if let Some((latest_turn, latest_piece)) = timeline.last() {
-                            if *latest_turn > verb.turn_seq && *latest_piece != pid {
-                                stale.insert(entity.clone());
-                            }
-                        }
+                    if let Some(timeline) = self.entity_timeline_index.get(entity)
+                        && let Some((latest_turn, latest_piece)) = timeline.last()
+                        && *latest_turn > verb.turn_seq
+                        && *latest_piece != pid
+                    {
+                        stale.insert(entity.clone());
                     }
                 }
                 if !stale.is_empty() {

@@ -340,15 +340,15 @@ fn reasoning(wire: &Value) -> Result<Option<ReasoningConfig>, String> {
         Some("drop_block") => Some(PrefixMismatchBehavior::DropBlock),
         Some(other) => return Err(format!("`prefix_mismatch_behavior` set to `{other}`")),
     };
-    if let Some(o) = thinking.and_then(|t| t.as_object()) {
-        if let Some(k) = o.keys().find(|k| {
+    if let Some(o) = thinking.and_then(|t| t.as_object())
+        && let Some(k) = o.keys().find(|k| {
             !matches!(
                 k.as_str(),
                 "type" | "budget_tokens" | "display" | "block_binding"
             )
-        }) {
-            return Err(format!("a `thinking.{k}` field"));
-        }
+        })
+    {
+        return Err(format!("a `thinking.{k}` field"));
     }
     let effort = wire
         .pointer("/output_config/effort")

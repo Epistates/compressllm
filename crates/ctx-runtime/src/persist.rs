@@ -334,10 +334,11 @@ where
     store
         .prune_log(tenant, stream, io.max_seen_seq.max(covered_seq))
         .await?;
-    if let Some(old) = previous {
-        if old != root && !held {
-            store.delete_node(tenant, old.0).await?;
-        }
+    if let Some(old) = previous
+        && old != root
+        && !held
+    {
+        store.delete_node(tenant, old.0).await?;
     }
     io.head = Some(root);
     io.last_seq = covered_seq;

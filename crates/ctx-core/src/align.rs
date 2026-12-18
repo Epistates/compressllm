@@ -218,20 +218,20 @@ fn extract_and_strip_tags(raw: &str, atom_count: usize) -> (String, Vec<usize>) 
     let bytes = raw.as_bytes();
 
     while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(rel_close) = raw[i + 1..].find(']') {
-                let inner = &raw[i + 1..i + 1 + rel_close];
-                if let Some(parsed) = parse_citation_spec(inner, atom_count) {
-                    for idx in parsed {
-                        cited.insert(idx);
-                    }
-                    i += rel_close + 2;
-                    continue;
-                } else if looks_like_malformed_numeric_tag(inner) {
-                    // Strip adversarial/dangling citation tag `[999]` or `[5..2]` cleanly.
-                    i += rel_close + 2;
-                    continue;
+        if bytes[i] == b'['
+            && let Some(rel_close) = raw[i + 1..].find(']')
+        {
+            let inner = &raw[i + 1..i + 1 + rel_close];
+            if let Some(parsed) = parse_citation_spec(inner, atom_count) {
+                for idx in parsed {
+                    cited.insert(idx);
                 }
+                i += rel_close + 2;
+                continue;
+            } else if looks_like_malformed_numeric_tag(inner) {
+                // Strip adversarial/dangling citation tag `[999]` or `[5..2]` cleanly.
+                i += rel_close + 2;
+                continue;
             }
         }
         let ch = raw[i..].chars().next().expect("valid utf-8 boundary");

@@ -147,7 +147,7 @@ impl Provider {
         let at = h.finalize().to_hex();
         let sig = format!("{at}|{prev}");
         let mut content = vec![json!({ "type": "thinking", "thinking": "", "signature": sig })];
-        if n % 2 == 0 {
+        if n.is_multiple_of(2) {
             // A redacted block is bound like the other, after the block before it.
             content.push(json!({ "type": "redacted_thinking", "data": format!("{at}|{sig}") }));
         }

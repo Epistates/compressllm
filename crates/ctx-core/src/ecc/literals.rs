@@ -135,40 +135,39 @@ fn classify(t: &str) -> Option<(LiteralKind, String)> {
     if t.len() > 200 {
         return None;
     }
-    if let Some((k, v)) = t.split_once('=') {
-        if !v.is_empty() {
-            let numeric = v.chars().all(|c| c.is_ascii_digit());
-            match k {
-                "exit" if numeric => return Some((LiteralKind::ExitCode, t.to_owned())),
-                "status" | "code" | "errno" | "signal" if numeric => {
-                    return Some((LiteralKind::Status, t.to_owned()));
-                }
-                "port" if numeric => return Some((LiteralKind::Port, t.to_owned())),
-                "endpoint" if v.starts_with('/') && v.len() > 1 => {
-                    return Some((LiteralKind::Endpoint, t.to_owned()));
-                }
-                _ => {}
+    if let Some((k, v)) = t.split_once('=')
+        && !v.is_empty()
+    {
+        let numeric = v.chars().all(|c| c.is_ascii_digit());
+        match k {
+            "exit" if numeric => return Some((LiteralKind::ExitCode, t.to_owned())),
+            "status" | "code" | "errno" | "signal" if numeric => {
+                return Some((LiteralKind::Status, t.to_owned()));
             }
-            let upper = k.len() >= 3
-                && k.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            if upper && k.chars().any(|c| c.is_ascii_uppercase()) {
-                return Some((LiteralKind::KeyValue, t.to_owned()));
+            "port" if numeric => return Some((LiteralKind::Port, t.to_owned())),
+            "endpoint" if v.starts_with('/') && v.len() > 1 => {
+                return Some((LiteralKind::Endpoint, t.to_owned()));
             }
+            _ => {}
+        }
+        let upper = k.len() >= 3
+            && k.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if upper && k.chars().any(|c| c.is_ascii_uppercase()) {
+            return Some((LiteralKind::KeyValue, t.to_owned()));
         }
     }
     if PORT.is_match(t) {
         return Some((LiteralKind::Port, t.to_owned()));
     }
-    if let Some((file, line)) = t.rsplit_once(':') {
-        if !line.is_empty()
-            && line.chars().all(|c| c.is_ascii_digit())
-            && file.contains('.')
-            && !file.contains("://")
-            && !IPV4.is_match(file)
-        {
-            return Some((LiteralKind::FileLine, t.to_owned()));
-        }
+    if let Some((file, line)) = t.rsplit_once(':')
+        && !line.is_empty()
+        && line.chars().all(|c| c.is_ascii_digit())
+        && file.contains('.')
+        && !file.contains("://")
+        && !IPV4.is_match(file)
+    {
+        return Some((LiteralKind::FileLine, t.to_owned()));
     }
     if t.len() >= 7 && is_hash(t) {
         return Some((LiteralKind::Hash, t.to_owned()));
