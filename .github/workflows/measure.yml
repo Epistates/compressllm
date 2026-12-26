@@ -4,7 +4,8 @@ on:
     paths:
       - 'challenges/**'
       - '.github/workflows/measure.yml'
-      - 'crates/compressllm-compactors/src/diff.rs'
+      - 'crates/compressllm-core/src/diff.rs'
+      - 'crates/compressllm-core/src/fold.rs'
   push:
     branches: [main]
   workflow_dispatch:

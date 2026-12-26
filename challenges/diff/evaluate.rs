@@ -1,6 +1,9 @@
 #![allow(dead_code)]
-#[path = "../../crates/compressllm-compactors/src/diff.rs"]
+#[path = "../../crates/compressllm-core/src/diff.rs"]
 mod candidate;
+#[path = "../../crates/compressllm-core/src/fold.rs"]
+mod fold;
+use fold::clip_chars;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 

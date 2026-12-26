@@ -3,8 +3,9 @@
   "objective": "Minimize cumulative heap requests for localized edits while preserving exact hunks, counts and bounded output.",
   "metric": "Requested bytes",
   "direction": "min",
-  "solution": "crates/compressllm-compactors/src/diff.rs",
+  "solution": "crates/compressllm-core/src/diff.rs",
   "inputs": [
+    "crates/compressllm-core/src/fold.rs",
     "challenges/diff/check.sh",
     "challenges/diff/evaluate.rs"
   ],
