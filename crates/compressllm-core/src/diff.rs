@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::str::Lines;
 
 /// Unchanged lines shown on each side of a changed region.
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -14,36 +15,20 @@ pub enum UnifiedDiffResult {
 }
 
 /// Computes a compact bounded unified line diff for forward-only `CodeSnapshot` deduplication (`I4`).
+/// Scans both snapshots in linear time with constant scratch space apart from the rendered hunk.
 pub fn unified_line_diff(old: &str, new: &str, max_hunk_lines: usize) -> UnifiedDiffResult {
     if old == new {
         return UnifiedDiffResult::Unchanged;
     }
 
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
+    let mut old_mid = old.lines();
+    let mut new_mid = new.lines();
+    let (prefix, leading) = trim_matching(&mut old_mid, &mut new_mid, Lines::next);
+    let (suffix, trailing) = trim_matching(&mut old_mid, &mut new_mid, Lines::next_back);
+    let removed = old_mid.clone().count();
+    let added = new_mid.clone().count();
 
-    // Trim shared prefix and suffix in O(N) first so even multi-thousand-line files with local edits
-    // yield exact compact hunks in microseconds.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while prefix + suffix < old_lines.len()
-        && prefix + suffix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-
-    if old_mid.is_empty() && new_mid.is_empty() {
+    if removed == 0 && added == 0 {
         // Only a trailing newline or the line endings differ: the line lists are equal.
         return UnifiedDiffResult::Changed {
             added: 0,
@@ -62,41 +47,65 @@ pub fn unified_line_diff(old: &str, new: &str, max_hunk_lines: usize) -> Unified
         out,
         "@@ -{},{} +{},{} @@",
         context_start + 1,
-        before + old_mid.len() + after,
+        before + removed + after,
         context_start + 1,
-        before + new_mid.len() + after,
+        before + added + after,
     );
 
-    for line in &old_lines[context_start..prefix] {
+    for line in &leading[DIFF_CONTEXT_LINES - before..] {
         let _ = writeln!(out, " {}", crate::clip_chars(line, 240));
     }
 
     // Preserve both sides of a replacement, even if the deleted side alone fills the hunk.
     let limit = max_hunk_lines.max(4);
-    let deleted = old_mid.len().min(limit - new_mid.len().min(limit / 2));
-    for line in old_mid.iter().take(deleted) {
+    let deleted = removed.min(limit - added.min(limit / 2));
+    for line in old_mid.take(deleted) {
         let _ = writeln!(out, "-{}", crate::clip_chars(line, 240));
     }
-    for line in new_mid.iter().take(limit - deleted) {
+    for line in new_mid.take(limit - deleted) {
         let _ = writeln!(out, "+{}", crate::clip_chars(line, 240));
     }
-    if old_mid.len() + new_mid.len() > limit {
+    if removed + added > limit {
         let _ = writeln!(
             out,
             "[... {} more changed lines elided ...]",
-            old_mid.len() + new_mid.len() - limit
+            removed + added - limit
         );
     }
 
-    for line in &new_lines[new_lines.len() - suffix..new_lines.len() - suffix + after] {
+    for line in trailing.iter().rev().take(after) {
         let _ = writeln!(out, " {}", crate::clip_chars(line, 240));
     }
 
     UnifiedDiffResult::Changed {
-        added: new_mid.len(),
-        removed: old_mid.len(),
+        added,
+        removed,
         diff_text: out.trim_end().to_owned(),
     }
+}
+
+// Advance both iterators only on a match. The first mismatch must remain
+// available for the opposite scan and for rendering. Keep just the three
+// context lines nearest the change, in scan order.
+fn trim_matching<'a>(
+    old: &mut Lines<'a>,
+    new: &mut Lines<'a>,
+    next: impl Fn(&mut Lines<'a>) -> Option<&'a str>,
+) -> (usize, [&'a str; DIFF_CONTEXT_LINES]) {
+    let mut context = [""; DIFF_CONTEXT_LINES];
+    let mut count = 0;
+    let (mut a, mut b) = (old.clone(), new.clone());
+    while let (Some(left), Some(right)) = (next(&mut a), next(&mut b)) {
+        if left != right {
+            break;
+        }
+        context.rotate_left(1);
+        context[DIFF_CONTEXT_LINES - 1] = left;
+        count += 1;
+        *old = a.clone();
+        *new = b.clone();
+    }
+    (count, context)
 }
 
 #[cfg(test)]
@@ -146,6 +155,15 @@ mod tests {
             text,
             "@@ -7,7 +7,7 @@\n line7\n line8\n line9\n-line10\n+changed10\n line11\n line12\n line13"
         );
+    }
+
+    #[test]
+    fn insertion_between_matching_runs_keeps_the_nearest_context_in_order() {
+        let old = "skip\na\nb\nc\nd\ne\nf\nskip\n";
+        let new = "skip\r\na\r\nb\r\nc\r\nc\r\nd\r\ne\r\nf\r\nskip";
+        let (added, removed, text) = changed(old, new);
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(text, "@@ -2,6 +2,7 @@\n a\n b\n c\n+c\n d\n e\n f");
     }
 
     #[test]
