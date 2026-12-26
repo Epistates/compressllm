@@ -31,7 +31,7 @@ jobs:
           python3 -I -B scripts/retention.py --prepare
       - name: Measure Compact-Bench E2
         id: m0
-        uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
+        uses: aptllm/aptllm-cli@9bb9fa634c43b24a3a7ae0cb86f0f44e3da5095c
         with:
           challenge: "e2"
   report:
@@ -46,11 +46,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: aptllm/aptllm-cli
-          ref: 40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
+          ref: 9bb9fa634c43b24a3a7ae0cb86f0f44e3da5095c
           persist-credentials: false
           sparse-checkout: kit/aptllm-report.ts
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false

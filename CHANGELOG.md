@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 (2026-12-26)
+
+- Update the workspace to async-trait 0.1.95 and refresh proc-macro2 to 1.0.112 in the lockfile.
+- Update optional AptLLM comparisons and reporting to 0.6.1 and align the Node setup action at 7.2.0.
+
+Rust 1.101 remains the minimum. Public APIs, compaction policies and storage formats are unchanged from 0.3.1.
+
 ## 0.3.1 (2026-12-26)
 
 - Text handoffs give recurring identifiers and explicit user locations higher priority, and spread limited space across distinct files. On 146 Compact-Bench E2 sessions, mean literal recall rose from 30.16% to 35.83% at 1,024 tokens and from 45.09% to 46.75% at 4,096 tokens. [These measurements](docs/public-benchmarks.md) cover retained details. Repair accuracy remains unproven.

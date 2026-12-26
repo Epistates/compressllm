@@ -40,12 +40,12 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Verify AptLLM CLI v0.6.0
+      - name: Verify AptLLM CLI v0.6.1
         working-directory: ${{ runner.temp }}
         run: |
           curl --fail --silent --show-error --location --retry 3 -o aptllm.tgz \
-            https://github.com/aptllm/aptllm-cli/releases/download/v0.6.0/aptllm-cli-0.6.0.tgz
-          echo '21759b382562484436e27a0ff82e2d2adca5d810a9739775833cac64cfa2b19d  aptllm.tgz' | sha256sum -c -
+            https://github.com/aptllm/aptllm-cli/releases/download/v0.6.1/aptllm-cli-0.6.1.tgz
+          echo '38e35c1d1700624bfba531287d48cfc7831170bd323359b26d2cb920ea1db475  aptllm.tgz' | sha256sum -c -
           mkdir aptllm
           tar -xzf aptllm.tgz --strip-components=1 -C aptllm
           node aptllm/bin/aptllm.mjs --version

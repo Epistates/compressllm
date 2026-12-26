@@ -34,7 +34,7 @@ For a faster run without reference methods, `python3 -I -B scripts/retention.py 
 
 ## Compare an identifier edit with AptLLM
 
-Use Git, Node.js 24+ and the [checksum-verified AptLLM CLI v0.6.0](https://github.com/aptllm/aptllm-cli/tree/v0.6.0#install). Keep the Python environment active. Review the [manifest](e2/aptllm.json) and both solutions. Run trusted revisions in an isolated environment without credentials. The CLI stages files in a temporary directory and executes code with your permissions.
+Use Git, Node.js 24+ and the [checksum-verified AptLLM CLI v0.6.1](https://github.com/aptllm/aptllm-cli/tree/v0.6.1#install). Keep the Python environment active. Review the [manifest](e2/aptllm.json) and both solutions. Run trusted revisions in an isolated environment without credentials. The CLI stages files in a temporary directory and executes code with your permissions.
 
 ```sh
 aptllm --challenge e2 check
@@ -42,7 +42,7 @@ aptllm --challenge e2 compare --base HEAD --dry-run
 aptllm --challenge e2 compare --base HEAD --repeat 3 --progress
 ```
 
-The [native comparison](https://github.com/aptllm/aptllm-cli/tree/v0.6.0#compare-an-edit-without-a-checkout) reads the base file directly from Git and snapshots the working file and evaluator. The command above runs three pairs, alternating which version goes first. It records the base commit, both file hashes, fingerprint, raw scores and gains in percentage points. Use `--base origin/main` with a current local ref for a committed change. Matching solution hashes mean the two runs tested identical code. AptLLM leaves Git refs, the index and the working tree alone. Check `changedInputs` for differences in the fixed inputs between the working tree and base.
+The [native comparison](https://github.com/aptllm/aptllm-cli/tree/v0.6.1#compare-an-edit-without-a-checkout) reads the base file directly from Git and snapshots the working file and evaluator. The command above runs three pairs, alternating which version goes first. It records the base commit, both file hashes, fingerprint, raw scores and gains in percentage points. Use `--base origin/main` with a current local ref for a committed change. Matching solution hashes mean the two runs tested identical code. AptLLM leaves Git refs, the index and the working tree alone. Check `changedInputs` for differences in the fixed inputs between the working tree and base.
 
 To replay the [identifier ranking experiment](../docs/public-benchmarks.md#identifier-ranking), run `aptllm --challenge e2 compare --base 7e64c61 --repeat 3 --progress` from this revision with the base commit in local Git history. The base predates the challenge, so AptLLM reports the new manifest and revised adapter in `changedInputs`. Progress goes to stderr and the paired JSON goes to stdout.
 

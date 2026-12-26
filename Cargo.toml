@@ -10,7 +10,7 @@ members = [
 exclude = [".strategy", ".worktrees"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.101"
@@ -20,9 +20,9 @@ categories = ["algorithms", "data-structures", "development-tools"]
 readme = "README.md"
 
 [workspace.dependencies]
-compressllm-core = { version = "0.3.1", path = "crates/compressllm-core" }
-compressllm-store = { version = "0.3.1", path = "crates/compressllm-store" }
-compressllm-compactors = { version = "0.3.1", path = "crates/compressllm-compactors" }
+compressllm-core = { version = "0.3.2", path = "crates/compressllm-core" }
+compressllm-store = { version = "0.3.2", path = "crates/compressllm-store" }
+compressllm-compactors = { version = "0.3.2", path = "crates/compressllm-compactors" }
 connectllm = { version = "0.4", features = ["hf-cache", "vcr"] }
 
 blake3 = "1.8"
@@ -33,7 +33,7 @@ thiserror = "2.0"
 hex = "0.4"
 bytes = "1.12"
 regex = "1.13"
-async-trait = "0.1"
+async-trait = "0.1.95"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 chacha20poly1305 = "0.11"
