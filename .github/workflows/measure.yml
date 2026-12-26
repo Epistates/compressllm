@@ -1,0 +1,26 @@
+name: Offline measurements
+on:
+  pull_request:
+    paths:
+      - 'rust-toolchain.toml'
+      - 'challenges/**'
+      - '.github/workflows/measure.yml'
+      - 'crates/compressllm-core/src/diff.rs'
+      - 'crates/compressllm-core/src/fold.rs'
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustc -Vv
+      - uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323 # v0.3.1
+        with:
+          challenge: diff
