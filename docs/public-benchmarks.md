@@ -16,13 +16,7 @@ Our earlier controlled rehearsal used the [published writer](https://github.com/
 
 The paired gain over the template was **8.55 percentage points** (history bootstrap 95% interval +0.90 to +16.07). Removing task continuity after scoring leaves a 1.38-point difference (−7.31 to +9.83). Dense records used 4.8% more writer tokens, copied fictional examples into 26 of 40 artifacts and failed the predeclared comparison with the prior register. Higher scores from repeated development histories and runs that could search old turns answer different questions. Subtracting the Elite score from the Practice score would mix readers, protocols and cases.
 
-Inspect the original experimental writer and acceptance criteria at `c78f098`. The score table contains aggregate counts without prompts or answers.
-
-```sh
-git show c78f098:docs/record-fitting.md
-git show c78f098:docs/record-fitting.csv
-git show c78f098:docs/authority.md
-```
+The original writer and score table were archived before the public 0.3 release. They are absent from the public Git history. Treat these figures as historical observations. The E2 check below runs against the released implementation.
 
 ## Coding sessions
 
@@ -44,7 +38,15 @@ The [paper's retention results](https://arxiv.org/html/2610.31710v1#S4.S3) reach
 
 ### Offline reproduction
 
-The [adapter](../scripts/retention.py) verifies SHA-256 digests of the [session file](https://huggingface.co/datasets/caijanfeng/compact-bench/blob/ff20521e6a2293ba74317efb076f0c338ca5fb6b/e2/sessions.jsonl), [harness module](https://github.com/cai-jianfeng/compact-bench/blob/9dd9a3f5a91b2de5acdf56cee2fc0a4d16dcefc5/harness/cb_common.py) and cl100k vocabulary before use. Use the existing local fixture layout under `datasets/compaction-evals` with Python 3.13 and tiktoken 0.14.0. Fixture paths and sources are in `git show c78f098:scripts/open_eval/setup.sh`. No model or dataset download occurs in the adapter. Only history reaches the writer, and outputs above the ceiling fail the run. Set `CTX_FFI_LIB` to the release library if building outside the default target directory.
+The [adapter](../scripts/retention.py) verifies SHA-256 digests of three files. Place them under `datasets/compaction-evals`. Review the pinned Python module before running it. The adapter imports it after verifying the file digests.
+
+| Path under `datasets/compaction-evals/` | Source |
+| --- | --- |
+| `data/e2/sessions.jsonl` | [146 public histories](https://huggingface.co/datasets/caijanfeng/compact-bench/resolve/ff20521e6a2293ba74317efb076f0c338ca5fb6b/e2/sessions.jsonl) |
+| `repairs/harness/cb_common.py` | [Compact-Bench harness](https://raw.githubusercontent.com/cai-jianfeng/compact-bench/9dd9a3f5a91b2de5acdf56cee2fc0a4d16dcefc5/harness/cb_common.py) |
+| `tokens/9b5ad71b2ce5302211f9c61530b329a4922fc6a4` | [cl100k vocabulary](https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken) |
+
+Create the Python environment with `python3.13 -m venv datasets/compaction-evals/venv` and install `tiktoken==0.14.0` there. Run `cargo fetch --locked` if the Rust dependencies are missing. With those prerequisites in place, the adapter runs locally without model calls. Only history reaches the writer, and outputs above the ceiling fail the run. Set `CTX_FFI_LIB` to the release library if building outside the default target directory.
 
 ```sh
 cargo build --release --offline --locked -p compressllm-ffi

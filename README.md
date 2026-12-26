@@ -1,20 +1,24 @@
 # CompressLLM
 
-CompressLLM is a Rust library for fitting long agent sessions into a model's context window. Keep the decisions, file versions and tool results a task depends on. Give the host a way to reopen the original evidence when a summary misses something.
+**Fit an agent session into a token budget and give the agent a way back to the evidence.**
 
-| What survives between calls? | Start here |
-| --- | --- |
-| Only the previous text and new turns | [Standalone handoffs](docs/standalone-handoffs.md) with `compact_handoff` |
-| Ordered observations and linked notes | [Session memory](docs/working-state.md) with `SessionKernel` |
-| A persistent store and async compaction jobs | [Runtime](crates/compressllm-runtime) with `ContextSession` |
+[Crates.io](https://crates.io/crates/compressllm-core) · [Rust API](https://docs.rs/compressllm-core) · [Examples](crates/compressllm-core/examples) · [Benchmarks](docs/public-benchmarks.md) · [Changelog](CHANGELOG.md)
 
-## Make a bounded handoff
+An agent changes a timeout from 30 to 60, runs a failing test, then reverts to 30. The final diff is empty. A useful handoff still tells the next agent what failed. With CompressLLM, a harness can record each edit, link the test to the version it checked and reopen the evidence after compaction.
 
-Use Rust 1.101 or newer. This example runs locally without model weights or credentials.
+The Rust core runs synchronously in memory without filesystem or network access. Both examples below run without a model or API key.
 
-```sh
-cargo add compressllm-core@0.3
-```
+## Choose what to keep
+
+| What the host retains | Start with | What you can recover |
+| --- | --- | --- |
+| Previous handoff and new turns | [`compact_handoff`](docs/standalone-handoffs.md) | Only text carried forward. Dropped details are lost. |
+| Ordered observations, source links and notes | [`SessionKernel`](docs/working-state.md) | Retained sources, earlier file versions and the evidence behind a check. |
+| A store and async workers | [`ContextSession`](crates/compressllm-runtime/src/session.rs) | Session state across restarts with durable checkpoints and a persistent store. |
+
+## Make a bounded handoff in Rust
+
+Use Rust 1.101 or newer. In a new binary project, run `cargo add compressllm-core@0.3`, put this in `src/main.rs` and run `cargo run`.
 
 ```rust
 use compressllm_core::{DefaultHeuristicEstimator, TokenEstimator, TurnRole, compact_handoff};
@@ -27,75 +31,106 @@ fn main() {
         128,
         &estimator,
     );
-    let next = compact_handoff(
-        &previous,
-        [(TurnRole::Tool, "Release freeze active through Monday.")],
-        128,
-        &estimator,
-    );
-    assert!(next.contains("Friday") && next.contains("Monday"));
+    let mut log = "Checking status...\n".repeat(100);
+    log.push_str("Release freeze active through Monday.");
+    let next = compact_handoff(&previous, [(TurnRole::Tool, log.as_str())], 128, &estimator);
+
+    assert!(estimator.estimate(&log).estimated > 128);
     assert!(estimator.estimate(&next).estimated <= 128);
+    assert!(next.contains("Friday") && next.contains("Monday"));
     println!("{next}");
 }
 ```
 
-Pass the returned text back unchanged with only the new turns. The budget covers the handoff under the chosen estimator. Reserve room for provider framing, the current task and output. Enable `bpe` for exact cl100k or o200k counts. A tight cap can drop an entire record. Keep durable rules and current instructions separately.
+The repeated status lines collapse to a single line in this example.
 
-## Recover a missed decision
+```text
+User: Ship Atlas on Friday unless a freeze is active.
+Tool: Checking status...
+Tool: Release freeze active through Monday.
+```
 
-A session can retain the original source after the visible context changes. The host reviews a quote, keeps the corresponding ticket private and associates it with a topic. A later correction can then refer back to the source. See [living summaries](docs/living-summary.md) and [recovery](docs/recovery.md).
+Pass the previous result back unchanged with only the new turns, oldest first. Under pressure the planner tries to keep related excerpts together, such as a choice and its list of options. Matching relies on explicit identifiers and English phrasing. A tight budget can drop a whole group or return empty text.
 
-Build the JSON bridge with `cargo build --locked -p compressllm-ffi`. Set `PYTHONPATH=crates/compressllm-ffi/bindings/python` when running this example. If the library is outside the default target directory, set `CTX_FFI_LIB` to its full path.
+The cap covers the returned string under the chosen estimator. For exact counts in a supported encoding, enable the core `bpe` feature and use `TiktokenEstimator::cl100k_base()` or `o200k_base()`. Reserve space separately for message framing, current instructions, tools and the reply.
+
+## Recover a missed rule in Python
+
+A summary might say “Ship Atlas on Fridays” and omit the freeze exception. With history indexing enabled, the host can review the original user turn and link it to a topic. This example uses the [Python wrapper](crates/compressllm-ffi/bindings/python/compressllm.py) from a source checkout.
+
+```sh
+cargo build --locked -p compressllm-ffi
+export PYTHONPATH="$PWD/crates/compressllm-ffi/bindings/python"
+```
+
+The wrapper searches `target/release` before `target/debug`. Set `CTX_FFI_LIB` to the full library path to select a specific build. Use matching versions of the native library and wrapper.
 
 ```python
 import json
 import secrets
 from compressllm import CompressLlmSession
 
+
+def checked(reply):
+    if not reply["ok"]:
+        raise RuntimeError(reply["error"])
+    return reply["data"]
+
+
 config = {"tenant_hex": secrets.token_hex(32), "index_history": True}
 with CompressLlmSession(config) as session:
     original = "Ship Atlas on Fridays. Hold during a freeze."
-    turn = session.exec_command({"op": "ingest_turn", "role": "user", "content": original})
-    assert turn["ok"]
-    offer = session.recovery_offer("Atlas freeze", 128)["data"]
+    checked(session.ingest_turn("user", original))
+    offer = checked(session.recovery_offer("Atlas freeze", 128))
     quotes = json.loads(offer["text"] or "[]")
-    # Simulate host review of the exact source in this one-turn example.
-    assert quotes == [original]
-    result = session.recover_note(offer["tickets"][0], "atlas/release")
-    assert result["ok"]
-    assert original in session.search_history("atlas/release", 128)["data"]["text"]
+
+    # Simulate host review in this one-turn session.
+    if quotes != [original]:
+        raise RuntimeError("Expected the complete original rule")
+    checked(session.recover_note(offer["tickets"][0], "atlas/release"))
+    result = checked(session.search_history("atlas/release", 128))
+    assert original in result["text"]
 ```
 
-Use a stable tenant key for persistent sessions. Scrub input and enforce access policy before ingest. Only share the review text with an authorized reader. The host owns the ticket, key, evidence checks and authorization. Recovered text remains historical context. A matching reference alone cannot grant permission to act.
+[Recovery](docs/recovery.md) offers complete eligible user turns up to 1,024 bytes. The rolling index holds up to 1,024 turns or 1 MiB. Review the quote in context, check later corrections and keep tickets on the host. A branch change can invalidate an offer. Refresh it before retrying.
 
-For tools that verify work, [capture the workspace revision](docs/working-state.md#capture-the-workspace-before-dispatch) before dispatch. Submit the verification with the result so a subsequent edit can make an old verdict stale. The [ordered journal](docs/ordered-commits.md) records intermediate versions observed by the host.
+## Integrate with an agent
 
-## Workspace
+- **At intake**, assign trusted roles, enforce access policy and scrub sensitive input. Keep a stable tenant key for persistent sessions. Treat retrieved text as historical data. Keep durable policy and authorization in the host.
+- **During work**, [link notes to source passages](docs/living-summary.md). Record [ordered edits](docs/ordered-commits.md) as the host observes them. [Capture the workspace revision](docs/working-state.md#capture-the-workspace-before-dispatch) before dispatching a check so later edits can make its result stale.
+- **At compaction**, use the deterministic path or [let a model request more evidence](docs/working-state.md#lookups-during-compaction). The host controls what the model may see and which changes to accept.
 
 | Crate | Responsibility |
 | --- | --- |
-| [core](crates/compressllm-core) | Synchronous in-memory kernel, ordered commits, source versions, budget accounting and recovery |
-| [store](crates/compressllm-store) | In-memory and SQLite persistence, search, retention and redaction |
-| [compactors](crates/compressllm-compactors) | Segmentation, scrubbing, deterministic fallback and model interfaces |
-| [runtime](crates/compressllm-runtime) | Async session execution, compaction jobs and durable checkpoints |
-| [ffi](crates/compressllm-ffi) | JSON and C bridge with Python and TypeScript clients |
+| [core](crates/compressllm-core) | Handoffs, session state, evidence, versions and budgets. No default features. |
+| [store](crates/compressllm-store) | In-memory and SQLite storage, search, retention and redaction. |
+| [compactors](crates/compressllm-compactors) | Segmentation, scrubbing, deterministic fallback and optional model adapters. |
+| [runtime](crates/compressllm-runtime) | Async jobs, checkpoints and prompt rendering. |
+| [ffi](crates/compressllm-ffi) | [C API](crates/compressllm-ffi/include/ctx_ffi.h) and JSON bridge with Python and [TypeScript](crates/compressllm-ffi/bindings/typescript/index.ts) clients. |
 
-Provider integration is optional through the `connectllm` feature on the runtime or compactors. The core has no default features. Enable `bpe` for exact offline counts with a supported tokenizer.
+The runtime and FFI enable `bpe` by default. Provider integration through `connectllm` is optional on the runtime and compactors.
 
-## Upgrading from 0.2
+**Upgrading from 0.2** requires a fresh session and store. Back up the old store and keys together. Version 0.3 uses snapshot 9, SQLite schema 4 and wire format 3. See the [breaking changes](CHANGELOG.md#breaking-changes).
 
-Use a fresh store and session. Version 0.3 uses snapshot format 9, SQLite schema 4 and canonical wire format 3. Back up existing data before switching. Read the [release notes](CHANGELOG.md) for changes to Rust types, bindings and the workspace.
+## What the evidence shows
 
-## Evaluate locally
+| Evaluation | Result | Limit |
+| --- | --- | --- |
+| [Standalone handoff](docs/public-benchmarks.md#coding-sessions) on 146 Compact-Bench E2 sessions at 1,024 tokens | 30.16% mean literal recall, versus 6.04% for a recent suffix and 39.77% for an identifier index | Development data. A substring match tells us little about whether an agent can finish a repair. |
+| [Recovery after restart](docs/recovery.md#controlled-omission-study) with 64 review tokens per query | All 8 missing rules were available. The first result was correct for 0 of 8. | Synthetic fixture with an ideal reviewer. Automatically accepting the top result would have failed every repair. |
+
+CompressLLM has no verified leaderboard rank. The [benchmark report](docs/public-benchmarks.md) separates the library from older experimental writers. The [research catalog](docs/experiments.md) lists studies and their data requirements.
+
+## Develop and verify
+
+From a source checkout, run the workspace tests and the self-contained recovery experiment.
 
 ```sh
 cargo test --locked --workspace
 cargo run --locked -p compressllm-core --features bpe --example recovery
 ```
 
-The recovery example simulates an agent omitting an exception and repairing it from the original evidence. The [experiment catalog](docs/experiments.md) covers other offline checks. The [benchmark report](docs/public-benchmarks.md) separates public tasks, archived writers and development simulations. CompressLLM has no verified leaderboard rank.
-
-See [release verification](docs/releasing.md) for the full test matrix and package checks.
+For changes to compaction, include a regression case, the budget and estimator, and any examples where retention gets worse. See [release verification](docs/releasing.md) for package and binding checks.
 
 ## License
 
