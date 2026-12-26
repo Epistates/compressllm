@@ -1,0 +1,56 @@
+name: AptLLM repository measurements
+on:
+  push:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: aptllm-report-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  evaluate:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'workflow_dispatch' || vars.APTLLM_PLATFORM_ORIGIN != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      result0: ${{ steps.m0.outputs.result }}
+      pin0: ${{ steps.m0.outputs.benchmark }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Measure diff
+        id: m0
+        if: ${{ !cancelled() }}
+        uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
+        with:
+          challenge: "diff"
+  report:
+    needs: evaluate
+    if: ${{ !cancelled() && needs.evaluate.result != 'skipped' && vars.APTLLM_PLATFORM_ORIGIN != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: aptllm/aptllm-cli
+          ref: 40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
+          persist-credentials: false
+          sparse-checkout: kit/aptllm-report.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Report diff
+        if: ${{ !cancelled() && needs.evaluate.outputs.result0 != '' && needs.evaluate.outputs.pin0 != '' }}
+        env:
+          APTLLM_PLATFORM_ORIGIN: ${{ vars.APTLLM_PLATFORM_ORIGIN }}
+          APTLLM_CHALLENGE: "diff"
+          APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin0 }}
+          APTLLM_RESULT: ${{ needs.evaluate.outputs.result0 }}
+        run: node kit/aptllm-report.ts
