@@ -1,0 +1,16 @@
+{
+  "title": "Reduce heap use for code snapshot diffs",
+  "objective": "Minimize cumulative heap requests for localized edits while preserving exact hunks, counts and bounded output.",
+  "metric": "Requested bytes",
+  "direction": "min",
+  "solution": "crates/compressllm-compactors/src/diff.rs",
+  "inputs": [
+    "challenges/diff/check.sh",
+    "challenges/diff/evaluate.rs"
+  ],
+  "evaluate": [
+    "sh",
+    "challenges/diff/check.sh"
+  ],
+  "timeoutMs": 60000
+}
