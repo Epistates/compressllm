@@ -1,0 +1,25 @@
+{
+  "image": "python@sha256:ff12c273af1e1814efcd8dfdefe16a70a4d901afe94dce721ffed8a34176f285",
+  "archives": {
+    "psf__requests-5414": "3f584cc5cd8ce4846c5ae7439461878d0813246efdc10eb18d049a00cf2ceb83",
+    "psf__requests-6028": "acf8041195a5fdd1177612ddb93b159424de40d95b7156567c162405864a3cb8"
+  },
+  "wheels_blake2b_256": {
+    "certifi-2026.11.20-py3-none-any.whl": "6d395eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86",
+    "charset_normalizer-2.0.12-py3-none-any.whl": "06b324afc8868eba069a7f03650ac750a778862dc34941a4bebeb58706715726",
+    "exceptiongroup-1.3.2-py3-none-any.whl": "a07d0fb19ccdf794c448141461180d5992c50402f69f8515a801bfac7ad65f45",
+    "idna-3.20-py3-none-any.whl": "58a2bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8",
+    "iniconfig-2.1.0-py3-none-any.whl": "2ce1e6716421ea10d38022b952c159d5161ca1193197fb744506875fbb87ea7b",
+    "markupsafe-3.0.4-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl": "98fedbcabd91abdb382f9fbd2ae1b02354c727d90bbdcce79db98cfb687d70b0",
+    "markupsafe-3.0.4-cp39-cp39-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": "55a272769102a02abdb32faf9f10abbd4d9ba80b50949b2fe668c27e2432fa82",
+    "packaging-26.3-py3-none-any.whl": "6334ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527",
+    "pluggy-1.6.0-py3-none-any.whl": "54204d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf",
+    "pytest-7.4.4-py3-none-any.whl": "51fff6e8b8f39e08547faece4bd80f89d5a8de68a38b2d179cc1c4490ffa3286",
+    "setuptools-82.0.1-py3-none-any.whl": "9d76f789f7a86709c6b087c5a2f52f911838cad707cc613162401badc665acfe",
+    "tomli-2.5.0-py3-none-any.whl": "603f3e3f8fd0919249b0200c80fbc4f9a1e70be19f9883da71dfb7f8b9ab8aca",
+    "typing_extensions-4.16.0-py3-none-any.whl": "49d3b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80",
+    "urllib3-1.26.20-py2.py3-none-any.whl": "33cf8435d5a7159e2a9c83a95896ed596f68cf798005fe107cc655b5c5c14704",
+    "werkzeug-2.3.8-py3-none-any.whl": "fd210a674dfe66e9df9072c46269c882e9f901d36d987d8ea50ead033a9c1e01",
+    "wheel-0.48.0-py3-none-any.whl": "2e2969cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449"
+  }
+}

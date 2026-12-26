@@ -20,12 +20,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Measure diff
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Prepare offline Compact-Bench E2 inputs
+        run: |
+          rustc -Vv
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -m pip install --only-binary=:all: tiktoken==0.14.0
+          python3 -I -B scripts/retention.py --prepare
+      - name: Measure Compact-Bench E2
         id: m0
-        if: ${{ !cancelled() }}
         uses: aptllm/aptllm-cli@40ba2ef138a8b28b5513a9e6a1d2ae8c91630da4
         with:
-          challenge: "diff"
+          challenge: "e2"
   report:
     needs: evaluate
     if: ${{ !cancelled() && needs.evaluate.result != 'skipped' && vars.APTLLM_PLATFORM_ORIGIN != '' }}
@@ -46,11 +54,11 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Report diff
+      - name: Report Compact-Bench E2
         if: ${{ !cancelled() && needs.evaluate.outputs.result0 != '' && needs.evaluate.outputs.pin0 != '' }}
         env:
           APTLLM_PLATFORM_ORIGIN: ${{ vars.APTLLM_PLATFORM_ORIGIN }}
-          APTLLM_CHALLENGE: "diff"
+          APTLLM_CHALLENGE: "e2"
           APTLLM_BENCHMARK: ${{ needs.evaluate.outputs.pin0 }}
           APTLLM_RESULT: ${{ needs.evaluate.outputs.result0 }}
         run: node kit/aptllm-report.ts

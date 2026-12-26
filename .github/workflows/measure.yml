@@ -1,12 +1,18 @@
-name: Offline measurements
+name: Compact-Bench
 on:
   pull_request:
     paths:
       - 'rust-toolchain.toml'
-      - 'challenges/**'
+      - 'Cargo.*'
+      - 'crates/*/Cargo.toml'
+      - 'crates/*/src/lib.rs'
+      - 'crates/compressllm-core/**'
+      - 'crates/compressllm-ffi/**'
+      - 'scripts/*retention.py'
+      - 'scripts/*preservation.py'
+      - 'scripts/e1*.py'
+      - 'scripts/e1*.lock.json'
       - '.github/workflows/measure.yml'
-      - 'crates/compressllm-core/src/diff.rs'
-      - 'crates/compressllm-core/src/fold.rs'
   push:
     branches: [main]
   workflow_dispatch:
@@ -15,12 +21,63 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustc -Vv
-      - uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323 # v0.3.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          challenge: diff
+          python-version: '3.13'
+      - name: Prepare build dependencies
+        run: |
+          rustc -Vv
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -m pip install --only-binary=:all: tiktoken==0.14.0
+      - name: Check adapters, handoffs and snapshot diffs
+        run: |
+          python3 -B -m unittest scripts.test_retention scripts.test_preservation
+          cargo test --release --locked --offline -p compressllm-core --features bpe --lib handoff::identifiers
+          cargo test --release --locked --offline -p compressllm-core --features bpe --test handoff --test snapshot_diff --test recovery
+      - name: Measure the working tree with the native E2 evaluator
+        shell: bash
+        run: |
+          cargo build --release --locked --offline -p compressllm-ffi
+          python3 -I -B scripts/retention.py --prepare
+          python3 -I -B scripts/retention.py | tee "$RUNNER_TEMP/native.json"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          run = json.loads((Path(os.environ["RUNNER_TEMP"]) / "native.json").read_text())
+          print(f"### Native Compact-Bench E2 · {run['sessions']} public sessions")
+          print("| cl100k cap | Handoff | Recent suffix | Pattern index |")
+          print("| ---: | ---: | ---: | ---: |")
+          for cap in (1024, 4096):
+              cells = [f"{run['scores'][f'{method}_{cap}']:.4%}" for method in ("handoff", "tail", "index")]
+              print(f"| {cap} | " + " | ".join(cells) + " |")
+          PY
+  check-e1:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Verify E1 handoffs and runner integration without inference
+        run: |
+          python3 -m pip install --only-binary=:all: tiktoken==0.14.0
+          python3 -B -m scripts.preservation --prepare
+          python3 -B -m unittest scripts.test_preservation
+          cargo build --release --locked -p compressllm-ffi
+          python3 -B -m scripts.preservation > "$RUNNER_TEMP/first.json"
+          python3 -B -m scripts.preservation > "$RUNNER_TEMP/second.json"
+          cmp "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/second.json"
+          python3 -B -m scripts.e1_continue "$(jq -er .bundle "$RUNNER_TEMP/first.json")"
+      - name: Check frozen and reference repairs in offline containers
+        run: |
+          python3 -B -m scripts.e1_preflight --prepare
+          python3 -B -m scripts.e1_preflight

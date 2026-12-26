@@ -2,7 +2,7 @@
 
 **Fit an agent session into a token budget and give the agent a way back to the evidence.**
 
-[Crates.io](https://crates.io/crates/compressllm-core) · [Rust API](https://docs.rs/compressllm-core) · [Examples](crates/compressllm-core/examples) · [Benchmarks](docs/public-benchmarks.md) · [Changelog](CHANGELOG.md)
+[Crates.io](https://crates.io/crates/compressllm-core) · [Rust API](https://docs.rs/compressllm-core) · [Examples](crates/compressllm-core/examples) · [Benchmarks](docs/public-benchmarks.md) · [Contribute](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 An agent changes a timeout from 30 to 60, runs a failing test, then reverts to 30. The final diff is empty. A useful handoff still tells the next agent what failed. With CompressLLM, a harness can record each edit, link the test to the version it checked and reopen the evidence after compaction.
 
@@ -114,14 +114,23 @@ The runtime and FFI enable `bpe` by default. Provider integration through `conne
 
 ## What the evidence shows
 
-| Evaluation | Result | Limit |
-| --- | --- | --- |
-| [Standalone handoff](docs/public-benchmarks.md#coding-sessions) on 146 Compact-Bench E2 sessions at 1,024 tokens | 30.16% mean literal recall, versus 6.04% for a recent suffix and 39.77% for an identifier index | Development data. A substring match tells us little about whether an agent can finish a repair. |
-| [Recovery after restart](docs/recovery.md#controlled-omission-study) with 64 review tokens per query | All 8 missing rules were available. The first result was correct for 0 of 8. | Synthetic fixture with an ideal reviewer. Automatically accepting the top result would have failed every repair. |
+[Compact-Bench E2](docs/public-benchmarks.md#coding-sessions) measures literal recall on 146 public coding sessions. The table shows the mean across sessions at two local cl100k token caps.
 
-CompressLLM has no verified leaderboard rank. The [benchmark report](docs/public-benchmarks.md) separates the library from older experimental writers. The [research catalog](docs/experiments.md) lists studies and their data requirements.
+| Method | 1,024 tokens | 4,096 tokens |
+| --- | ---: | ---: |
+| Standalone handoff | 35.83% | 46.75% |
+| Recent suffix | 6.04% | 14.28% |
+| Identifier index using benchmark patterns | 39.77% | 44.58% |
+
+These sessions are development data. A literal match gives limited evidence about an agent’s ability to finish a repair. CompressLLM has no verified leaderboard rank. The [benchmark report](docs/public-benchmarks.md) separates the library from older experimental writers. The [research catalog](docs/experiments.md) lists studies and their data requirements.
 
 ## Develop and verify
+
+[Pick a task or give one to your coding agent](CONTRIBUTING.md). Start with `sh challenges/pins/check.sh` to measure how many complete user requests survive a checkpoint. It needs only the pinned Rust toolchain and a POSIX shell. With AptLLM installed, compare an edit using `aptllm --challenge pins compare --base HEAD`.
+
+[Run Compact-Bench E2](challenges/README.md) with Rust and Python on all 146 public sessions. AptLLM can also compare your uncommitted identifier policy with a Git revision under the same evaluator.
+
+[Prepare Compact-Bench E1](docs/task-preservation.md) to check a candidate on 35 frozen repair histories. You can generate and verify both handoff budgets offline. In a [two-case Qwen4 pilot](docs/task-preservation.md#local-qwen4-pilot), all three arms preserved one already working repair and left the other unresolved.
 
 From a source checkout, run the workspace tests and the self-contained recovery experiment.
 

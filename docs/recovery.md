@@ -15,6 +15,10 @@ Only ordinary user text at user authority qualifies. The complete turn must fit 
 
 The [runtime](../crates/compressllm-runtime/src/session.rs) serializes approval against branch writes and checkpoints it. The [bridge](../crates/compressllm-ffi/src/bridge.rs) provides `recovery_offer` and `recover_note`. The standalone handoff has no access to the archive.
 
+## Ranking after restart
+
+[Try the recovery challenge](../CONTRIBUTING.md#try-a-retrieval-problem) for a small offline test of which instruction a reviewer sees first. This isolates retrieval order. The following study exercises later compaction and the host-approved write.
+
 ## Controlled omission study
 
 Run `cargo run --locked -p compressllm-core --features bpe --example recovery`. The [fixture](../crates/compressllm-core/examples/recovery.rs) uses 12 project rules with distinct contact desks. Four lose an exception during initial selection, four receive no link and four keep both sentences. Each project has a later distractor mentioning the same project, release and freeze. Two waves of 48 tool turns force deterministic compaction, one before review and one after it. The example keeps scheduling jobs while deliberately forcing the fallback at each boundary.

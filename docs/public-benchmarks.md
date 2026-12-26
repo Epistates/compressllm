@@ -1,10 +1,10 @@
-# Public benchmark standing on December 24, 2026
+# Public benchmarks
 
-**CompressLLM has no verified public rank.** The best evidence for repeated compaction comes from an earlier Qwen4 writer on eight public histories. The current branch reproduces an earlier coding-session recall result. The [work refresh experiment](work-sync.md) measures reconstruction and bytes. Its host-supplied records and retained state fall outside the standalone compaction protocol.
+**CompressLLM has no verified public rank.** The best evidence for repeated compaction comes from an earlier Qwen4 writer on eight public histories. The [native evaluator](../challenges/README.md) reproduces the coding-session recall result on all 146 public sessions. The [work refresh experiment](work-sync.md) measures reconstruction and bytes. Its host-supplied records and retained state fall outside the standalone compaction protocol.
 
 ## Repeated compaction
 
-The [CompactBench Elite 2.0.1 board](https://compactbench.com/leaderboard) lists one ranked submission, starter-template at **62.4%** (95% interval 60.0–64.6). The sectioned baseline scores 51.9%. The [methodology](https://compactbench.com/methodology) uses 48 fresh hidden mixed histories, five compactions, a 1,024-token artifact and a fixed Claude Haiku 5.5 reader at high effort. Each cycle can use the previous artifact and new turns. There is no private archive for a later lookup. Even first place here would establish a narrow result given the field size.
+On December 24, 2026, the [CompactBench Elite 2.0.1 board](https://compactbench.com/leaderboard) listed one ranked submission, starter-template at **62.4%** (95% interval 60.0–64.6). The sectioned baseline scores 51.9%. The [methodology](https://compactbench.com/methodology) uses 48 fresh hidden mixed histories, five compactions, a 1,024-token artifact and a fixed Claude Haiku 5.5 reader at high effort. Each cycle can use the previous artifact and new turns. There is no private archive for a later lookup. Even first place here would establish a narrow result given the field size.
 
 Our earlier controlled rehearsal used the [published writer](https://github.com/compactbench/compactbench/blob/6ab2d5e818ab60863d53676f159491edee03687e/submissions/UsernameLoad/starter-template/method.py) on public Practice 2.0.1 with local `qwen/qwen4-35b-a3b` for writing and reading. Both arms used one writer call per cycle and the same reader settings and artifact ceiling. We checked the score aggregates again using the archived per-history table. No new model calls.
 
@@ -16,29 +16,55 @@ Our earlier controlled rehearsal used the [published writer](https://github.com/
 
 The paired gain over the template was **8.55 percentage points** (history bootstrap 95% interval +0.90 to +16.07). Removing task continuity after scoring leaves a 1.38-point difference (−7.31 to +9.83). Dense records used 4.8% more writer tokens, copied fictional examples into 26 of 40 artifacts and failed the predeclared comparison with the prior register. Higher scores from repeated development histories and runs that could search old turns answer different questions. Subtracting the Elite score from the Practice score would mix readers, protocols and cases.
 
-The original writer and score table were archived before the public 0.3 release. They are absent from the public Git history. Treat these figures as historical observations. The E2 check below runs against the released implementation.
+The original writer and score table were archived before the public 0.3 release. They are absent from the public Git history. Treat these figures as historical observations. The E2 check below runs against this checkout.
 
 ## Coding sessions
 
 The [Compact-Bench harness](https://github.com/cai-jianfeng/compact-bench) includes two useful tests for a new compactor.
 
-* **E1 task preservation** continues a repair in the frozen repository and runs tests. The strongest backbone in the [paper's comparison](https://arxiv.org/html/2610.31710v1#S4.S2) preserved 21 of 22 previously passing repairs with Claude Opus 4.8 summaries and Kimi-K3 continuation. We have no E1 repair score. The old file-selection diagnostic stopped before editing or running tests. A comparable run needs its own full-history passing denominator and repeat checks.
-* **E2 recurring details** measures literal substrings. We reran all 146 public sessions through the current Rust standalone handoff via Python FFI. Mean session recall and mean cl100k output tokens follow. These histories were used during development.
+* **E1 task preservation** continues a repair in the frozen repository and runs tests. The strongest backbone in the [paper's comparison](https://arxiv.org/html/2610.31710v1#S4.S2) preserved 21 of 22 previously passing repairs with Claude Opus 4.8 summaries and Kimi-K3 continuation. Our [offline E1 workflow](task-preservation.md) verifies all 35 frozen pairs and exports both handoff budgets. In the [local Qwen4 pilot](task-preservation.md#local-qwen4-pilot), the one passing control already passed at the frozen snapshot. The other task remained unsolved under all three conditions. The full cohort and a matched comparison with the paper remain open.
+* **E2 recurring details** measures literal substrings. On December 26, 2026 we reran all 146 public sessions through the Rust standalone handoff via Python FFI. Mean session recall and mean cl100k output tokens follow. These histories were used during development.
 
 | Same transcript | 1,024 tokens | 4,096 tokens |
 | --- | ---: | ---: |
 | Recent suffix | 6.04% / 1,024 | 14.28% / 4,091 |
-| Graph handoff | 30.16% / 1,023 | 45.09% / 4,091 |
+| Graph handoff | 35.83% / 1,023 | 46.75% / 4,091 |
 | Identifier index using benchmark patterns | 39.77% / 734 | 44.58% / 1,004 |
-| Matches in either output, diagnostic only | 44.96% | 52.77% |
+| Matches in either output, diagnostic only | 46.29% | 53.51% |
 
-Graph minus index was −9.61 points (95% paired interval −11.94 to −7.25) and +0.51 (−1.91 to +2.96). Intervals resample sessions 5,000 times with seed 1729. The last row counts the union of individual hits in the graph and index, without enforcing a combined budget. This is a measure of complementarity. The capped input itself matched 51.05%. Pattern extraction can normalize strings, so matches can exceed that figure.
+Graph minus index was −3.94 points (95% paired interval −5.97 to −1.87) and +2.17 (−0.33 to +4.69). Intervals resample sessions 5,000 times with seed 1729. The last row counts the union of individual hits in the graph and index, without enforcing a combined budget. This is a measure of complementarity. The capped input itself matched 51.05%. Pattern extraction can normalize strings, so matches can exceed that figure.
 
 The [paper's retention results](https://arxiv.org/html/2610.31710v1#S4.S3) reach 16.0% for prompted LLM summaries under different output settings. The upstream mechanical reference scored 79.11% here using up to 400,000 characters of raw JSON with no output cap. The matched index above uses the same capped transcript as the handoff and limits each identifier type to 40 sorted values. These distinctions affect the ranking. Higher literal recall alone cannot establish better repairs.
 
+### What accounts for the 1,024-token gap?
+
+The pattern index matched 1,030 labels that the handoff missed, worth 10.47 percentage points. The handoff matched 680 labels that the index missed, worth 6.53 points. Their difference gives the 3.94-point gap. Each label contributes `100 / (146 × labels in its session)` points.
+
+Two findings from the index-only matches help interpret the gap.
+
+- **148 labels (2.63 points)** never occur verbatim in the capped input. For 129 of them the transcript contains an assignment with spaces or tabs around `=`. The index reconstructs a compact spelling. Removing that whitespace can change what a shell command means.
+- **46 labels (0.83 points)** are `feedbac` classified as a revision. Every occurrence of those seven characters in the corresponding input is followed by `k`. The [upstream extractor](https://github.com/cai-jianfeng/compact-bench/blob/9dd9a3f5a91b2de5acdf56cee2fc0a4d16dcefc5/harness/cb_common.py) accepts hexadecimal runs inside words.
+
+The table keeps all upstream labels. These observations describe literal matches. They cannot tell us how many repairs an agent would complete.
+
+### Identifier ranking
+
+A trace can mention dozens of line numbers in the same file. In the [earlier policy](https://github.com/Epistates/compressllm/blob/7fca38bcf00f1d59af9563cd1dbcc064cafe4394/crates/compressllm-core/src/handoff/identifiers.rs), each location competed independently. The [current policy](../crates/compressllm-core/src/handoff/identifiers.rs) gives user and system terms first priority. Other references get one location per file before extra line numbers. Within a priority group, recurring and shorter terms rank higher. Only complete source terms can enter the identifier list.
+
+| Local cl100k cap | Base | Current | Change in percentage points (95% paired interval) | Sessions improved / tied / regressed |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 | 30.16% | 35.83% | +5.67 (+4.30 to +7.13) | 84 / 52 / 10 |
+| 4,096 | 45.09% | 46.75% | +1.66 (+0.84 to +2.67) | 27 / 114 / 5 |
+
+At 1,024 tokens, paths accounted for 2.87 points of the gain and revision strings for 1.43. Some sessions lost long paths. A variant that let short tool references outrank explicit user locations scored 36.31%. We kept explicit references first because the user can name two different lines of the same file in a single request.
+
+[Replay the comparison](../challenges/README.md#compare-an-identifier-edit-with-aptllm) with AptLLM v0.5.0 and base `7e64c61`. Both sides use the same fixed inputs. The intervals resample paired session differences with the settings above. These histories informed policy selection, so the intervals describe variation within this development set. The [two-case E1 pilot](task-preservation.md#local-qwen4-pilot) used the current writer only. It does not isolate the effect of identifier ranking on repair success.
+
 ### Offline reproduction
 
-The [adapter](../scripts/retention.py) verifies SHA-256 digests of three files. Place them under `datasets/compaction-evals`. Review the pinned Python module before running it. The adapter imports it after verifying the file digests.
+The [AptLLM challenge](../challenges/README.md) uses the full public E2 corpus, the upstream 250,000-character transcript cap and the [upstream scoring rule](https://github.com/cai-jianfeng/compact-bench/blob/9dd9a3f5a91b2de5acdf56cee2fc0a4d16dcefc5/harness/e2_score.py). The adapter checks that serialized text matches the upstream transcript, restores turn boundaries from the original messages and treats historical system text as tool data. Each labelled value counts once if it occurs as a case-sensitive substring. Divide by the session's label count and average the 146 fractions. The 1,024 and 4,096 cl100k token limits are local experimental choices. The primary AptLLM metric is the 1,024-token percentage. The other budget has zero weight.
+
+The [adapter](../scripts/retention.py) verifies SHA-256 digests of three files before scoring. Review the pinned Python module before running it. The preparation command copies any available inputs from `datasets/compaction-evals` and downloads missing files to `~/.cache/compressllm/compact-bench-e2`.
 
 | Path under `datasets/compaction-evals/` | Source |
 | --- | --- |
@@ -46,11 +72,11 @@ The [adapter](../scripts/retention.py) verifies SHA-256 digests of three files. 
 | `repairs/harness/cb_common.py` | [Compact-Bench harness](https://raw.githubusercontent.com/cai-jianfeng/compact-bench/9dd9a3f5a91b2de5acdf56cee2fc0a4d16dcefc5/harness/cb_common.py) |
 | `tokens/9b5ad71b2ce5302211f9c61530b329a4922fc6a4` | [cl100k vocabulary](https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken) |
 
-Create the Python environment with `python3.13 -m venv datasets/compaction-evals/venv` and install `tiktoken==0.14.0` there. Run `cargo fetch --locked` if the Rust dependencies are missing. With those prerequisites in place, the adapter runs locally without model calls. Only history reaches the writer, and outputs above the ceiling fail the run. Set `CTX_FFI_LIB` to the release library if building outside the default target directory.
+Follow the [one-time setup](../challenges/README.md#set-up-once), then run the commands below for the full table and bootstrap intervals. The standalone report uses local files when the dataset exists under `datasets/compaction-evals`, otherwise it uses the prepared cache. AptLLM always uses the cache. Only history reaches the writer. Empty outputs and outputs above the ceiling fail the run. Set `CTX_FFI_LIB` to the release library if building the standalone report outside the default target directory.
 
 ```sh
 cargo build --release --offline --locked -p compressllm-ffi
-datasets/compaction-evals/venv/bin/python -B -m scripts.retention
+python3 -B -m scripts.retention
 python3 -B -m unittest scripts.test_retention
 ```
 

@@ -1,0 +1,104 @@
+name: Advisory AptLLM comparisons
+on:
+  pull_request:
+    paths:
+      - 'crates/compressllm-core/src/handoff.rs'
+      - 'crates/compressllm-core/src/handoff/identifiers.rs'
+      - 'crates/compressllm-core/src/handoff/relations.rs'
+      - 'crates/compressllm-core/src/fold.rs'
+      - 'crates/compressllm-core/src/kernel/notes/recovery.rs'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 15
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Select changed solutions
+        id: changed
+        run: |
+          selected=()
+          cargo=false
+          for name in pins recovery continuity coding e2; do
+            solution=$(jq -er .solution "challenges/$name/aptllm.json")
+            if ! git diff --quiet "$BASE" HEAD -- "$solution"; then
+              selected+=("$name")
+              if [[ "$name" != pins ]]; then cargo=true; fi
+              if [[ "$name" == e2 ]]; then echo "e2=true" >> "$GITHUB_OUTPUT"; fi
+            fi
+          done
+          echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
+          echo "names=${selected[*]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify AptLLM CLI v0.6.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 -o aptllm.tgz \
+            https://github.com/aptllm/aptllm-cli/releases/download/v0.6.0/aptllm-cli-0.6.0.tgz
+          echo '21759b382562484436e27a0ff82e2d2adca5d810a9739775833cac64cfa2b19d  aptllm.tgz' | sha256sum -c -
+          mkdir aptllm
+          tar -xzf aptllm.tgz --strip-components=1 -C aptllm
+          node aptllm/bin/aptllm.mjs --version
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.changed.outputs.e2 == 'true'
+        with:
+          python-version: '3.13'
+      - name: Prepare Cargo dependencies
+        if: steps.changed.outputs.cargo == 'true'
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Prepare E2 data
+        if: steps.changed.outputs.e2 == 'true'
+        run: |
+          python3 -m pip install --only-binary=:all: tiktoken==0.14.0
+          python3 -I -B scripts/retention.py --prepare
+      - name: Compare changed solutions
+        shell: bash
+        env:
+          CHALLENGES: ${{ steps.changed.outputs.names }}
+        run: |
+          for name in $CHALLENGES; do
+            node "$RUNNER_TEMP/aptllm/bin/aptllm.mjs" --challenge "$name" compare --base "$BASE" --progress |
+              tee "$RUNNER_TEMP/$name.json"
+          done
+      - name: Report both arms and fingerprints
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          for name, keys in [
+              ("pins", ("retention", "overflows")),
+              ("coding", ("linked", "locations")),
+              ("continuity", ("standing", "current")),
+              ("recovery", ("first", "available")),
+              ("e2", ("recall_1024", "recall_4096")),
+          ]:
+              path = Path(os.environ["RUNNER_TEMP"]) / f"{name}.json"
+              if not path.exists():
+                  continue
+              run = json.loads(path.read_text())
+              pair = run["pairs"][0]
+              print(f"### Advisory AptLLM comparison · {name}")
+              verdicts = {item["name"]: item["verdict"] for item in pair["criteria"]}
+              if "regressed" in verdicts.values() and "improved" in verdicts.values():
+                  print("Mixed result. Review the tradeoff before accepting this change.\n")
+              print("| Metric | Candidate | Base | Change | Result |")
+              print("| --- | ---: | ---: | ---: | --- |")
+              for key in keys:
+                  value = pair["working"]["metrics"][key]
+                  base = pair["base"]["metrics"][key]
+                  label = "Overflows (lower is better)" if key == "overflows" else f"{key} (%)"
+                  print(f"| {label} | {value:.4f} | {base:.4f} | {value-base:+.4f} | {verdicts[key]} |")
+              if run.get("changedInputs"):
+                  print("\nFixed inputs changed. Both arms used the candidate evaluator. See the log for paths.")
+              print("\nFingerprint", run["benchmark"])
+          PY

@@ -1,0 +1,14 @@
+{
+  "title": "Checkpoint request retention",
+  "objective": "Keep whole user requests within the rendered character budget, including headings and omission notices.",
+  "metric": "Mean in-budget request retention (%)",
+  "direction": "max",
+  "solution": "crates/compressllm-core/src/fold.rs",
+  "inputs": ["rust-toolchain.toml", "challenges/pins/check.sh", "challenges/pins/evaluate.rs"],
+  "evaluate": ["sh", "challenges/pins/check.sh"],
+  "timeoutMs": 60000,
+  "criteria": [
+    {"name": "retention", "direction": "max", "weight": 1, "min": 0, "max": 100},
+    {"name": "overflows", "direction": "min", "weight": 0, "min": 0}
+  ]
+}

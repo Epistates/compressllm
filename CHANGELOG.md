@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 (2026-12-26)
+
+- Text handoffs give recurring identifiers and explicit user locations higher priority, and spread limited space across distinct files. On 146 Compact-Bench E2 sessions, mean literal recall rose from 30.16% to 35.83% at 1,024 tokens and from 45.09% to 46.75% at 4,096 tokens. [These measurements](docs/public-benchmarks.md) cover retained details. Repair accuracy remains unproven.
+- Snapshot diffs scan matching lines from both ends with constant scratch space. Regression tests cover bounded output and unchanged inputs.
+- [Contributors](CONTRIBUTING.md) can run five benchmarks with optional AptLLM comparisons. Four run without external datasets. The [E1 workflow](docs/task-preservation.md) supports separate evaluation of task preservation.
+
+Public APIs and storage formats are unchanged from 0.3.0.
+
 ## 0.3.0 (2026-12-26)
 
 CompressLLM 0.3 adds source-backed recovery for agent sessions and bounded handoffs for hosts that retain only text.
