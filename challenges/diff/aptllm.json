@@ -5,6 +5,7 @@
   "direction": "min",
   "solution": "crates/compressllm-core/src/diff.rs",
   "inputs": [
+    "rust-toolchain.toml",
     "crates/compressllm-core/src/fold.rs",
     "challenges/diff/check.sh",
     "challenges/diff/evaluate.rs"

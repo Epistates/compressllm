@@ -60,3 +60,63 @@ fn main() {
     }
     println!("{{\"score\":{score}}}");
 }
+
+// These contracts live outside the editable module. Run them in the test
+// binary so their allocations never contribute to the measurement.
+#[cfg(test)]
+mod guards {
+    use super::candidate::{UnifiedDiffResult::Changed, unified_line_diff};
+
+    fn check(old: &str, new: &str, limit: usize, added: usize, removed: usize, text: &str) {
+        assert_eq!(
+            unified_line_diff(old, new, limit),
+            Changed {
+                added,
+                removed,
+                diff_text: text.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn elision_splits_the_budget_and_counts_the_entire_span() {
+        for limit in [0, 4] {
+            check(
+                "head\na\nb\nc\ntail\n",
+                "head\n1\n2\n3\n4\ntail\n",
+                limit,
+                4,
+                3,
+                "@@ -1,5 +1,6 @@\n head\n-a\n-b\n+1\n+2\n[... 3 more changed lines elided ...]\n tail",
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_lines_cannot_be_both_prefix_and_suffix() {
+        check(
+            "a\na\n",
+            "a\na\na\n",
+            4,
+            1,
+            0,
+            "@@ -1,2 +1,3 @@\n a\n a\n+a",
+        );
+        check("x\na\n", "a\n", 4, 0, 1, "@@ -1,2 +1,1 @@\n-x\n a");
+        check("", "x", 4, 1, 0, "@@ -1,0 +1,1 @@\n+x");
+        check("x", "", 4, 0, 1, "@@ -1,1 +1,0 @@\n-x");
+    }
+
+    #[test]
+    fn separated_edits_keep_the_middle_and_clip_on_character_boundaries() {
+        let long = "λ".repeat(240);
+        check(
+            "a\r\nmid\r\nb\r\n",
+            &format!("x\nmid\n{long}🦀\n"),
+            8,
+            3,
+            3,
+            &format!("@@ -1,3 +1,3 @@\n-a\n-mid\n-b\n+x\n+mid\n+{long}[...]"),
+        );
+    }
+}
