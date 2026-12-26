@@ -8,10 +8,11 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Structure-aware segmenters, BYOC/ML compactors, risk-triggered ECC, prefetch routers, and Tier0Deterministic"
+description = "Structure-aware segmenters, deterministic compactors and optional model adapters for CompressLLM"
 
 [features]
-default = ["connectllm"]
+default = []
+bpe = ["compressllm-core/bpe"]
 connectllm = ["dep:connectllm"]
 
 [dependencies]

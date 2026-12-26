@@ -32,8 +32,10 @@ pub enum StoreError {
     #[error("kernel error: {0}")]
     Core(#[from] KernelError),
 
-    #[error("database schema version {found} is newer than this build supports ({supported})")]
-    SchemaTooNew { found: i64, supported: i64 },
+    #[error(
+        "unsupported SQLite database (application {application_id}, schema {found}). Use a fresh CompressLLM database"
+    )]
+    UnsupportedSchema { found: i64, application_id: i64 },
 
     #[error("concurrency/task join error: {0}")]
     Concurrency(String),

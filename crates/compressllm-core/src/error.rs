@@ -4,6 +4,15 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum KernelError {
+    #[error("stale commit head or conflicting operation id")]
+    StaleHead,
+
+    #[error("verification was launched on a different branch or workspace revision")]
+    StaleVerification,
+
+    #[error("workspace history contains a redacted or missing batch")]
+    HistoryGap,
+
     #[error("invalid source span: {0}")]
     InvalidSpan(String),
 

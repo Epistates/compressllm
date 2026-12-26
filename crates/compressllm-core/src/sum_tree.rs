@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -34,7 +34,7 @@ pub struct NodeSummary {
 
 impl NodeSummary {
     pub fn empty(tenant: &TenantKey) -> Self {
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(0); // empty summary
         Self {
             byte_len: 0,
@@ -64,7 +64,7 @@ impl NodeSummary {
         let trust_mask = piece.trust_mask();
         let max_sensitivity = piece.sensitivity();
 
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(1); // leaf piece summary
         piece.id().encode_canonical(&mut enc);
         enc.write_u64(byte_len);
@@ -108,7 +108,7 @@ impl NodeSummary {
         let mut entity_bloom = 0u128;
         let mut constraint_count = 0u32;
 
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(2); // internal node summary
         enc.write_u32(u32::try_from(children.len()).unwrap_or(u32::MAX));
 
@@ -235,6 +235,11 @@ impl TokenIndex {
             }
         };
 
+        // Path copying makes old root hashes unreachable on every append.
+        // Bound the disposable cache independently of the lifetime of a session.
+        if self.entries.len() >= 65_536 {
+            self.entries.clear();
+        }
         self.entries.insert(
             key,
             TokenIndexEntry {
@@ -262,7 +267,7 @@ pub enum Node {
     },
     Internal {
         height: u8,
-        children: SmallVec<[Arc<Node>; FANOUT]>,
+        children: SmallVec<Arc<Node>, FANOUT>,
         summary: NodeSummary,
     },
 }
@@ -292,7 +297,7 @@ impl Node {
     fn internal(
         tenant: &TenantKey,
         height: u8,
-        children: SmallVec<[Arc<Node>; FANOUT]>,
+        children: SmallVec<Arc<Node>, FANOUT>,
     ) -> Arc<Node> {
         let child_summaries: Vec<&NodeSummary> = children.iter().map(|c| c.summary()).collect();
         let summary = NodeSummary::combine_children(tenant, &child_summaries);
@@ -310,6 +315,7 @@ pub struct SumTree {
     tenant: TenantKey,
     root: Option<Arc<Node>>,
     empty_summary: NodeSummary,
+    ordered_root: OnceLock<RootHash>,
 }
 
 impl SumTree {
@@ -319,6 +325,7 @@ impl SumTree {
             tenant,
             root: None,
             empty_summary,
+            ordered_root: OnceLock::new(),
         }
     }
 
@@ -332,7 +339,7 @@ impl SumTree {
         while nodes.len() > 1 {
             let mut next_level = Vec::with_capacity(nodes.len().div_ceil(FANOUT));
             for chunk in nodes.chunks(FANOUT) {
-                let children: SmallVec<[Arc<Node>; FANOUT]> = chunk.iter().cloned().collect();
+                let children: SmallVec<Arc<Node>, FANOUT> = chunk.iter().cloned().collect();
                 next_level.push(Node::internal(&tenant, height, children));
             }
             nodes = next_level;
@@ -343,6 +350,7 @@ impl SumTree {
             tenant,
             root: nodes.into_iter().next(),
             empty_summary,
+            ordered_root: OnceLock::new(),
         }
     }
 
@@ -364,10 +372,38 @@ impl SumTree {
             .map_or(&self.empty_summary, |r| r.summary())
     }
 
+    fn with_root(&self, root: Option<Arc<Node>>) -> Self {
+        Self {
+            tenant: self.tenant.clone(),
+            root,
+            empty_summary: self.empty_summary.clone(),
+            ordered_root: OnceLock::new(),
+        }
+    }
+
+    /// Stable across snapshot packing, splits and concatenation. Internal node
+    /// hashes still describe tree shape for the token cache. Scan cached leaf
+    /// hashes once per immutable tree, then reuse the result.
     pub fn root_hash(&self) -> RootHash {
-        let mut enc = CanonicalEncoder::with_version_v1();
-        self.summary().encode_canonical(&mut enc);
-        hash_root(&self.tenant, &enc.finish())
+        fn append(node: &Node, enc: &mut CanonicalEncoder) {
+            match node {
+                Node::Leaf { summary, .. } => enc.write_fixed(&summary.subtree_hash),
+                Node::Internal { children, .. } => {
+                    for child in children {
+                        append(child, enc);
+                    }
+                }
+            }
+        }
+        *self.ordered_root.get_or_init(|| {
+            let mut enc = CanonicalEncoder::with_version();
+            enc.write_str("ordered piece leaves");
+            enc.write_u64(self.len() as u64);
+            if let Some(node) = &self.root {
+                append(node, &mut enc);
+            }
+            hash_root(&self.tenant, &enc.finish())
+        })
     }
 
     pub fn total_tokens(
@@ -381,12 +417,40 @@ impl SumTree {
         }
     }
 
-    pub fn push_back(&self, piece: Piece) -> Self {
-        let other = Self {
-            tenant: self.tenant.clone(),
-            root: Some(Node::leaf(&self.tenant, piece)),
-            empty_summary: self.empty_summary.clone(),
+    /// Smallest prefix covering the requested token mass. Descend only the
+    /// boundary path, skipping whole cached subtrees to the left.
+    pub(crate) fn prefix_covering_tokens(
+        &self,
+        mut target: u64,
+        estimator: &dyn TokenEstimator,
+        index: &mut TokenIndex,
+    ) -> usize {
+        let Some(mut node) = self.root.as_deref() else {
+            return 0;
         };
+        if target == 0 {
+            return 0;
+        }
+        let mut count = 0;
+        while let Node::Internal { children, .. } = node {
+            let mut next = None;
+            for child in children {
+                let tokens = index.node_tokens(child, estimator).estimated;
+                if tokens >= target {
+                    next = Some(child.as_ref());
+                    break;
+                }
+                target -= tokens;
+                count += child.summary().piece_count as usize;
+            }
+            let Some(child) = next else { return count };
+            node = child;
+        }
+        count + 1
+    }
+
+    pub fn push_back(&self, piece: Piece) -> Self {
+        let other = self.with_root(Some(Node::leaf(&self.tenant, piece)));
         self.concat(&other)
     }
 
@@ -416,13 +480,26 @@ impl SumTree {
 
     /// Iterates pieces left to right without copying them.
     pub fn iter(&self) -> impl Iterator<Item = &Piece> + '_ {
+        self.walk(false)
+    }
+
+    /// Walk the newest leaves first so prompt assembly can stop once the window is full.
+    pub(crate) fn iter_rev(&self) -> impl Iterator<Item = &Piece> + '_ {
+        self.walk(true)
+    }
+
+    fn walk(&self, reverse: bool) -> impl Iterator<Item = &Piece> + '_ {
         let mut stack: Vec<&Node> = self.root.as_deref().into_iter().collect();
         std::iter::from_fn(move || {
             while let Some(node) = stack.pop() {
                 match node {
                     Node::Leaf { piece, .. } => return Some(piece.as_ref()),
                     Node::Internal { children, .. } => {
-                        stack.extend(children.iter().rev().map(|c| c.as_ref()));
+                        if reverse {
+                            stack.extend(children.iter().map(|c| c.as_ref()));
+                        } else {
+                            stack.extend(children.iter().rev().map(|c| c.as_ref()));
+                        }
                     }
                 }
             }
@@ -451,11 +528,7 @@ impl SumTree {
                     let h = merged[0].height().saturating_add(1);
                     Some(Node::internal(&self.tenant, h, SmallVec::from_vec(merged)))
                 };
-                Self {
-                    tenant: self.tenant.clone(),
-                    root: new_root,
-                    empty_summary: self.empty_summary.clone(),
-                }
+                self.with_root(new_root)
             }
         }
     }
@@ -476,18 +549,7 @@ impl SumTree {
             );
         };
         let (l_root, r_root) = split_node(&self.tenant, root, index);
-        (
-            Self {
-                tenant: self.tenant.clone(),
-                root: l_root,
-                empty_summary: self.empty_summary.clone(),
-            },
-            Self {
-                tenant: self.tenant.clone(),
-                root: r_root,
-                empty_summary: self.empty_summary.clone(),
-            },
-        )
+        (self.with_root(l_root), self.with_root(r_root))
     }
 
     /// Replaces the oldest `count` pieces with `replacement` in `O(log N)`.
@@ -653,35 +715,15 @@ fn split_node(
             for child in children {
                 let cnt = child.summary().piece_count as usize;
                 if rem == 0 {
-                    right_tree = right_tree.concat(&SumTree {
-                        tenant: tenant.clone(),
-                        root: Some(Arc::clone(child)),
-                        empty_summary: left_tree.empty_summary.clone(),
-                    });
+                    right_tree = right_tree.concat(&right_tree.with_root(Some(Arc::clone(child))));
                 } else if rem >= cnt {
                     rem -= cnt;
-                    left_tree = left_tree.concat(&SumTree {
-                        tenant: tenant.clone(),
-                        root: Some(Arc::clone(child)),
-                        empty_summary: right_tree.empty_summary.clone(),
-                    });
+                    left_tree = left_tree.concat(&left_tree.with_root(Some(Arc::clone(child))));
                 } else {
                     let (cl, cr) = split_node(tenant, child, rem);
                     rem = 0;
-                    if let Some(l) = cl {
-                        left_tree = left_tree.concat(&SumTree {
-                            tenant: tenant.clone(),
-                            root: Some(l),
-                            empty_summary: left_tree.empty_summary.clone(),
-                        });
-                    }
-                    if let Some(r) = cr {
-                        right_tree = right_tree.concat(&SumTree {
-                            tenant: tenant.clone(),
-                            root: Some(r),
-                            empty_summary: right_tree.empty_summary.clone(),
-                        });
-                    }
+                    left_tree = left_tree.concat(&left_tree.with_root(cl));
+                    right_tree = right_tree.concat(&right_tree.with_root(cr));
                 }
             }
             (left_tree.root, right_tree.root)
@@ -794,6 +836,50 @@ mod tests {
             entities,
             text,
         ))
+    }
+
+    #[test]
+    fn token_prefix_stops_at_the_boundary_inside_a_skewed_tree() {
+        let tenant = TenantKey::from_bytes([8; 32]);
+        let mut tree = SumTree::new(tenant.clone());
+        let mut costs = Vec::new();
+        for i in 0..90 {
+            let size = if i == 20 { 4000 } else { i + 1 };
+            tree = tree.push_back(make_piece(&tenant, i as u64, &"x".repeat(size), None));
+            costs.push(size as u64);
+        }
+        let estimator = crate::token::CharDivEstimator::new("one", 1);
+        let mut index = TokenIndex::new();
+        let mut total = 0;
+        for (i, cost) in costs.into_iter().enumerate() {
+            for target in [total + 1, total + cost] {
+                assert_eq!(
+                    tree.prefix_covering_tokens(target, &estimator, &mut index),
+                    i + 1
+                );
+            }
+            total += cost;
+        }
+    }
+
+    #[test]
+    fn ordered_root_survives_repacking_but_tracks_edits() {
+        let tenant = TenantKey::from_bytes([5; 32]);
+        let mut tree = SumTree::new(tenant.clone());
+        for i in 1..=100 {
+            let old = tree.root_hash();
+            tree = tree.push_back(make_piece(&tenant, i, "step", None));
+            assert_ne!(old, tree.root_hash());
+            assert_eq!(
+                tree.root_hash(),
+                SumTree::from_pieces(tenant.clone(), tree.to_vec()).root_hash()
+            );
+        }
+        for i in [1, 8, 37, 64, 99] {
+            let (a, b) = tree.split_at(i);
+            assert_eq!(a.concat(&b).root_hash(), tree.root_hash());
+            assert_ne!(b.concat(&a).root_hash(), tree.root_hash());
+        }
     }
 
     #[test]

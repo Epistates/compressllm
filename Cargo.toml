@@ -5,43 +5,39 @@ members = [
     "crates/compressllm-store",
     "crates/compressllm-compactors",
     "crates/compressllm-runtime",
-    "crates/compressllm-bench",
-    "crates/compressllm-mcp",
     "crates/compressllm-ffi",
 ]
 exclude = [".strategy", ".worktrees"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+rust-version = "1.101"
 repository = "https://github.com/epistates/compressllm"
 keywords = ["llm", "context", "compaction", "agents", "kv-cache"]
 categories = ["algorithms", "data-structures", "development-tools"]
 readme = "README.md"
 
 [workspace.dependencies]
-compressllm-core = { version = "0.2.0", path = "crates/compressllm-core" }
-compressllm-store = { version = "0.2.0", path = "crates/compressllm-store" }
-compressllm-compactors = { version = "0.2.0", path = "crates/compressllm-compactors" }
-compressllm-runtime = { version = "0.2.0", path = "crates/compressllm-runtime" }
-connectllm = { version = "0.2", features = ["hf-cache", "vcr"] }
-http = "1"
+compressllm-core = { version = "0.3.0", path = "crates/compressllm-core" }
+compressllm-store = { version = "0.3.0", path = "crates/compressllm-store" }
+compressllm-compactors = { version = "0.3.0", path = "crates/compressllm-compactors" }
+connectllm = { version = "0.4", features = ["hf-cache", "vcr"] }
 
 blake3 = "1.8"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-smallvec = { version = "1.16", features = ["serde"] }
+smallvec = { version = "2.0", features = ["serde"] }
 thiserror = "2.0"
 hex = "0.4"
 bytes = "1.12"
 regex = "1.13"
 async-trait = "0.1"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 chacha20poly1305 = "0.11"
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"

@@ -539,7 +539,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         active_query: Option<&str>,
         renderer: &ConnectLlmRenderer,
     ) -> Result<(RenderedTurn, ChatRequest), RuntimeError> {
-        let rendered = self.assemble_for_provider(branch_id, active_query).await?;
+        let rendered = self
+            .assemble_for_model(branch_id, active_query, &renderer.model)
+            .await?;
         let tools = tool_definitions(self.policy.surface_mode);
         let req = renderer.render_chat_request(&rendered.assembled, &tools)?;
         Ok((rendered, req))
@@ -602,6 +604,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             }
         };
 
+        self.confirm_provider_turn(&rendered).await;
         if response.usage.input_tokens > 0 {
             self.observe_provider_usage(
                 rendered.assembled.total_calibrated_tokens,
@@ -802,6 +805,7 @@ mod tests {
                 guard_tokens: 4,
                 cache_breakpoint: true,
                 source_turn: None,
+                source_handle: None,
             }],
             history_l3: Vec::new(),
             history_l2: Vec::new(),
@@ -828,6 +832,7 @@ mod tests {
                 guard_tokens: 8,
                 cache_breakpoint: true,
                 source_turn: None,
+                source_handle: None,
             }],
             history_l3: Vec::new(),
             history_l2: Vec::new(),
@@ -841,6 +846,7 @@ mod tests {
                 guard_tokens: 10,
                 cache_breakpoint: true,
                 source_turn: None,
+                source_handle: None,
             }],
             ephemeral_post_turn_tail: vec![RenderedBlock {
                 role: TurnRole::User,
@@ -851,6 +857,7 @@ mod tests {
                 guard_tokens: 6,
                 cache_breakpoint: false,
                 source_turn: None,
+                source_handle: None,
             }],
             prefix_hash: [7u8; 32],
             cache_key_material: "tenant-key-material".into(),

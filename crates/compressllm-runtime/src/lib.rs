@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Asynchronous runtime engine for **CompressLLM vNext**:
+//! Asynchronous runtime engine for **CompressLLM**:
 //! concurrent optimistic-rebase `ContextSession`, provider KV-cache renderers (`Anthropic`,
 //! `OpenAI`, `Gemini`, `vLLM`, and `ConnectLlmRenderer`), `KvCacheSimulator`, explicit scoped
 //! cross-session memory, forensic byte-exact `TurnAuditRecord` replay, Mode 0/1a/1b/2 tool
@@ -32,5 +32,5 @@ pub use persist::PersistStats;
 pub use personas::{PersistencePolicy, PersonaPreset, RuntimeConfig, RuntimePolicy};
 pub use providers::{KvCacheSimulator, ProviderWireOutput, render_for_profile};
 pub use scope::{PromotedFact, Scope, ScopeStore};
-pub use session::{ContextSession, ContextSessionBuilder, RenderedTurn};
+pub use session::{CachePolicy, ContextSession, ContextSessionBuilder, RenderedTurn};
 pub use surface::{SurfaceMode, tool_definitions, tool_schema_hash};

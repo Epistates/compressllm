@@ -1,5 +1,6 @@
 # Generated files
 /target
+__pycache__/
 **/*.rs.bk
 
 # IDE
@@ -44,5 +45,11 @@ Thumbs.db
 # Local tooling and internal notes
 .claude/
 .gemini/
-.strategy/
-**/.DS_Store
+
+# Local credentials
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx

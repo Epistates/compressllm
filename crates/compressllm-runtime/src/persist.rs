@@ -57,6 +57,9 @@ pub struct PersistStats {
 
 #[derive(Default)]
 pub(crate) struct PersistIo {
+    // A cancellation or error after draining must not let an idempotent
+    // retry acknowledge a receipt that never reached the log.
+    needs_snapshot: bool,
     /// Sequence number of the last log record appended or covered by the head snapshot.
     pub last_seq: u64,
     /// Highest sequence number seen in the log, including records resume chose not to replay.
@@ -141,7 +144,28 @@ fn log_context(stream: BranchId, seq: u64) -> Vec<u8> {
 fn approx_event_bytes(ev: &KernelEvent) -> u64 {
     const FRAME: u64 = 160;
     let payload = match ev {
+        KernelEvent::IngestVerification { turn, check } => {
+            turn.bytes.len() as u64 * 2 + serde_json::to_vec(check).map_or(0, |v| v.len() as u64)
+        }
         KernelEvent::IngestTurn { bytes, .. } => bytes.len() as u64 * 2,
+        KernelEvent::CommitEdits(batch) => serde_json::to_vec(batch).map_or(0, |v| v.len() as u64),
+        KernelEvent::RecoverNote(repair) => {
+            serde_json::to_vec(repair).map_or(0, |v| v.len() as u64)
+        }
+        KernelEvent::Curate { update, .. } => {
+            serde_json::to_vec(update).map_or(0, |v| v.len() as u64)
+        }
+        KernelEvent::FlagCorrections {
+            ticket, flagged, ..
+        } => serde_json::to_vec(&(ticket, flagged)).map_or(0, |v| v.len() as u64),
+        KernelEvent::RecordWork { update, .. } => {
+            update.key.len() as u64
+                + update
+                    .depends_on
+                    .iter()
+                    .map(|e| e.label().len() as u64 + 32)
+                    .sum::<u64>()
+        }
         KernelEvent::PinConstraint { text, .. } | KernelEvent::AttachEphemeralTail { text, .. } => {
             text.len() as u64
         }
@@ -192,7 +216,12 @@ where
         let events = k.drain_event_log();
         let ingests = events
             .iter()
-            .filter(|e| matches!(e, KernelEvent::IngestTurn { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    KernelEvent::IngestTurn { .. } | KernelEvent::IngestVerification { .. }
+                )
+            })
             .count() as u64;
         let heavy = events.iter().any(|e| {
             matches!(
@@ -207,7 +236,13 @@ where
             io.log_bytes_since_snapshot + event_bytes,
             io.last_snapshot_bytes,
         );
-        let due = force_snapshot || io.head.is_none() || heavy || turns_due || bytes_due;
+        let due = force_snapshot
+            || io.needs_snapshot
+            || io.head.is_none()
+            || heavy
+            || turns_due
+            || bytes_due;
+        io.needs_snapshot = true;
         io.ingests_since_snapshot += ingests;
         io.log_bytes_since_snapshot += event_bytes;
         let snapshot = due.then(|| {
@@ -250,6 +285,7 @@ where
             io.max_seen_seq = io.max_seen_seq.max(seq);
             io.stats.log_bytes += plain.len() as u64;
         }
+        io.needs_snapshot = false;
         return io.head.ok_or_else(|| {
             RuntimeError::CompactionFailed("no snapshot head after first persist".into())
         });
@@ -322,17 +358,15 @@ where
         )
         .await?;
     if !moved {
-        // Another writer moved the head. Take its value and retry once on top of it.
-        let current = store
-            .get_branch_head(tenant, stream)
-            .await?
-            .map(|h| h.root_hash);
-        io.head = current;
+        // Preserve our expected head. Retrying must not overwrite the winner.
         return Err(RuntimeError::CompactionFailed(
             "snapshot head moved underneath this session; another writer shares the store".into(),
         ));
     }
 
+    // The pointer moved. If cleanup fails a retry must compare against
+    // this head, and cover the drained events in a fresh snapshot.
+    io.head = Some(root);
     // Superseded state goes: the log records the snapshot covers, and the old snapshot node.
     store
         .prune_log(tenant, stream, io.max_seen_seq.max(covered_seq))
@@ -343,7 +377,7 @@ where
     {
         store.delete_node(tenant, old.0).await?;
     }
-    io.head = Some(root);
+    io.needs_snapshot = false;
     io.last_seq = covered_seq;
     io.max_seen_seq = covered_seq;
     io.ingests_since_snapshot = 0;
@@ -464,7 +498,10 @@ where
             .and_then(|plain| serde_json::from_slice::<LogRecord>(&plain).map_err(to_runtime));
         match rec {
             Ok(LogRecord::Event(ev)) => {
-                if matches!(ev, KernelEvent::IngestTurn { .. }) {
+                if matches!(
+                    ev,
+                    KernelEvent::IngestTurn { .. } | KernelEvent::IngestVerification { .. }
+                ) {
                     replayed_ingests += 1;
                 }
                 events.push(ev);
@@ -481,7 +518,7 @@ where
     }
     let last_seq = expected - 1;
     let replayed_log_bytes = events.iter().map(approx_event_bytes).sum();
-    kernel.replay_events(events, estimator);
+    kernel.replay_events(events, estimator)?;
 
     Ok(Some(Resumed {
         kernel,

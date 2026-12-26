@@ -136,6 +136,7 @@ async fn exit_gate_compaction_eviction_and_egress_security() {
 
     let (mut cfg, mut policy) =
         RuntimeConfig::from_persona(PersonaPreset::EnterpriseRegulated, tenant, "sec-audit");
+    cfg.defer_first_roll = false; // Exercise the early watermark path.
     cfg.budget = TokenBudget::new(450)
         .with_safety_margin(64, 500)
         .with_page_token_limit(96);
@@ -331,7 +332,7 @@ async fn exit_gate_kv_cache_prefix_hit_ratio_over_95_percent() {
                         live_resource: true,
                     },
                     src.as_bytes().to_vec(),
-                    smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+                    smallvec::SmallVec::from([EntityId::Resource("file://src/auth.rs".into())]),
                     turn * 100,
                 )
                 .await
@@ -356,7 +357,7 @@ async fn exit_gate_kv_cache_prefix_hit_ratio_over_95_percent() {
                     BlobKind::TurnText,
                     format!("Turn {turn}: verifying auth.rs clock_skew validation behavior.")
                         .into_bytes(),
-                    smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+                    smallvec::SmallVec::from([EntityId::Resource("file://src/auth.rs".into())]),
                     turn * 100,
                 )
                 .await
@@ -740,4 +741,410 @@ async fn exit_gate_cross_session_isolation_promotion_surfaces_and_personas() {
         3
     );
     let _ = DefaultHeuristicEstimator;
+}
+
+#[tokio::test]
+async fn classifier_respects_both_the_new_turn_and_the_existing_pins() {
+    use compressllm_compactors::classifier::LlmConstraintClassifier;
+    let caller = RecordingMockLlm::new(
+        SensitivityTier::Internal,
+        MockMode::NormalCite1,
+        Duration::ZERO,
+    );
+    let session = ContextSessionBuilder::from_persona(
+        Arc::new(InMemoryStore::new()),
+        PersonaPreset::CodingAgentHarness,
+        TenantKey::from_bytes([13; 32]),
+        "classifier",
+    )
+    .with_classifier(Arc::new(LlmConstraintClassifier {
+        caller: caller.clone(),
+    }))
+    .build()
+    .unwrap();
+    for (tier, text) in [
+        (
+            SensitivityTier::Restricted,
+            "Always use a local staging directory.",
+        ),
+        (SensitivityTier::Internal, "Please check the latest build."),
+    ] {
+        session
+            .ingest_turn_now(
+                BranchId::MAIN,
+                TurnRole::User,
+                AuthorityTier::User,
+                tier,
+                BlobKind::TurnText,
+                text.as_bytes().to_vec(),
+                SmallVec::new(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(caller.calls.load(Ordering::Relaxed), 0);
+    let kernel = session.kernel.lock().await;
+    let pin = kernel
+        .branch(BranchId::MAIN)
+        .unwrap()
+        .constraints()
+        .active_constraints()
+        .next()
+        .unwrap();
+    assert_eq!(pin.sensitivity, SensitivityTier::Restricted);
+}
+
+#[tokio::test]
+async fn comparing_handles_checks_changes_past_the_first_page() {
+    let (mut cfg, policy) = RuntimeConfig::from_persona(
+        PersonaPreset::CodingAgentHarness,
+        TenantKey::from_bytes([14; 32]),
+        "full-diff",
+    );
+    cfg.budget = TokenBudget::new(32_000).with_page_token_limit(80);
+    let session = ContextSessionBuilder::new(Arc::new(InMemoryStore::new()), cfg, policy)
+        .with_estimator(Arc::new(DefaultHeuristicEstimator))
+        .build()
+        .unwrap();
+    for suffix in ["old value", "new value"] {
+        let text = "setup line\n".repeat(200) + suffix;
+        session
+            .ingest_turn_now(
+                BranchId::MAIN,
+                TurnRole::Tool,
+                AuthorityTier::ToolOutput,
+                SensitivityTier::Internal,
+                BlobKind::LogOutput,
+                text.into_bytes(),
+                SmallVec::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let diff = session
+        .execute_recall(
+            BranchId::MAIN,
+            RecallArgs {
+                target: "[#1]..[#2]".into(),
+                query: None,
+                page: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        diff.contains("-old value") && diff.contains("+new value"),
+        "{diff}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_roll_is_driven_to_completion_after_a_busy_period() {
+    use compressllm_compactors::{CompactorStage, Tier0CompactorStage};
+    use compressllm_core::{CompactionDraft, CompactionJob};
+    struct Waiting {
+        gate: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl CompactorStage for Waiting {
+        fn name(&self) -> &str {
+            "waiting"
+        }
+        fn max_allowed_sensitivity(&self) -> SensitivityTier {
+            SensitivityTier::Restricted
+        }
+        async fn compact(&self, job: &CompactionJob) -> Result<CompactionDraft, CompactionFailure> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.gate.notified().await;
+            }
+            Tier0CompactorStage::default().compact(job).await
+        }
+    }
+    let stage = Arc::new(Waiting {
+        gate: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let (mut config, mut policy) = RuntimeConfig::from_persona(
+        PersonaPreset::CodingAgentHarness,
+        TenantKey::from_bytes([8; 32]),
+        "busy",
+    );
+    config.defer_first_roll = false; // Exercise the early watermark path.
+    config.budget = TokenBudget::new(1000)
+        .with_safety_margin(0, 0)
+        .with_page_token_limit(128);
+    config.l0_soft_watermark_bps = 4_000;
+    config.l0_hard_cap_bps = 10_000;
+    config.drain_fraction_bps = 5_000;
+    policy.sync_compaction = false;
+    let session = ContextSessionBuilder::new(Arc::new(InMemoryStore::new()), config, policy)
+        .with_compactor(stage.clone())
+        .with_estimator(Arc::new(DefaultHeuristicEstimator))
+        .build()
+        .unwrap();
+    for i in 1..=5 {
+        session
+            .ingest_turn_now(
+                BranchId::MAIN,
+                TurnRole::Assistant,
+                AuthorityTier::Assistant,
+                SensitivityTier::Internal,
+                BlobKind::TurnText,
+                format!("{} {i}", "abcde ".repeat(49)).into_bytes(),
+                SmallVec::new(),
+            )
+            .await
+            .unwrap();
+    }
+    stage.gate.notify_one();
+    session.flush_background_tasks().await;
+    assert_eq!(stage.calls.load(Ordering::Relaxed), 2);
+    assert!(session.kernel.lock().await.in_flight_jobs().is_empty());
+}
+
+#[tokio::test]
+async fn delayed_test_results_use_the_launch_revision_after_restart() {
+    use compressllm_core::WorkStatus;
+
+    let store = Arc::new(InMemoryStore::new());
+    let main = BranchId::MAIN;
+    let build = || {
+        let (mut config, policy) = RuntimeConfig::from_persona(
+            PersonaPreset::CodingAgentHarness,
+            TenantKey::from_bytes([82; 32]),
+            "launch-revision",
+        );
+        config.auto_work = true;
+        ContextSessionBuilder::new(store.clone(), config, policy)
+            .with_estimator(Arc::new(DefaultHeuristicEstimator))
+    };
+    let session = build().open_or_create(main).await.unwrap();
+    let launch = session.workspace_revision(main).await.unwrap();
+    session.snapshot_now().await.unwrap();
+    session
+        .observe_entity(main, EntityId::Resource("src/lib.rs".into()))
+        .await
+        .unwrap();
+    drop(session);
+
+    let session = build().open_or_create(main).await.unwrap();
+    let current = session.workspace_revision(main).await.unwrap();
+    assert_ne!(launch, current);
+    for (revision, exit, expected) in [
+        (launch, 0, None),
+        (current, 1, Some(WorkStatus::Failed)),
+        (launch, 0, Some(WorkStatus::Failed)),
+        (current, 0, Some(WorkStatus::Passed)),
+    ] {
+        session
+            .ingest_turn_now(
+                main,
+                TurnRole::Tool,
+                AuthorityTier::ToolOutput,
+                SensitivityTier::Internal,
+                BlobKind::ToolPair {
+                    tool_name: "run_tests".into(),
+                },
+                revision.test_result(exit),
+                SmallVec::new(),
+            )
+            .await
+            .unwrap();
+        let kernel = session.kernel.lock().await;
+        assert_eq!(
+            kernel
+                .work_items(main)
+                .unwrap()
+                .first()
+                .map(|item| item.status),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restart_preserves_verification_invalidation_and_the_source() {
+    use compressllm_core::{TurnInput, WorkKind, WorkStatus};
+    let store = Arc::new(InMemoryStore::new());
+    let main = BranchId::MAIN;
+    let build = || {
+        ContextSessionBuilder::from_persona(
+            store.clone(),
+            PersonaPreset::CodingAgentHarness,
+            TenantKey::from_bytes([81; 32]),
+            "continuation",
+        )
+        .with_estimator(Arc::new(DefaultHeuristicEstimator))
+    };
+    let s = build().open_or_create(main).await.unwrap();
+    let file = EntityId::Resource("src/core.rs".into());
+    let revision = s.workspace_revision(main).await.unwrap();
+    let id = s
+        .ingest_work(
+            TurnInput::new(
+                main,
+                TurnRole::Tool,
+                BlobKind::LogOutput,
+                b"tests green".to_vec(),
+                1,
+            ),
+            "core/test".into(),
+            WorkKind::Verification {
+                revision,
+                passed: true,
+            },
+            vec![file.clone()],
+        )
+        .await
+        .unwrap();
+    s.snapshot_now().await.unwrap();
+    s.observe_entity(main, file.clone()).await.unwrap();
+    let late = s
+        .ingest_work(
+            TurnInput::new(
+                main,
+                TurnRole::Tool,
+                BlobKind::LogOutput,
+                b"late failure".to_vec(),
+                2,
+            ),
+            "core/test".into(),
+            WorkKind::Verification {
+                revision,
+                passed: false,
+            },
+            vec![file],
+        )
+        .await;
+    assert!(matches!(
+        late,
+        Err(RuntimeError::Core(
+            compressllm_core::KernelError::StaleVerification
+        ))
+    ));
+    drop(s);
+    let s = build().open_or_create(main).await.unwrap();
+    let view = s
+        .compile(
+            main,
+            &TokenBudget::new(512),
+            compressllm_core::ViewOptions {
+                focus: Some("core"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(view.history_l1.iter().any(|b| b.text.contains("stale")));
+    let kernel = s.kernel.lock().await;
+    assert_eq!(
+        kernel.work_items(main).unwrap()[0].status,
+        WorkStatus::Stale
+    );
+    assert_eq!(kernel.handle_text(main, id).unwrap(), "tests green");
+    let source = kernel.branch(main).unwrap().latest_handle().unwrap();
+    assert_eq!(kernel.handle_text(main, source).unwrap(), "late failure");
+    assert_eq!(
+        kernel.work_history(main, "core", None, 10).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn cache_cost_depends_on_the_expected_remaining_requests() {
+    use compressllm_runtime::{ProviderWireOutput, providers::CacheUnit};
+    let view = |text: &str, tokens: u64| ProviderWireOutput {
+        profile: ProviderCacheProfile::OpenAi,
+        payload: serde_json::Value::Null,
+        prefix_units: vec![CacheUnit {
+            role: "user".into(),
+            text: text.into(),
+            tokens,
+            is_ephemeral_tail: false,
+        }],
+        total_tokens: tokens,
+        prompt_cache_key: String::new(),
+        tool_schema_hash: [1; 32],
+    };
+    let mut sim = KvCacheSimulator::new();
+    let mut intact = view("intact", 100_000);
+    let compact = view("folded", 20_000);
+    assert!(sim.prefer_compact(&intact, &compact, 1000, 1));
+    assert_eq!(sim.observe_turn(&intact), 0);
+    intact.prefix_units.push(CacheUnit {
+        role: "user".into(),
+        text: "next".into(),
+        tokens: 2_000,
+        is_ephemeral_tail: false,
+    });
+    intact.total_tokens += 2000;
+    assert!(!sim.prefer_compact(&intact, &compact, 1000, 1));
+    assert!(sim.prefer_compact(&intact, &compact, 1000, 5));
+    assert_eq!(sim.turn_count, 1);
+    assert_eq!(sim.observe_turn(&intact), 100_000);
+    intact.profile = ProviderCacheProfile::Anthropic;
+    assert_eq!(sim.observe_turn(&intact), 0);
+}
+
+#[tokio::test]
+async fn only_confirmed_prefixes_change_the_runtime_cost_choice() {
+    use compressllm_runtime::CachePolicy;
+    let builder = || {
+        ContextSessionBuilder::from_persona(
+            Arc::new(InMemoryStore::new()),
+            PersonaPreset::CodingAgentHarness,
+            TenantKey::from_bytes([99; 32]),
+            "cost-choice",
+        )
+        .with_estimator(Arc::new(DefaultHeuristicEstimator))
+    };
+    let policy = CachePolicy {
+        compact_tokens: 120,
+        cached_price_bps: 1000,
+        requests: 1,
+    };
+    assert!(
+        builder()
+            .with_cache_policy(CachePolicy {
+                requests: 0,
+                ..policy
+            })
+            .build()
+            .is_err()
+    );
+    let s = builder().with_cache_policy(policy).build().unwrap();
+    let main = BranchId::MAIN;
+    let mut previous = None;
+    for n in 1..=40 {
+        s.ingest_turn(
+            main,
+            TurnRole::Assistant,
+            AuthorityTier::Assistant,
+            SensitivityTier::Internal,
+            BlobKind::TurnText,
+            format!("Checking build partition number {n}.").into_bytes(),
+            SmallVec::new(),
+            n,
+        )
+        .await
+        .unwrap();
+        let cold = s.assemble_for_model(main, None, "model-a").await.unwrap();
+        if cold.assembled.effective_limit == policy.compact_tokens {
+            let again = s.assemble_for_model(main, None, "model-a").await.unwrap();
+            assert_eq!(again.wire, cold.wire);
+            s.confirm_provider_turn(&previous.unwrap()).await;
+            let warm = s.assemble_for_model(main, None, "model-a").await.unwrap();
+            assert!(warm.assembled.total_guard_tokens > policy.compact_tokens);
+            assert_eq!(
+                warm.audit.estimated_tokens,
+                warm.assembled.total_calibrated_tokens
+            );
+            let other = s.assemble_for_model(main, None, "model-b").await.unwrap();
+            assert_eq!(other.wire, cold.wire);
+            return;
+        }
+        previous = Some(cold);
+    }
+    panic!("never crossed compact cap");
 }

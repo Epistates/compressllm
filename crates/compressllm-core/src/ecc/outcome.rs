@@ -404,20 +404,29 @@ fn line_signals(line: &str, mocha: bool, out: &mut Vec<Signal>) {
         .iter()
         .any(|s| matches!(s, Signal::Fail { .. }))
     {
+        // Only this line's signals can change. Traversing earlier diagnostics
+        // again for every failure makes long failure logs quadratic.
         let mut idx = start;
-        out.retain(|s| {
-            let keep = idx < start || matches!(s, Signal::Fail { .. });
-            idx += 1;
-            keep
-        });
+        while idx < out.len() {
+            if matches!(out[idx], Signal::Pass(_)) {
+                out.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
 }
 
 /// Whether `line` carries a failure signal.
 pub(crate) fn line_is_failure(line: &str) -> bool {
+    line_outcome(line) == Some(false)
+}
+
+/// Some(true) for a pass, Some(false) for a failure, None for ordinary output.
+pub(crate) fn line_outcome(line: &str) -> Option<bool> {
     let mut signals = Vec::new();
     line_signals(line, false, &mut signals);
-    signals.iter().any(|s| matches!(s, Signal::Fail { .. }))
+    signals.first().map(|s| matches!(s, Signal::Pass(_)))
 }
 
 #[derive(Debug)]

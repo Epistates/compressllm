@@ -9,10 +9,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use compressllm_core::{
-    AtomId, BlobId, BlobKind, BranchId, Checkpoint, CompactionJob, JobId, LsmLevel,
-    SensitivityTier, TokenEstimator, algebra::TrustMask, algebra::VersionVector, align::TaggedAtom,
-    clip_chars, ecc::DeterministicEcc, ecc::DroppedLiteral, ecc::EccVerdict, ecc::PolarityMismatch,
-    keep_ends, segment::LogicalAtom,
+    AtomId, BlobId, BlobKind, Checkpoint, TokenEstimator, clip_chars, ecc::DeterministicEcc,
+    ecc::DroppedLiteral, ecc::EccVerdict, ecc::PolarityMismatch, evidence::Evidence, keep_ends,
+    segment::LogicalAtom,
 };
 
 use crate::Tier0Deterministic;
@@ -189,12 +188,11 @@ impl WorkNotes {
         const STALE: [&str; 3] = ["Tools executed: ", "Commands run: ", "Paths used: "];
         let kept: Vec<&str> = Checkpoint::prior_work(previous)
             .lines()
-            .filter(|line| {
-                let line = line.strip_prefix("Prior checkpoint: ").unwrap_or(line);
-                !STALE.iter().any(|prefix| line.starts_with(prefix))
-            })
+            .map(|line| line.trim_start_matches("Prior checkpoint: "))
+            .filter(|line| !STALE.iter().any(|prefix| line.starts_with(prefix)))
             .collect();
-        self.prior = Some(keep_ends(&kept.join("\n"), PRIOR_NOTES_CHARS));
+        let prior = kept.join("\n");
+        self.prior = (!prior.trim().is_empty()).then(|| keep_ends(&prior, PRIOR_NOTES_CHARS));
     }
 
     /// A shell command that was run.
@@ -221,6 +219,14 @@ impl WorkNotes {
         }
     }
 
+    fn remember(items: &mut Vec<String>, item: String) {
+        items.retain(|s| *s != item);
+        if items.len() >= QUOTED_ITEMS {
+            items.remove(0);
+        }
+        items.push(item);
+    }
+
     /// A finished tool call. A failed call quotes the first non-empty line of its output.
     pub fn tool_result(&mut self, tool_name: &str, is_error: bool, output: &str) {
         let index = match self.tools.iter().position(|t| t.name == tool_name) {
@@ -234,20 +240,18 @@ impl WorkNotes {
                 self.tools.len() - 1
             }
         };
-        self.tools[index].calls += 1;
+        self.tools[index].calls = self.tools[index].calls.saturating_add(1);
         if is_error {
-            self.tools[index].errors += 1;
-        }
-        if is_error {
+            self.tools[index].errors = self.tools[index].errors.saturating_add(1);
             let first_line = output
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("tool returned error");
-            self.errors.push(format!(
-                "{tool_name}: {}",
-                clip_chars(first_line, ERROR_LINE_CHARS)
-            ));
+            Self::remember(
+                &mut self.errors,
+                format!("{tool_name}: {}", clip_chars(first_line, ERROR_LINE_CHARS)),
+            );
         }
     }
 
@@ -258,7 +262,7 @@ impl WorkNotes {
 
     /// A tool call that policy denied, with the reason.
     pub fn denial(&mut self, note: &str) {
-        self.denials.push(note.to_owned());
+        Self::remember(&mut self.denials, clip_chars(note, ERROR_LINE_CHARS));
     }
 
     /// Text the assistant wrote. The newest non-empty text is kept as the latest conclusion.
@@ -332,7 +336,7 @@ pub struct Tier0Evidence<'a> {
     tier0: Tier0Deterministic,
     estimator: &'a dyn TokenEstimator,
     atoms: Vec<LogicalAtom>,
-    tagged: Vec<TaggedAtom>,
+    evidence: Evidence,
     errored: Vec<AtomId>,
 }
 
@@ -363,7 +367,7 @@ impl<'a> Tier0Evidence<'a> {
             tier0: Tier0Deterministic::default(),
             estimator,
             atoms: Vec::new(),
-            tagged: Vec::new(),
+            evidence: Evidence::default(),
             errored: Vec::new(),
         }
     }
@@ -386,52 +390,21 @@ impl<'a> Tier0Evidence<'a> {
             self.tier0
                 .segment(blob_id, kind, bytes, EVIDENCE_PAGE_TOKENS, self.estimator);
         for mut atom in segmented {
-            let tag = u32::try_from(self.tagged.len() + 1).unwrap_or(u32::MAX);
+            let tag = u32::try_from(self.atoms.len() + 1).unwrap_or(u32::MAX);
             atom.atom_id.0 = u64::from(tag);
-            let raw_tokens = u32::try_from(self.estimator.estimate(&atom.text).estimated.max(1))
-                .unwrap_or(u32::MAX);
             if is_error {
                 self.errored.push(atom.atom_id);
             }
-            self.atoms.push(atom.clone());
-            self.tagged.push(TaggedAtom {
-                tag_index: tag,
-                atom,
-                raw_tokens,
-                kind: kind.clone(),
-                entities: Default::default(),
-                deps: VersionVector::default(),
-            });
+            self.evidence.push(&atom.text, Some(tag), is_error);
+            self.atoms.push(atom);
         }
     }
 
-    /// The evidence text for a fold covering `turn_range`, and every atom pushed.
+    /// The evidence text for the fold, and every atom pushed.
     #[must_use]
-    pub fn finish(self, job_id: u64, turn_range: std::ops::Range<u64>) -> FoldEvidence {
-        if self.tagged.is_empty() {
-            return FoldEvidence {
-                text: String::new(),
-                atoms: self.atoms,
-                errored: self.errored,
-            };
-        }
-        let job = CompactionJob {
-            job_id: JobId(job_id),
-            branch_id: BranchId::MAIN,
-            target_level: LsmLevel::L1,
-            generation: 1,
-            covered_piece_ids: Vec::new(),
-            turn_range,
-            timestamp_range: (0, 0),
-            tagged_atoms: self.tagged,
-            deps: VersionVector::default(),
-            entities: Default::default(),
-            trust_mask: TrustMask::EMPTY,
-            max_sensitivity: SensitivityTier::Internal,
-            budget_tokens: EVIDENCE_BUDGET_TOKENS,
-        };
+    pub fn finish(self, _job_id: u64, _turn_range: std::ops::Range<u64>) -> FoldEvidence {
         FoldEvidence {
-            text: self.tier0.compact_job_deterministic(&job).text,
+            text: self.evidence.render(EVIDENCE_BUDGET_TOKENS, self.estimator),
             atoms: self.atoms,
             errored: self.errored,
         }
@@ -635,6 +608,20 @@ mod tests {
     }
 
     #[test]
+    fn repeated_errors_and_denials_keep_counts_and_recent_details() {
+        let mut notes = WorkNotes::new();
+        for i in 0..1000 {
+            notes.tool_result("shell", true, &format!("problem-{i}"));
+            notes.denial("local only");
+        }
+        let text = notes.finish("");
+        assert!(text.contains("shell x1000 (1000 failed)"));
+        assert!(text.contains("problem-999"));
+        assert!(!text.contains("problem-0"));
+        assert_eq!(text.matches("local only").count(), 1);
+    }
+
+    #[test]
     fn repeated_tool_calls_are_counted_not_listed() {
         let mut notes = WorkNotes::new();
         for _ in 0..40 {
@@ -754,6 +741,21 @@ mod tests {
         let third = third.finish("");
         assert!(!third.contains("cargo fmt"), "{third}");
         assert!(third.contains("Modified files: src/b.rs"), "{third}");
+    }
+
+    #[test]
+    fn repeated_work_notes_carry_one_heading_and_no_empty_prefix() {
+        let mut previous = String::from("## Work so far\nModified files: src/main.rs");
+        for _ in 0..10 {
+            let mut notes = WorkNotes::new();
+            notes.prior_checkpoint(&previous);
+            let work = notes.finish("");
+            assert_eq!(work, "Prior checkpoint: Modified files: src/main.rs");
+            previous = format!("[checkpoint]\n## Work so far\n{work}");
+        }
+        let mut empty = WorkNotes::new();
+        empty.prior_checkpoint("## Work so far\nCommands run: cargo check");
+        assert!(!empty.finish("").contains("Prior checkpoint:"));
     }
 
     #[test]

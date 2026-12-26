@@ -8,7 +8,7 @@
 
 mod claims;
 mod literals;
-mod outcome;
+pub(crate) mod outcome;
 
 use serde::{Deserialize, Serialize};
 
@@ -121,7 +121,7 @@ fn flatten(text: &str) -> String {
         .to_lowercase()
 }
 
-/// Always-on `<1ms` deterministic ECC workhorse.
+/// Deterministic checks run locally before a rewrite is accepted.
 #[derive(Clone, Debug, Default)]
 pub struct DeterministicEcc;
 
@@ -234,12 +234,16 @@ impl DeterministicEcc {
 
         // 2. Exact values, most important first.
         let mut all: Vec<Literal> = Vec::new();
+        // Keep stable encounter order for tie-breaking without a linear scan per literal.
+        let mut positions = std::collections::BTreeMap::<String, usize>::new();
         for atom in raw_atoms {
             for lit in literals::extract(&atom.text) {
-                if let Some(existing) = all.iter_mut().find(|l| l.text == lit.text) {
+                if let Some(&index) = positions.get(&lit.text) {
+                    let existing = &mut all[index];
                     existing.in_failure_line |= lit.in_failure_line;
                     existing.kind = existing.kind.min(lit.kind);
                 } else {
+                    positions.insert(lit.text.clone(), all.len());
                     all.push(lit);
                 }
             }
@@ -269,6 +273,12 @@ impl DeterministicEcc {
         }
 
         // 3. Constraints that the source quotes.
+        if active_constraints.is_empty() {
+            return EccReport {
+                syndrome,
+                missing_failures,
+            };
+        }
         let flat_raw: Vec<String> = raw_atoms.iter().map(|a| flatten(&a.text)).collect();
         let flat_candidate = flatten(candidate_text);
         for constraint in active_constraints {

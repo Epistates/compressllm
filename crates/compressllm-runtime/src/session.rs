@@ -4,14 +4,16 @@ use std::sync::atomic::Ordering;
 use compressllm_compactors::{
     ArchivedCandidate, CompactorStage, CompositeSegmenter, ConstraintClassifier, EmbedderStage,
     PrefetchDecision, PrefetchRouter, Tier0CompactorStage, Tier0Deterministic, VerifierStage,
-    classifier::DeterministicConstraintClassifier, diff::UnifiedDiffResult,
-    diff::unified_line_diff, ecc_stages::DeterministicEccStage, prefetch::DeterministicGraphRouter,
+    classifier::DeterministicConstraintClassifier, ecc_stages::DeterministicEccStage,
+    prefetch::DeterministicGraphRouter,
 };
 use compressllm_core::{
     AssembledPrompt, AuditEvent, AuthorityTier, BlobId, BlobKind, BranchId, Clock,
     CompactionFailure, ConstraintInput, DroppedBranch, Effect, EntityId, HandleId, MonotonicClock,
     OverflowObservation, RedactionReason, RootHash, SensitivityTier, SessionConfig, SessionKernel,
-    SourceSpan, TenantKey, TokenEstimator, TurnInput, TurnRole, piece::ConstraintPiece,
+    SourceSpan, TenantKey, TokenEstimator, TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate,
+    diff::{UnifiedDiffResult, unified_line_diff},
+    piece::ConstraintPiece,
 };
 use compressllm_store::{
     BlobStore, CtxQueryRequest, FtsIndex, GcStats, QueryMatch, QueryMode, RefStore,
@@ -29,16 +31,42 @@ use crate::audit::{
 use crate::error::RuntimeError;
 use crate::persist::{self, Persist};
 use crate::personas::{PersonaPreset, RuntimeConfig, RuntimePolicy};
-use crate::providers::{ProviderWireOutput, render_for_profile};
+use crate::providers::{KvCacheSimulator, ProviderWireOutput, render_for_profile};
 use crate::scope::{PromotedFact, Scope, ScopeStore};
 use crate::surface::{CtxReadArgs, CtxSearchArgs, RecallArgs, tool_definitions};
+use compressllm_core::ranking::EvidenceRanker;
 
 #[derive(Clone, Debug)]
 pub struct RenderedTurn {
+    model: String,
     pub turn_seq: u64,
     pub assembled: AssembledPrompt,
     pub wire: ProviderWireOutput,
     pub audit: TurnAuditRecord,
+}
+
+/// Opt-in cost policy for two views of one session. Prices are relative to
+/// full-price input and requests includes the current request.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct CachePolicy {
+    pub compact_tokens: u64,
+    pub cached_price_bps: u16,
+    pub requests: u16,
+}
+
+// Keep a single bounded window. A branch or model switch starts cold.
+#[derive(Default)]
+struct ConfirmedCache {
+    scope: Option<(BranchId, String)>,
+    simulator: KvCacheSimulator,
+}
+
+impl ConfirmedCache {
+    fn matches(&self, branch: BranchId, model: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|(b, m)| *b == branch && m == model)
+    }
 }
 
 pub struct ContextSessionBuilder<S> {
@@ -53,6 +81,8 @@ pub struct ContextSessionBuilder<S> {
     estimator: Option<Arc<dyn TokenEstimator>>,
     scopes: Option<ScopeStore>,
     clock: Option<Arc<dyn Clock>>,
+    ranker: Option<EvidenceRanker>,
+    cache_policy: Option<CachePolicy>,
 }
 
 impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
@@ -69,6 +99,8 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
             estimator: None,
             scopes: None,
             clock: None,
+            ranker: None,
+            cache_policy: None,
         }
     }
 
@@ -80,6 +112,16 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
     ) -> Self {
         let (config, policy) = RuntimeConfig::from_persona(preset, tenant, session_tag);
         Self::new(store, config, policy)
+    }
+
+    pub fn with_ranker(mut self, ranker: EvidenceRanker) -> Self {
+        self.ranker = Some(ranker);
+        self
+    }
+
+    pub fn with_cache_policy(mut self, policy: CachePolicy) -> Self {
+        self.cache_policy = Some(policy);
+        self
     }
 
     pub fn with_compactor(mut self, compactor: Arc<dyn CompactorStage>) -> Self {
@@ -140,6 +182,14 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
 
     fn build_with_anchor(self, anchor: BranchId) -> Result<ContextSession<S>, RuntimeError> {
         self.policy.validate()?;
+        if self.cache_policy.is_some_and(|p| {
+            p.cached_price_bps > 10_000 || p.requests == 0 || p.compact_tokens == 0
+        }) {
+            return Err(compressllm_core::KernelError::InvalidConfig(
+                "invalid cache policy".into(),
+            )
+            .into());
+        }
         let estimator = match self.estimator {
             Some(e) => e,
             None => self.policy.estimator.build()?,
@@ -166,6 +216,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
         ));
         Ok(ContextSession {
             store: self.store,
+            ranker: self.ranker,
+            cache_policy: self.cache_policy,
+            cache: Mutex::default(),
             persist,
             kernel: Arc::new(Mutex::new(kernel)),
             audit_log: Arc::new(Mutex::new(AuditLog::new())),
@@ -233,31 +286,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
                 session.scopes.import_facts(&tenant, resumed.scopes)?;
             }
             // Pull back the payloads of blobs the live prompt still cites.
-            let hot_to_hydrate: Vec<BlobId> = restored
-                .blobs()
-                .values()
-                .filter(|b| b.payload_evicted && !restored.redacted_blobs().contains(&b.id))
-                .filter(|b| {
-                    restored.branches().values().any(|br| {
-                        br.l0()
-                            .iter()
-                            .any(|p| p.all_source_spans().iter().any(|s| s.blob_id == b.id))
-                            || br
-                                .constraints()
-                                .active_constraints()
-                                .any(|c| c.span.blob_id == b.id)
-                    })
-                })
-                .map(|b| b.id)
-                .collect();
-            for bid in hot_to_hydrate {
-                if let Ok(raw) = session.store.get_blob(&tenant, bid).await {
-                    let _ = restored.hydrate_blob_payload(
-                        bid,
-                        raw.to_vec(),
-                        session.estimator.as_ref(),
-                    );
-                }
+            for bid in restored.missing_hot_blobs() {
+                let raw = session.store.get_blob(&tenant, bid).await?;
+                restored.hydrate_blob_payload(bid, raw.to_vec(), session.estimator.as_ref())?;
             }
             // Audit records of a branch that was dropped after they were written do not come back.
             session
@@ -295,6 +326,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
 /// explicit cross-session scopes, provider KV-cache renderers, and forensic replay.
 pub struct ContextSession<S> {
     pub store: Arc<S>,
+    ranker: Option<EvidenceRanker>,
+    cache_policy: Option<CachePolicy>,
+    cache: Mutex<ConfirmedCache>,
     persist: Arc<Persist>,
     pub kernel: Arc<Mutex<SessionKernel>>,
     pub audit_log: Arc<Mutex<AuditLog>>,
@@ -324,7 +358,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         sensitivity: SensitivityTier,
         kind: BlobKind,
         bytes: Vec<u8>,
-        entities: SmallVec<[EntityId; 4]>,
+        entities: SmallVec<EntityId, 4>,
     ) -> Result<(), RuntimeError> {
         self.ingest_turn(
             branch_id,
@@ -348,25 +382,324 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         sensitivity: SensitivityTier,
         kind: BlobKind,
         bytes: Vec<u8>,
-        entities: SmallVec<[EntityId; 4]>,
+        entities: SmallVec<EntityId, 4>,
         timestamp_ns: u64,
     ) -> Result<(), RuntimeError> {
+        let input = TurnInput::new(branch_id, role, kind, bytes, timestamp_ns)
+            .with_authority(authority)
+            .with_sensitivity(sensitivity)
+            .with_entities(entities);
+        self.ingest_input(input, None).await.map(|_| ())
+    }
+
+    /// A separate retrieval budget, excluding any surrounding provider prompt.
+    pub async fn search_history(
+        &self,
+        branch: BranchId,
+        query: &str,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::EvidenceView, RuntimeError> {
+        Ok(self.kernel.lock().await.search_history(
+            branch,
+            query,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Independent review of complete user turns omitted from the working view.
+    pub async fn recovery_offer(
+        &self,
+        branch: BranchId,
+        query: &str,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::RecoveryOffer, RuntimeError> {
+        Ok(self.kernel.lock().await.recovery_offer(
+            branch,
+            query,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Publish one host-reviewed repair against the original branch revision.
+    pub async fn recover_note(
+        &self,
+        repair: compressllm_core::Recovery,
+    ) -> Result<(), RuntimeError> {
+        let _gate = self.persist.lock_branch(repair.ticket.branch).await;
+        self.kernel.lock().await.recover_note(repair)?;
+        self.persist_checkpoint().await?;
+        Ok(())
+    }
+
+    /// Read the entire decision packet under one kernel lock.
+    pub async fn decision_evidence(
+        &self,
+        branch: BranchId,
+        request: &compressllm_core::DecisionRequest,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::DecisionView, RuntimeError> {
+        Ok(self.kernel.lock().await.decision_evidence(
+            branch,
+            request,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Reopen the original turns for host-authorized review under one kernel lock.
+    pub async fn review_decision(
+        &self,
+        branch: BranchId,
+        request: &compressllm_core::DecisionRequest,
+        evidence: compressllm_core::HandleId,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::DecisionView, RuntimeError> {
+        Ok(self.kernel.lock().await.review_decision(
+            branch,
+            request,
+            evidence,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Derive a reviewable draft from the original user rule. No policy is installed.
+    pub async fn extract_conditions(
+        &self,
+        branch: BranchId,
+        request: &compressllm_core::ConditionRequest,
+        proposal: Option<&[compressllm_core::FieldCondition]>,
+    ) -> Result<compressllm_core::ConditionDraft, RuntimeError> {
+        Ok(self
+            .kernel
+            .lock()
+            .await
+            .extract_conditions(branch, request, proposal)?)
+    }
+
+    /// Check host conditions against the original sources under one kernel lock.
+    pub async fn verify_decision(
+        &self,
+        branch: BranchId,
+        request: &compressllm_core::DecisionRequest,
+        guard: &compressllm_core::DecisionGuard,
+    ) -> Result<compressllm_core::DecisionVerdict, RuntimeError> {
+        Ok(self
+            .kernel
+            .lock()
+            .await
+            .verify_decision(branch, request, guard)?)
+    }
+
+    /// Numbered source excerpts after the normal ingestion scrubber.
+    pub async fn note_offer(
+        &self,
+        branch: BranchId,
+    ) -> Result<compressllm_core::NoteOffer, RuntimeError> {
+        Ok(self.kernel.lock().await.note_offer(branch)?)
+    }
+
+    pub async fn note_index(
+        &self,
+        branch: BranchId,
+    ) -> Result<Vec<compressllm_core::NoteRef>, RuntimeError> {
+        Ok(self.kernel.lock().await.note_index(branch)?)
+    }
+
+    /// Read the held rule, its amendments and prerequisites for host review.
+    pub async fn amendment_evidence(
+        &self,
+        branch: BranchId,
+        request: &compressllm_core::AmendmentRequest,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::AmendmentView, RuntimeError> {
+        Ok(self.kernel.lock().await.amendment_evidence(
+            branch,
+            request,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Gather visible prior user excerpts for the latest user turn.
+    pub async fn correction_offer(
+        &self,
+        branch: BranchId,
+    ) -> Result<compressllm_core::CorrectionOffer, RuntimeError> {
+        Ok(self.kernel.lock().await.correction_offer(branch)?)
+    }
+
+    /// Validate the original offer and persist any resulting holds before returning.
+    pub async fn flag_corrections(
+        &self,
+        branch: BranchId,
+        ticket: compressllm_core::CorrectionTicket,
+        flagged: Vec<u16>,
+    ) -> Result<(), RuntimeError> {
+        let _gate = self.persist.lock_branch(branch).await;
+        let changed = !flagged.is_empty();
+        self.kernel
+            .lock()
+            .await
+            .flag_corrections(branch, ticket, flagged)?;
+        if changed {
+            self.persist_checkpoint().await?;
+        }
+        Ok(())
+    }
+
+    /// Bind untrusted links to the host's offer before ingesting the agent reply.
+    pub async fn curate_inline(
+        &self,
+        branch: BranchId,
+        offer: &compressllm_core::NoteOffer,
+        links: Vec<compressllm_core::InlineNote>,
+    ) -> Result<(), RuntimeError> {
+        let _gate = self.persist.lock_branch(branch).await;
+        self.kernel.lock().await.curate_inline(
+            branch,
+            offer.source,
+            offer.revision,
+            links,
+            self.estimator.as_ref(),
+        )?;
+        self.persist_checkpoint().await?;
+        Ok(())
+    }
+
+    /// Capture before dispatching a tool that supplies a decision or verification.
+    pub async fn workspace_revision(
+        &self,
+        branch: BranchId,
+    ) -> Result<compressllm_core::WorkspaceRevision, RuntimeError> {
+        Ok(self
+            .kernel
+            .lock()
+            .await
+            .branch(branch)?
+            .workspace_revision())
+    }
+
+    /// Read the expected parent before executing a host tool.
+    pub async fn commit_head(
+        &self,
+        branch: BranchId,
+    ) -> Result<compressllm_core::CommitHead, RuntimeError> {
+        Ok(self.kernel.lock().await.branch(branch)?.commit_head())
+    }
+
+    /// Locate a proposed nonempty literal before dispatching an external edit.
+    pub async fn check_anchor(
+        &self,
+        expected: compressllm_core::CommitHead,
+        path: &str,
+        old: &str,
+    ) -> Result<compressllm_core::AnchorMatch, RuntimeError> {
+        Ok(self.kernel.lock().await.check_anchor(expected, path, old)?)
+    }
+
+    /// Read complete first-parent edit batches using this session's estimator.
+    pub async fn workspace_delta(
+        &self,
+        branch: BranchId,
+        after: u64,
+        max_tokens: u64,
+    ) -> Result<compressllm_core::WorkspaceDelta, RuntimeError> {
+        Ok(self.kernel.lock().await.workspace_delta(
+            branch,
+            after,
+            max_tokens,
+            self.estimator.as_ref(),
+        )?)
+    }
+
+    /// Commit a trusted receipt in the same durable stream as turns. Inputs
+    /// must already be scrubbed. On I/O failure retry the identical batch.
+    pub async fn commit_edits(
+        &self,
+        batch: compressllm_core::EditBatch,
+    ) -> Result<compressllm_core::CommitHead, RuntimeError> {
+        let _gate = self.persist.lock_branch(batch.expected.branch).await;
+        let head = self.kernel.lock().await.commit_edits(batch)?;
+        self.persist_checkpoint().await?;
+        Ok(head)
+    }
+
+    /// Commit a host note update before ingesting the next turn.
+    pub async fn curate(
+        &self,
+        branch: BranchId,
+        update: compressllm_core::NoteUpdate,
+    ) -> Result<(), RuntimeError> {
+        let _gate = self.persist.lock_branch(branch).await;
+        self.kernel
+            .lock()
+            .await
+            .curate(branch, update, self.estimator.as_ref())?;
+        self.persist_checkpoint().await?;
+        Ok(())
+    }
+
+    /// Ingest a turn and attach host-supplied state under the same branch lock.
+    /// A stale verification returns StaleVerification after retaining the turn as history.
+    pub async fn ingest_work(
+        &self,
+        input: TurnInput,
+        key: String,
+        kind: WorkKind,
+        depends_on: Vec<EntityId>,
+    ) -> Result<HandleId, RuntimeError> {
+        WorkUpdate::validate(&key, &kind, depends_on.len())?;
+        if input.role == TurnRole::System {
+            return Err(compressllm_core::KernelError::InvalidConfig(
+                "use pin_constraint for system instructions".into(),
+            )
+            .into());
+        }
+        self.ingest_input(input, Some((key, kind, depends_on)))
+            .await?
+            .ok_or_else(|| {
+                compressllm_core::KernelError::InvalidSpan("turn has no handle".into()).into()
+            })
+    }
+
+    async fn ingest_input(
+        &self,
+        input: TurnInput,
+        work: Option<(String, WorkKind, Vec<EntityId>)>,
+    ) -> Result<Option<HandleId>, RuntimeError> {
+        let branch_id = input.branch_id;
         // One ingest at a time per branch: the turn this ingest is indexed under must be the turn
         // the kernel assigns, so nothing else may ingest on the branch in between.
         let branch_gate = self.persist.lock_branch(branch_id).await;
-        let scrub = self.tier0.scrubber.scan_and_apply(&bytes, sensitivity);
-        let stored_bytes = scrub.bytes;
-        let eff_sensitivity = scrub.effective_sensitivity;
-
         let (tenant, page_limit, next_turn_est) = {
             let k = self.kernel.lock().await;
             let b = k.branch(branch_id)?;
+            if matches!(work, Some((_, WorkKind::Verification { .. }, _))) {
+                k.validate_verification_source(&input)?;
+            }
             (
                 k.config().tenant.clone(),
                 k.config().budget.page_token_limit,
                 b.turn_seq().saturating_add(1),
             )
         };
+
+        let TurnInput {
+            role,
+            authority,
+            sensitivity,
+            kind,
+            bytes,
+            entities,
+            timestamp_ns,
+            ..
+        } = input;
+        let scrub = self.tier0.scrubber.scan_and_apply(&bytes, sensitivity);
+        let stored_bytes = scrub.bytes;
+        let eff_sensitivity = scrub.effective_sensitivity;
 
         // Persist encrypted blob & index atoms cleanly OUTSIDE kernel lock
         let blob_id = self
@@ -418,16 +751,62 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             }
         }
 
-        let (effects, audit_events) = {
+        let (effects, audit_events, classifier_sensitivity, handle) = {
             let mut k = self.kernel.lock().await;
-            let out = k.ingest_turn(
-                TurnInput::new(branch_id, role, kind, stored_bytes, timestamp_ns)
-                    .with_authority(authority)
-                    .with_sensitivity(eff_sensitivity)
-                    .with_entities(entities),
-                self.estimator.as_ref(),
-            )?;
-            (out.effects, out.audit_events)
+            let turn = TurnInput::new(branch_id, role, kind, stored_bytes, timestamp_ns)
+                .with_authority(authority)
+                .with_sensitivity(eff_sensitivity)
+                .with_entities(entities);
+            let (out, work, stale) = match work {
+                Some((key, WorkKind::Verification { revision, passed }, depends_on)) => {
+                    let check = compressllm_core::Verification {
+                        key,
+                        revision,
+                        passed,
+                        depends_on,
+                    };
+                    let out = k.ingest_verification(turn, check, self.estimator.as_ref())?;
+                    let stale = out.stale_verification();
+                    (out, None, stale)
+                }
+                other => (k.ingest_turn(turn, self.estimator.as_ref())?, other, false),
+            };
+            // Compute the label under the same lock as the isolated input. Rules can
+            // change while persistence and other branch operations are in progress.
+            let classifier_sensitivity =
+                if role == TurnRole::User && authority == AuthorityTier::User {
+                    k.branch(branch_id)?
+                        .constraints()
+                        .active_constraints()
+                        .filter(|c| !k.redacted_blobs().contains(&c.span.blob_id))
+                        .fold(eff_sensitivity, |tier, c| tier.join(c.sensitivity))
+                } else {
+                    eff_sensitivity
+                };
+            let handle = k.branch(branch_id)?.latest_handle();
+            // Even a rejected annotation has an ingested source. Persist that
+            // turn and process its effects before returning the annotation error.
+            let annotation = if stale {
+                Err(compressllm_core::KernelError::StaleVerification)
+            } else if let (Some((key, kind, depends_on)), Some(source)) = (work, handle) {
+                k.record_work(
+                    branch_id,
+                    WorkUpdate {
+                        key,
+                        source,
+                        kind,
+                        depends_on,
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            (
+                out.effects,
+                out.audit_events,
+                classifier_sensitivity,
+                annotation.map(|()| handle),
+            )
         };
 
         self.record_audit_events(&audit_events).await;
@@ -441,8 +820,32 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                     isolated_input,
                     ..
                 } => {
-                    if let Ok(class) = self.classifier.classify(&isolated_input).await
+                    let stage_limit = self.classifier.max_allowed_sensitivity();
+                    let classifier: &dyn ConstraintClassifier =
+                        if classifier_sensitivity.can_egress_to(stage_limit) {
+                            self.classifier.as_ref()
+                        } else {
+                            self.record_audit_events(&[AuditEvent::EgressBlocked {
+                                branch_id,
+                                data_sensitivity: classifier_sensitivity,
+                                stage_limit,
+                                fallback: "DeterministicConstraintClassifier".into(),
+                            }])
+                            .await;
+                            &DeterministicConstraintClassifier
+                        };
+                    if let Ok(class) = classifier.classify(&isolated_input).await
                         && let Some(rule_text) = class.new_rule
+                        && !rule_text.trim().is_empty()
+                        && isolated_input
+                            .new_user_turn_verbatim
+                            .contains(rule_text.trim())
+                        && class.supersedes.is_none_or(|id| {
+                            isolated_input
+                                .active_constraints
+                                .iter()
+                                .any(|(cid, _, tier)| *cid == id && *tier == AuthorityTier::User)
+                        })
                     {
                         {
                             let mut k = self.kernel.lock().await;
@@ -467,47 +870,30 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             }
         }
 
-        Ok(())
+        Ok(handle?)
     }
 
     async fn dispatch_compaction_job(&self, job: compressllm_core::CompactionJob) {
+        let run = Self::execute_compaction_job(
+            job,
+            Arc::clone(&self.store),
+            Arc::clone(&self.kernel),
+            Arc::clone(&self.audit_log),
+            self.scopes.clone(),
+            Arc::clone(&self.persist),
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.recent_audit_events),
+            Arc::clone(&self.compactor),
+            Arc::clone(&self.verifier),
+            Arc::clone(&self.estimator),
+            self.policy.enable_llm_ecc,
+        );
         if self.policy.sync_compaction {
-            Self::execute_compaction_job(
-                job,
-                Arc::clone(&self.store),
-                Arc::clone(&self.kernel),
-                Arc::clone(&self.audit_log),
-                self.scopes.clone(),
-                Arc::clone(&self.persist),
-                Arc::clone(&self.metrics),
-                Arc::clone(&self.recent_audit_events),
-                Arc::clone(&self.compactor),
-                Arc::clone(&self.verifier),
-                Arc::clone(&self.estimator),
-                self.policy.enable_llm_ecc,
-            )
-            .await;
+            run.await;
         } else {
-            let store = Arc::clone(&self.store);
-            let kernel = Arc::clone(&self.kernel);
-            let audit_log = Arc::clone(&self.audit_log);
-            let scopes = self.scopes.clone();
-            let persist = Arc::clone(&self.persist);
-            let metrics = Arc::clone(&self.metrics);
-            let recent = Arc::clone(&self.recent_audit_events);
-            let compactor = Arc::clone(&self.compactor);
-            let verifier = Arc::clone(&self.verifier);
-            let estimator = Arc::clone(&self.estimator);
-            let enable_ecc = self.policy.enable_llm_ecc;
-            let handle = tokio::spawn(async move {
-                Self::execute_compaction_job(
-                    job, store, kernel, audit_log, scopes, persist, metrics, recent, compactor,
-                    verifier, estimator, enable_ecc,
-                )
-                .await;
-            });
             let mut tasks = self.bg_tasks.lock().await;
-            tasks.push(handle);
+            tasks.retain(|task| !task.is_finished());
+            tasks.push(tokio::spawn(run));
         }
     }
 
@@ -526,80 +912,113 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         estimator: Arc<dyn TokenEstimator>,
         enable_llm_ecc: bool,
     ) {
-        let draft_res = if job
-            .max_sensitivity
-            .can_egress_to(compactor.max_allowed_sensitivity())
-        {
-            compactor.compact(&job).await
-        } else {
-            warn!(
-                sensitivity = %job.max_sensitivity,
-                stage_limit = %compactor.max_allowed_sensitivity(),
-                "blocking external compaction egress by SensitivityTier"
-            );
-            Err(CompactionFailure::SafetyRefusal)
-        };
-
-        let (ecc_effects, audits, active_constraints) = {
-            let mut k = kernel.lock().await;
-            let Ok(out) = k.complete_compaction(job.job_id, draft_res, estimator.as_ref()) else {
-                return;
-            };
-            let constraints: Vec<ConstraintPiece> = k
-                .branch(job.branch_id)
-                .map(|b| b.constraints().active_constraints().cloned().collect())
-                .unwrap_or_default();
-            (out.effects, out.audit_events, constraints)
-        };
-
-        for ev in &audits {
-            metrics.record_audit_event(ev);
-        }
-        {
-            let mut r = recent_audit.lock().await;
-            r.extend(audits);
-        }
-
-        for eff in ecc_effects {
-            if let Effect::RunEccCheck {
-                branch_id,
-                candidate_piece_id,
-                raw_atoms,
-                candidate_text,
-                max_sensitivity,
-                ..
-            } = eff
+        // Completing a soft roll can schedule the next one if turns arrived in
+        // the meantime. Drain that work here instead of stranding an in-flight job.
+        let mut pending = Some(job);
+        while let Some(job) = pending.take() {
+            let draft_res = if !job.prior.is_empty()
+                && !kernel
+                    .lock()
+                    .await
+                    .prior_is_current(&job, estimator.as_ref())
             {
-                if !enable_llm_ecc
-                    || !max_sensitivity.can_egress_to(verifier.max_allowed_sensitivity())
-                {
+                Err(CompactionFailure::SafetyRefusal)
+            } else if job
+                .max_sensitivity
+                .can_egress_to(compactor.max_allowed_sensitivity())
+            {
+                compactor.compact(&job).await
+            } else {
+                warn!(
+                    sensitivity = %job.max_sensitivity,
+                    stage_limit = %compactor.max_allowed_sensitivity(),
+                    "blocking external compaction egress by SensitivityTier"
+                );
+                Err(CompactionFailure::SafetyRefusal)
+            };
+
+            let (effects, audits, active_constraints) = {
+                let mut k = kernel.lock().await;
+                let Ok(out) = k.complete_compaction(job.job_id, draft_res, estimator.as_ref())
+                else {
+                    return;
+                };
+                let stage_limit = verifier
+                    .max_allowed_sensitivity()
+                    .min(k.config().verifier_stage_max_sensitivity);
+                let constraints: Vec<ConstraintPiece> = k
+                    .branch(job.branch_id)
+                    .map(|b| {
+                        b.constraints()
+                            .active_constraints()
+                            .filter(|c| {
+                                c.sensitivity.can_egress_to(stage_limit)
+                                    && !k.redacted_blobs().contains(&c.span.blob_id)
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (out.effects, out.audit_events, constraints)
+            };
+
+            for ev in &audits {
+                metrics.record_audit_event(ev);
+            }
+            {
+                let mut r = recent_audit.lock().await;
+                r.extend(audits);
+            }
+
+            for eff in effects {
+                if let Effect::RunCompactionJob(next) = eff {
+                    pending = Some(*next);
                     continue;
                 }
-                let syn = verifier
-                    .verify(&raw_atoms, &candidate_text, &active_constraints)
-                    .await;
-                let ecc_audits = {
-                    let mut k = kernel.lock().await;
-                    let Ok(out) =
-                        k.complete_ecc(branch_id, candidate_piece_id, syn, estimator.as_ref())
-                    else {
+                if let Effect::RunEccCheck {
+                    branch_id,
+                    candidate_piece_id,
+                    raw_atoms,
+                    candidate_text,
+                    max_sensitivity,
+                    ..
+                } = eff
+                {
+                    if !enable_llm_ecc
+                        || !max_sensitivity.can_egress_to(verifier.max_allowed_sensitivity())
+                    {
                         continue;
+                    }
+                    let syn = verifier
+                        .verify(&raw_atoms, &candidate_text, &active_constraints)
+                        .await;
+                    let ecc_audits = {
+                        let mut k = kernel.lock().await;
+                        let Ok(out) =
+                            k.complete_ecc(branch_id, candidate_piece_id, syn, estimator.as_ref())
+                        else {
+                            continue;
+                        };
+                        out.audit_events
                     };
-                    out.audit_events
-                };
-                for ev in &ecc_audits {
-                    metrics.record_audit_event(ev);
+                    for ev in &ecc_audits {
+                        metrics.record_audit_event(ev);
+                    }
+                    let mut r = recent_audit.lock().await;
+                    r.extend(ecc_audits);
                 }
-                let mut r = recent_audit.lock().await;
-                r.extend(ecc_audits);
+            }
+
+            {
+                let mut k = kernel.lock().await;
+                let _ = k.evict_cold_blob_payloads();
+            }
+            if let Err(error) =
+                persist::persist(&*store, &kernel, &audit_log, &scopes, &persist, false).await
+            {
+                warn!(%error, "compaction checkpoint could not be written");
             }
         }
-
-        {
-            let mut k = kernel.lock().await;
-            let _ = k.evict_cold_blob_payloads(job.branch_id);
-        }
-        let _ = persist::persist(&*store, &kernel, &audit_log, &scopes, &persist, false).await;
     }
 
     /// Writes what changed since the last call: new events go to the append-only log, and a full
@@ -689,9 +1108,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
     }
 
     /// Evicts cold blob byte buffers and atoms from `SessionKernel` memory (keeping encrypted blobs in `store`).
-    pub async fn evict_cold_blobs(&self, branch_id: BranchId) -> usize {
+    pub async fn evict_cold_blobs(&self) -> usize {
         let mut k = self.kernel.lock().await;
-        k.evict_cold_blob_payloads(branch_id)
+        k.evict_cold_blob_payloads()
     }
 
     /// Reconstructs raw ingested bytes for `branch_id` losslessly, hydrating any evicted cold blobs from `store`.
@@ -775,8 +1194,8 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         branch_id: BranchId,
         entity: EntityId,
     ) -> Result<(), RuntimeError> {
-        let mut k = self.kernel.lock().await;
-        k.observe_entity(branch_id, entity)?;
+        self.kernel.lock().await.observe_entity(branch_id, entity)?;
+        self.persist_checkpoint().await?;
         Ok(())
     }
 
@@ -922,10 +1341,82 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         Some(sections.join("\n"))
     }
 
+    /// A read-only context view. Unlike provider assembly, this does not run
+    /// prefetch, mutate the tail, or record a billable turn.
+    pub async fn compile(
+        &self,
+        branch_id: BranchId,
+        budget: &compressllm_core::TokenBudget,
+        options: ViewOptions<'_>,
+    ) -> Result<AssembledPrompt, RuntimeError> {
+        Ok(self
+            .kernel
+            .lock()
+            .await
+            .compile(branch_id, budget, self.estimator.as_ref(), options)?)
+    }
+
+    /// Like compile, with one optional store read for an already visible
+    /// assistant excerpt. Rechecks eligibility after I/O. Leaves cold
+    /// sources evicted and never runs a model or mutates conversation state.
+    pub async fn compile_with_recall(
+        &self,
+        branch: BranchId,
+        budget: &compressllm_core::TokenBudget,
+        options: ViewOptions<'_>,
+    ) -> Result<AssembledPrompt, RuntimeError> {
+        let (tenant, id) = {
+            let k = self.kernel.lock().await;
+            let (view, request) =
+                k.compile_with_recall(branch, budget, self.estimator.as_ref(), options, None)?;
+            let Some(id) = request else { return Ok(view) };
+            (k.tenant().clone(), id)
+        };
+        let raw = self.store.get_blob(&tenant, id).await?;
+        let k = self.kernel.lock().await;
+        Ok(k.compile_with_recall(
+            branch,
+            budget,
+            self.estimator.as_ref(),
+            options,
+            Some((id, &raw)),
+        )?
+        .0)
+    }
+
     pub async fn assemble_for_provider(
         &self,
         branch_id: BranchId,
         active_query: Option<&str>,
+    ) -> Result<RenderedTurn, RuntimeError> {
+        self.assemble_for_model(branch_id, active_query, "").await
+    }
+
+    /// Call once after a successful provider response. Previews, token counts,
+    /// overflows and abandoned requests must never warm the prediction.
+    pub async fn confirm_provider_turn(&self, turn: &RenderedTurn) {
+        if self.cache_policy.is_none() {
+            return;
+        }
+        let branch = turn.audit.branch_id;
+        let model = turn.model.as_str();
+        let mut cache = self.cache.lock().await;
+        if !cache.matches(branch, model) {
+            *cache = ConfirmedCache {
+                scope: Some((branch, model.into())),
+                simulator: KvCacheSimulator::new(),
+            };
+        }
+        cache.simulator.observe_turn(&turn.wire);
+    }
+
+    /// Bind cache predictions and subsequent confirmation to this model.
+    /// Use a distinct identifier for each provider and model combination.
+    pub async fn assemble_for_model(
+        &self,
+        branch_id: BranchId,
+        active_query: Option<&str>,
+        model: &str,
     ) -> Result<RenderedTurn, RuntimeError> {
         // 1. Read-time Prefetch Routing (strictly placed into Post-Turn Ephemeral Tail)
         if let Some(q) = active_query
@@ -978,8 +1469,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                 let b = k.branch(branch_id)?;
                 let hot_l0_blobs: std::collections::BTreeSet<BlobId> = b
                     .l0()
-                    .to_vec()
-                    .into_iter()
+                    .iter()
                     .filter_map(|p| match p {
                         compressllm_core::piece::Piece::Verbatim(v) => Some(v.span.blob_id),
                         _ => None,
@@ -988,23 +1478,27 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
 
                 let mut blob_to_handle: std::collections::BTreeMap<BlobId, (HandleId, u32)> =
                     std::collections::BTreeMap::new();
-                for (&h, entry) in b.handles().iter() {
-                    if !entry
-                        .sensitivity
-                        .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
-                    {
-                        continue;
-                    }
-                    if entry
-                        .sources
-                        .iter()
-                        .any(|s| !hot_l0_blobs.contains(&s.blob_id))
-                    {
-                        for s in &entry.sources {
-                            blob_to_handle
-                                .entry(s.blob_id)
-                                .or_insert((h, entry.raw_total_tokens));
-                        }
+                // Verification handles are available by explicit recall only.
+                // Both the search path and recency fallback use this filter.
+                let eligible = || {
+                    b.handles().iter().filter(|(_, entry)| {
+                        entry
+                            .sensitivity
+                            .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
+                            && entry.sources.iter().all(|s| {
+                                !s.verification && !k.redacted_blobs().contains(&s.blob_id)
+                            })
+                            && entry
+                                .sources
+                                .iter()
+                                .any(|s| !hot_l0_blobs.contains(&s.blob_id))
+                    })
+                };
+                for (&h, entry) in eligible() {
+                    for s in &entry.sources {
+                        blob_to_handle
+                            .entry(s.blob_id)
+                            .or_insert((h, entry.raw_total_tokens));
                     }
                 }
 
@@ -1033,21 +1527,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                 }
 
                 if cands.is_empty() {
-                    let matching_handles: Vec<_> = b
-                        .handles()
-                        .iter()
-                        .filter(|(_, entry)| {
-                            entry
-                                .sensitivity
-                                .can_egress_to(self.prefetch_router.max_allowed_sensitivity())
-                                && entry
-                                    .sources
-                                    .iter()
-                                    .any(|s| !hot_l0_blobs.contains(&s.blob_id))
-                        })
-                        .collect();
-                    cands = matching_handles
-                        .into_iter()
+                    cands = eligible()
                         .rev()
                         .take(5)
                         .map(|(h, entry)| {
@@ -1145,7 +1625,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                         handle,
                         page,
                         max_tokens,
-                    } => {
+                    } if candidates.iter().any(|c| c.handle == handle) => {
                         let _ = self.ensure_handle_hydrated(branch_id, handle).await;
                         let mut k = self.kernel.lock().await;
                         if let Ok(rp) =
@@ -1183,9 +1663,17 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         }
 
         // 2. Deterministic assembly + provider rendering
-        let (assembled, turn_seq, root_hash, profile, tenant, recent_events) = {
+        let ((mut assembled, alternative), turn_seq, root_hash, profile, tenant, recent_events) = {
             let k = self.kernel.lock().await;
-            let assembled = k.assemble(branch_id, self.estimator.as_ref())?;
+            let assembled = k.provider_views(
+                branch_id,
+                self.estimator.as_ref(),
+                ViewOptions {
+                    ranking: active_query.zip(self.ranker.as_ref()),
+                    ..Default::default()
+                },
+                self.cache_policy.map(|p| p.compact_tokens),
+            )?;
             let b = k.branch(branch_id)?;
             let turn_seq = b.turn_seq();
             let root_hash = k.canonical_root_hash(branch_id)?;
@@ -1202,10 +1690,25 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         };
 
         let tools = tool_definitions(self.policy.surface_mode);
-        let wire = render_for_profile(profile, &assembled, &tools)?;
-
-        let policy_hash =
-            *blake3::hash(&serde_json::to_vec(&self.policy).unwrap_or_default()).as_bytes();
+        let mut wire = render_for_profile(profile, &assembled, &tools)?;
+        if let (Some(policy), Some(small)) = (self.cache_policy, alternative)
+            && let Ok(candidate) = render_for_profile(profile, &small, &tools)
+        {
+            let cache = self.cache.lock().await;
+            let cold = KvCacheSimulator::new();
+            let sim = if cache.matches(branch_id, model) {
+                &cache.simulator
+            } else {
+                &cold
+            };
+            if sim.prefer_compact(&wire, &candidate, policy.cached_price_bps, policy.requests) {
+                assembled = small;
+                wire = candidate;
+            }
+        }
+        let policy_bytes = serde_json::to_vec(&(&self.policy, self.cache_policy, self.ranker))
+            .map_err(|e| RuntimeError::Provider(format!("cannot encode runtime policy: {e}")))?;
+        let policy_hash = *blake3::hash(&policy_bytes).as_bytes();
         let assembled_hash = compute_assembled_hash(&tenant, &assembled);
 
         let rec = TurnAuditRecord {
@@ -1239,6 +1742,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         );
 
         Ok(RenderedTurn {
+            model: model.to_owned(),
             turn_seq,
             assembled,
             wire,
@@ -1263,12 +1767,8 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             self.ensure_handle_hydrated(branch_id, h1).await?;
             self.ensure_handle_hydrated(branch_id, h2).await?;
             let k = self.kernel.lock().await;
-            let p1 = k
-                .recall(branch_id, Some(h1), None, 1, self.estimator.as_ref())?
-                .content;
-            let p2 = k
-                .recall(branch_id, Some(h2), None, 1, self.estimator.as_ref())?
-                .content;
+            let p1 = k.handle_text(branch_id, h1)?;
+            let p2 = k.handle_text(branch_id, h2)?;
             return Ok(match unified_line_diff(&p1, &p2, 32) {
                 UnifiedDiffResult::Unchanged => format!("No differences between {h1} and {h2}."),
                 UnifiedDiffResult::Changed { diff_text, .. } => {
@@ -1370,9 +1870,10 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                 pending
                     .into_iter()
                     .filter(|(_, bid, _, _)| {
-                        k.blobs().get(bid).is_none_or(|b| {
-                            b.sensitivity.can_egress_to(emb.max_allowed_sensitivity())
-                        })
+                        !k.redacted_blobs().contains(bid)
+                            && k.blobs().get(bid).is_some_and(|b| {
+                                b.sensitivity.can_egress_to(emb.max_allowed_sensitivity())
+                            })
                     })
                     .collect()
             };
@@ -2536,6 +3037,84 @@ mod tests {
             out.contains("[turn 4]"),
             "expected direct hit turn 4 in {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn archived_verdicts_are_never_prefetch_candidates_or_mounts() {
+        struct InspectRouter;
+        #[async_trait::async_trait]
+        impl PrefetchRouter for InspectRouter {
+            fn max_allowed_sensitivity(&self) -> SensitivityTier {
+                SensitivityTier::Internal
+            }
+            async fn route(
+                &self,
+                _: &str,
+                candidates: &[ArchivedCandidate],
+            ) -> Result<PrefetchDecision, CompactionFailure> {
+                assert!(candidates.is_empty());
+                Ok(PrefetchDecision::Mount {
+                    handle: HandleId::main(1),
+                    page: 1,
+                    max_tokens: 128,
+                })
+            }
+        }
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let (mut cfg, policy) = RuntimeConfig::from_persona(
+            PersonaPreset::CodingAgentHarness,
+            TenantKey::from_bytes([37; 32]),
+            "check-prefetch",
+        );
+        cfg.budget = compressllm_core::TokenBudget::new(512).with_safety_margin(0, 0);
+        let session = ContextSessionBuilder::new(store, cfg, policy)
+            .with_estimator(Arc::new(compressllm_core::DefaultHeuristicEstimator))
+            .with_prefetch_router(Arc::new(InspectRouter))
+            .build()
+            .unwrap();
+        let main = BranchId::MAIN;
+        let revision = session.workspace_revision(main).await.unwrap();
+        let text = "violetprobe passed ".repeat(180);
+        let handle = session
+            .ingest_work(
+                TurnInput::new(
+                    main,
+                    TurnRole::Tool,
+                    BlobKind::LogOutput,
+                    text.into_bytes(),
+                    1,
+                ),
+                "suite".into(),
+                WorkKind::Verification {
+                    revision,
+                    passed: true,
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(handle, HandleId::main(1));
+        assert!(
+            session
+                .kernel
+                .lock()
+                .await
+                .branch(main)
+                .unwrap()
+                .l0()
+                .is_empty()
+        );
+        session
+            .observe_entity(main, EntityId::Resource("src/lib.rs".into()))
+            .await
+            .unwrap();
+        for query in ["violetprobe", "unmatched"] {
+            let view = session
+                .assemble_for_provider(main, Some(query))
+                .await
+                .unwrap();
+            assert!(view.assembled.ephemeral_post_turn_tail.is_empty());
+        }
     }
 
     #[tokio::test]

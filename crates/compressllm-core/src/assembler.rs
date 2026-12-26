@@ -1,15 +1,17 @@
+mod update;
+pub(crate) use update::{counted_runs, expand};
+
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::TrustMask;
 use crate::error::KernelError;
-use crate::overlay::{CausalOverlay, ConstraintRegister};
+use crate::kernel::{BranchState, Projection, SessionKernel};
 use crate::piece::Piece;
 use crate::segment::floor_char_boundary;
 use crate::sum_tree::SumTree;
 use crate::token::{TokenBudget, TokenCalibrator, TokenEstimator};
-use crate::types::{BlobId, LsmLevel, TurnRole};
+use crate::types::{HandleId, LsmLevel, TurnRole};
 use crate::wire::{CanonicalEncoder, TenantKey, hash_prefix};
-use std::collections::BTreeSet;
 
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -30,16 +32,15 @@ pub struct RenderedBlock {
     pub trust_mask: TrustMask,
     pub level: LsmLevel,
     pub calibrated_tokens: u64,
-    /// The count the hard fit check used for this block (see [`guard_tokens`]). It is never below
-    /// `calibrated_tokens`; `0` in data written before it existed means the same as
-    /// `calibrated_tokens`.
-    #[serde(default)]
+    /// Hard fit cost, always at least the calibrated count.
     pub guard_tokens: u64,
     pub cache_breakpoint: bool,
     /// The turn a verbatim block shows, so a host that holds the original message for that turn
     /// can send it in place of the text. `None` for summaries, constraints and tail notes.
-    #[serde(default)]
     pub source_turn: Option<u64>,
+    /// Unambiguous lineage across forks. Only intact source blocks are
+    /// eligible for substitution with a native provider message.
+    pub source_handle: Option<HandleId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,43 +132,62 @@ pub struct AssembledPrompt {
     /// Hash strictly over `(tool_schema_hash, system_l_pin, history_l3, history_l2, history_l1, history_l0)`.
     pub prefix_hash: [u8; 32],
     pub total_calibrated_tokens: u64,
-    /// The same total as the hard fit check counted it. It equals `total_calibrated_tokens` once
-    /// the calibrator has real provider readings, and is larger before (see [`guard_tokens`]).
-    /// It never exceeds `effective_limit`.
-    #[serde(default)]
+    /// Sum of per-block hard fit costs, at most the effective limit.
     pub total_guard_tokens: u64,
     pub effective_limit: u64,
     pub tool_schema_hash: [u8; 32],
     pub cache_key_material: String,
 }
 
-/// Deterministic LSM prompt assembler guaranteeing `I3` (channel isolation), `I4` (prefix stability), and `I5` (hard token cap).
-pub struct LsmPromptAssembler;
+// Both views share a projection. Compare each candidate by index, so identical
+// text in a different record cannot stand in for omitted evidence.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Coverage {
+    /// None for an omission, zero for a reference, otherwise the visible text length.
+    pub bytes: Option<usize>,
+    pub trigger_named: bool,
+}
 
-impl LsmPromptAssembler {
-    #[allow(clippy::too_many_arguments)]
-    pub fn assemble(
-        tenant: &TenantKey,
-        session_tag: &str,
-        constraints: &ConstraintRegister,
-        l3: &SumTree,
-        l2: &SumTree,
-        l1: &SumTree,
-        l0: &SumTree,
-        tail_entries: &[EphemeralTailEntry],
-        _overlay: &CausalOverlay,
-        redacted_blobs: &BTreeSet<BlobId>,
-        tool_schema_hash: [u8; 32],
+pub(crate) struct CompiledView {
+    pub prompt: AssembledPrompt,
+    coverage: smallvec::SmallVec<Coverage, 8>,
+}
+
+impl CompiledView {
+    pub fn preserves(&self, full: &Self) -> bool {
+        self.prompt.system_l_pin == full.prompt.system_l_pin
+            && self.prompt.ephemeral_post_turn_tail == full.prompt.ephemeral_post_turn_tail
+            && self.prompt.history_l0.last() == full.prompt.history_l0.last()
+            && self.coverage.len() == full.coverage.len()
+            && self
+                .coverage
+                .iter()
+                .zip(&full.coverage)
+                .all(|(kept, required)| {
+                    kept.bytes >= required.bytes && (!required.trigger_named || kept.trigger_named)
+                })
+    }
+}
+
+impl SessionKernel {
+    pub(crate) fn render_view(
+        &self,
+        branch: &BranchState,
+        plan: &Projection<'_>,
         budget: &TokenBudget,
         estimator: &dyn TokenEstimator,
-        calibrator: &TokenCalibrator,
-    ) -> Result<AssembledPrompt, KernelError> {
+        read: Option<&mut crate::kernel::RecallRead<'_>>,
+    ) -> Result<CompiledView, KernelError> {
+        let calibrator = self.calibrator();
+        let redacted_blobs = self.redacted_blobs();
+        let overlay = branch.overlay();
+        let tool_schema_hash = self.config().tool_schema_hash;
         let effective_limit = budget.effective_limit(calibrator);
         let mut remaining_budget = effective_limit;
 
         // 1. High-Integrity Track (`L-Pin` ONLY in `system` role)
         let mut system_l_pin = Vec::new();
-        for c in constraints.active_constraints() {
+        for c in branch.constraints().active_constraints() {
             if !c.authority.is_high_integrity() || !c.trust_mask.is_high_integrity() {
                 return Err(KernelError::ChannelIsolationViolation(format!(
                     "non-high-integrity constraint {:?} found in ConstraintRegister",
@@ -177,25 +197,26 @@ impl LsmPromptAssembler {
             if redacted_blobs.contains(&c.span.blob_id) {
                 continue;
             }
-            let fitted = fit_text_with(&c.text, remaining_budget, |t| {
-                guard_tokens(t, estimator, calibrator)
-            });
-            let toks = calibrated_tokens(&fitted, estimator, calibrator);
-            let guard = guard_tokens(&fitted, estimator, calibrator);
-            if guard == 0 && !fitted.is_empty() {
-                continue;
+            let (toks, guard) = counts(&c.text, estimator, calibrator);
+            // A partial instruction can reverse its meaning. Let the host adjust the budget.
+            if guard > remaining_budget {
+                return Err(KernelError::BudgetExceeded {
+                    required: (effective_limit - remaining_budget).saturating_add(guard),
+                    limit: effective_limit,
+                });
             }
-            remaining_budget = remaining_budget.saturating_sub(guard);
-            if !fitted.is_empty() {
+            remaining_budget -= guard;
+            if !c.text.is_empty() {
                 system_l_pin.push(RenderedBlock {
                     role: TurnRole::System,
-                    text: fitted,
+                    text: c.text.to_string(),
                     trust_mask: c.trust_mask,
                     level: LsmLevel::LPin,
                     calibrated_tokens: toks,
                     guard_tokens: guard,
                     cache_breakpoint: false,
                     source_turn: None,
+                    source_handle: None,
                 });
             }
         }
@@ -203,69 +224,134 @@ impl LsmPromptAssembler {
             last.cache_breakpoint = true;
         }
 
-        // Prepare candidate blocks for L3, L2, L1, L0, Tail (scrubbing any `Revoked` redacted spans).
-        let l3_raw = render_tree_blocks(l3, redacted_blobs, estimator, calibrator);
-        let l2_raw = render_tree_blocks(l2, redacted_blobs, estimator, calibrator);
-        let l1_raw = render_tree_blocks(l1, redacted_blobs, estimator, calibrator);
-        let l0_raw = render_tree_blocks(l0, redacted_blobs, estimator, calibrator);
-        let tail_raw: Vec<RenderedBlock> = tail_entries
+        let fit_tree = |tree: &SumTree, remaining: &mut u64| {
+            let visible = tree.iter_rev().filter(|piece| match piece {
+                Piece::Verbatim(v) if v.span.verification => {
+                    v.handle.is_some_and(|h| plan.live_checks.contains(&h))
+                }
+                _ => true,
+            });
+            let newest_first = visible.map(|piece| {
+                let plain = matches!(piece, Piece::Verbatim(v)
+                    if v.role == TurnRole::Assistant && v.trust == crate::AuthorityTier::Assistant
+                        && v.kind == crate::BlobKind::TurnText
+                        && v.span.byte_range == (0..v.prompt_text.len() as u64));
+                let revoked = !redacted_blobs.is_empty()
+                    && piece
+                        .all_source_spans()
+                        .iter()
+                        .any(|s| redacted_blobs.contains(&s.blob_id));
+                let obsolete = match piece {
+                    Piece::Verbatim(v) => v
+                        .handle
+                        .is_some_and(|id| plan.retired.contains(&id) || plan.stale.contains(&id)),
+                    _ => false,
+                };
+                let conflict = overlay.contradicted_by.contains_key(&piece.id());
+                let (role, source_turn, source_handle) = match piece {
+                    Piece::Verbatim(v) => (
+                        if v.role == TurnRole::System {
+                            TurnRole::User
+                        } else {
+                            v.role
+                        },
+                        (!revoked && !obsolete && !conflict).then_some(v.turn_seq),
+                        v.handle.filter(|_| !revoked && !obsolete),
+                    ),
+                    Piece::Compacted(_) => (TurnRole::Assistant, None, None),
+                    Piece::PinnedConstraint(_) => (TurnRole::User, None, None),
+                };
+                let block = RenderedBlock {
+                    role,
+                    source_turn,
+                    source_handle,
+                    text: if revoked {
+                        "[REDACTED]".to_owned()
+                    } else if obsolete {
+                        "[Historical observation superseded or stale]".into()
+                    } else if conflict {
+                        format!("[Conflicting evidence] {}", piece.render_text())
+                    } else if let Piece::Compacted(cp) = piece
+                        && (cp
+                            .deps
+                            .0
+                            .iter()
+                            .any(|(entity, v)| branch.clock().get(entity) > *v)
+                            || overlay.superseded_by.contains_key(&cp.id)
+                            || plan.has_outdated_in(cp.turn_range.clone()))
+                    {
+                        format!(
+                            "[Historical summary, recheck current state] {}",
+                            piece.render_text()
+                        )
+                    } else {
+                        piece.render_text()
+                    },
+                    trust_mask: piece.trust_mask(),
+                    level: piece.level(),
+                    calibrated_tokens: 0,
+                    guard_tokens: 0,
+                    cache_breakpoint: false,
+                };
+                (block, plain)
+            });
+            fit_blocks_from_tail(newest_first, remaining, estimator, calibrator, Some(plan))
+        };
+        let mut history_l0 = fit_tree(branch.l0(), &mut remaining_budget);
+        let (state, coverage) = plan.select(
+            &mut history_l0,
+            &mut remaining_budget,
+            estimator,
+            calibrator,
+        );
+        let mut history_l1 = fit_tree(branch.l1(), &mut remaining_budget);
+        history_l1.extend(state);
+        let mut history_l2 = fit_tree(branch.l2(), &mut remaining_budget);
+        let history_l3 = fit_tree(branch.l3(), &mut remaining_budget);
+        for blocks in [&mut history_l0, &mut history_l1, &mut history_l2] {
+            if let Some(last) = blocks.last_mut() {
+                last.cache_breakpoint = true;
+            }
+        }
+        let tail = branch
+            .active_tail()
             .iter()
+            .rev()
             .filter(|e| !e.text.trim().is_empty())
             .map(|e| RenderedBlock {
                 role: TurnRole::User,
                 text: e.text.clone(),
                 trust_mask: TrustMask::from_tier(crate::algebra::AuthorityTier::Assistant),
                 level: LsmLevel::L0,
-                calibrated_tokens: calibrated_tokens(&e.text, estimator, calibrator),
-                guard_tokens: guard_tokens(&e.text, estimator, calibrator),
+                calibrated_tokens: 0,
+                guard_tokens: 0,
                 cache_breakpoint: false,
                 source_turn: None,
-            })
-            .collect();
-
+                source_handle: None,
+            });
+        let ephemeral_post_turn_tail = fit_blocks_from_tail(
+            tail.map(|block| (block, false)),
+            &mut remaining_budget,
+            estimator,
+            calibrator,
+            None,
+        );
+        // Recall can only use space left after the entire ordinary view.
+        if let Some(read) = read {
+            read.expand(
+                self,
+                branch,
+                plan,
+                &mut history_l1,
+                &mut remaining_budget,
+                estimator,
+            )?;
+        }
         let sum_tokens =
             |v: &[RenderedBlock]| -> u64 { v.iter().map(|b| b.calibrated_tokens).sum() };
-        let sum_guard = |v: &[RenderedBlock]| -> u64 { v.iter().map(RenderedBlock::guard).sum() };
-
-        // The fit check counts the guard, not the calibrated estimate.
-        let all_prefix_tokens =
-            sum_guard(&l3_raw) + sum_guard(&l2_raw) + sum_guard(&l1_raw) + sum_guard(&l0_raw);
-        let all_tail_tokens = sum_guard(&tail_raw);
-
-        let (history_l3, history_l2, history_l1, history_l0, ephemeral_post_turn_tail) =
-            if all_prefix_tokens.saturating_add(all_tail_tokens) <= remaining_budget {
-                // Happy fast-path: everything fits untouched -> 100% prefix stability!
-                let mut l2 = l2_raw;
-                let mut l1 = l1_raw;
-                let mut l0 = l0_raw;
-                if let Some(last) = l2.last_mut() {
-                    last.cache_breakpoint = true;
-                }
-                if let Some(last) = l1.last_mut() {
-                    last.cache_breakpoint = true;
-                }
-                if let Some(last) = l0.last_mut() {
-                    last.cache_breakpoint = true;
-                }
-                (l3_raw, l2, l1, l0, tail_raw)
-            } else {
-                // Hard token cap path (I5): allocate budget by priority without ever overflowing:
-                // L0 (newest first) -> L1 -> L2 -> L3 -> Tail (last so optional tail yields before history).
-                let l0_kept =
-                    fit_blocks_from_tail(&l0_raw, &mut remaining_budget, estimator, calibrator);
-                let l1_kept =
-                    fit_blocks_from_tail(&l1_raw, &mut remaining_budget, estimator, calibrator);
-                let l2_kept =
-                    fit_blocks_from_tail(&l2_raw, &mut remaining_budget, estimator, calibrator);
-                let l3_kept =
-                    fit_blocks_from_tail(&l3_raw, &mut remaining_budget, estimator, calibrator);
-                let tail_kept =
-                    fit_blocks_from_tail(&tail_raw, &mut remaining_budget, estimator, calibrator);
-                (l3_kept, l2_kept, l1_kept, l0_kept, tail_kept)
-            };
 
         let prefix_hash = compute_prefix_hash(
-            tenant,
+            self.tenant(),
             tool_schema_hash,
             &system_l_pin,
             &history_l3,
@@ -280,112 +366,175 @@ impl LsmPromptAssembler {
             + sum_tokens(&history_l1)
             + sum_tokens(&history_l0)
             + sum_tokens(&ephemeral_post_turn_tail);
-        let total_guard_tokens = sum_guard(&system_l_pin)
-            + sum_guard(&history_l3)
-            + sum_guard(&history_l2)
-            + sum_guard(&history_l1)
-            + sum_guard(&history_l0)
-            + sum_guard(&ephemeral_post_turn_tail);
+        let total_guard_tokens = effective_limit - remaining_budget;
 
         let l_pin_hash = hex::encode(&prefix_hash[..8]);
-        let cache_key_material = format!("{session_tag}:{l_pin_hash}");
+        let cache_key_material = format!("{}:{l_pin_hash}", self.config().session_tag);
 
-        Ok(AssembledPrompt {
-            system_l_pin,
-            history_l3,
-            history_l2,
-            history_l1,
-            history_l0,
-            ephemeral_post_turn_tail,
-            prefix_hash,
-            total_calibrated_tokens,
-            total_guard_tokens,
-            effective_limit,
-            tool_schema_hash,
-            cache_key_material,
+        Ok(CompiledView {
+            coverage,
+            prompt: AssembledPrompt {
+                system_l_pin,
+                history_l3,
+                history_l2,
+                history_l1,
+                history_l0,
+                ephemeral_post_turn_tail,
+                prefix_hash,
+                total_calibrated_tokens,
+                total_guard_tokens,
+                effective_limit,
+                tool_schema_hash,
+                cache_key_material,
+            },
         })
     }
 }
 
-fn render_tree_blocks(
-    tree: &SumTree,
-    redacted_blobs: &BTreeSet<BlobId>,
+/// Only consider an already oversized observation. Work from the visible
+/// representation so a masked result cannot be rehydrated by this path.
+fn tool_excerpt(
+    block: &RenderedBlock,
+    limit: u64,
     estimator: &dyn TokenEstimator,
     calibrator: &TokenCalibrator,
-) -> Vec<RenderedBlock> {
-    tree.to_vec()
-        .into_iter()
-        .map(|piece| {
-            let is_revoked = piece
-                .all_source_spans()
-                .iter()
-                .any(|s| redacted_blobs.contains(&s.blob_id));
-            let text = if is_revoked {
-                "[REDACTED]".to_owned()
-            } else {
-                piece.render_text()
-            };
-            let source_turn = match &piece {
-                Piece::Verbatim(v) if !is_revoked => Some(v.turn_seq),
-                _ => None,
-            };
-            let role = match &piece {
-                Piece::Verbatim(v) => match v.role {
-                    // Never allow non-L-Pin pieces to masquerade as System channel.
-                    TurnRole::System => TurnRole::User,
-                    other => other,
-                },
-                Piece::Compacted(_) => TurnRole::Assistant,
-                Piece::PinnedConstraint(_) => TurnRole::User,
-            };
-            let guard = guard_tokens(&text, estimator, calibrator);
-            let calibrated_tokens = calibrated_tokens(&text, estimator, calibrator);
-            RenderedBlock {
-                role,
-                text,
-                trust_mask: piece.trust_mask(),
-                level: piece.level(),
-                calibrated_tokens,
-                guard_tokens: guard,
-                cache_breakpoint: false,
-                source_turn,
-            }
-        })
-        .collect()
+    plan: &Projection<'_>,
+) -> Option<(String, u64, u64)> {
+    if block.role != TurnRole::Tool || block.level != LsmLevel::L0 || block.source_turn.is_none() {
+        return None;
+    }
+    let handle = block.source_handle?;
+    let guard = GuardEstimator::new(estimator, calibrator);
+    let label = format!("[tool excerpts {handle}]\n");
+    let room = limit.checked_sub(guard.estimate(&label).estimated)?;
+    let reserve = plan.competing_cost(handle, room, &guard);
+    let mut evidence = crate::evidence::Evidence::default();
+    evidence.push(&block.text, None, false);
+    if reserve == 0 && !evidence.has_outcome() {
+        // No result to rescue and no competing evidence. Keep the normal prefix.
+        return None;
+    }
+    let body = evidence.render_with_reserve(room, &guard, reserve);
+    if body.is_empty() {
+        return None;
+    }
+    let rendered = label + &body;
+    let (tokens, cost) = counts(&rendered, estimator, calibrator);
+    (cost <= limit).then_some((rendered, tokens, cost))
 }
 
 fn fit_blocks_from_tail(
-    blocks: &[RenderedBlock],
+    mut newest_first: impl Iterator<Item = (RenderedBlock, bool)>,
     remaining: &mut u64,
     estimator: &dyn TokenEstimator,
     calibrator: &TokenCalibrator,
+    context: Option<&Projection<'_>>,
 ) -> Vec<RenderedBlock> {
-    let mut selected_rev = Vec::new();
-    for blk in blocks.iter().rev() {
-        if *remaining == 0 {
+    let mut selected = Vec::new();
+    while *remaining > 0 {
+        let Some((mut block, plain)) = newest_first.next() else {
             break;
+        };
+        (block.calibrated_tokens, block.guard_tokens) = counts(&block.text, estimator, calibrator);
+        if selected.is_empty()
+            && block.guard_tokens > *remaining
+            && let Some(plan) = context
+            && let Some((text, tokens, cost)) =
+                tool_excerpt(&block, *remaining, estimator, calibrator, plan)
+        {
+            block.text = text;
+            // Never substitute the original provider payload for a projection.
+            block.source_turn = None;
+            block.calibrated_tokens = tokens;
+            block.guard_tokens = cost;
         }
-        if blk.guard() <= *remaining {
-            *remaining -= blk.guard();
-            selected_rev.push(blk.clone());
-        } else {
-            let truncated = fit_text_with(&blk.text, *remaining, |t| {
-                guard_tokens(t, estimator, calibrator)
-            });
-            let guard = guard_tokens(&truncated, estimator, calibrator);
-            if !truncated.is_empty() && guard <= *remaining {
-                *remaining -= guard;
-                let mut cloned = blk.clone();
-                cloned.calibrated_tokens = calibrated_tokens(&truncated, estimator, calibrator);
-                cloned.guard_tokens = guard;
-                cloned.text = truncated;
-                selected_rev.push(cloned);
+        let truncate = block.guard_tokens > *remaining;
+        if truncate {
+            // A native message would restore bytes deliberately removed to fit.
+            let original = block.source_turn.take().is_some();
+            // Make room for the leading check and any linked reminder.
+            // Leave user turns and fitted text intact.
+            let cost = |t: &str| guard_tokens(t, estimator, calibrator);
+            block.text = if block.level == LsmLevel::L0
+                && block.role == TurnRole::Assistant
+                && let Some(plan) = context
+            {
+                let (minimum, preferred) = if selected.is_empty() {
+                    plan.status_reserve(*remaining, estimator, calibrator)
+                } else {
+                    (0, 0)
+                };
+                if original
+                    && plain
+                    && let Some(handle) = block.source_handle
+                {
+                    update::fit(
+                        &block.text,
+                        handle,
+                        // A secondary instruction should not redirect the
+                        // clipped portion of a previous turn.
+                        plan.query
+                            .as_ref()
+                            .filter(|q| selected.is_empty() || q.is_single_statement()),
+                        *remaining - preferred,
+                        *remaining - minimum,
+                        cost,
+                    )
+                } else {
+                    fit_text_with(&block.text, *remaining - minimum, cost)
+                }
+            } else {
+                fit_text_with(&block.text, *remaining, cost)
+            };
+            if block.text.is_empty() {
+                break;
             }
+            (block.calibrated_tokens, block.guard_tokens) =
+                counts(&block.text, estimator, calibrator);
+        }
+        *remaining -= block.guard_tokens;
+        selected.push(block);
+        if truncate {
             break;
         }
     }
-    selected_rev.reverse();
-    selected_rev
+    selected.reverse();
+    selected
+}
+
+/// Cache the sum of per-block guards, including rounding on every block.
+pub(crate) struct GuardEstimator<'a> {
+    inner: &'a dyn TokenEstimator,
+    cal: &'a TokenCalibrator,
+    id: String,
+}
+
+impl<'a> GuardEstimator<'a> {
+    pub fn new(inner: &'a dyn TokenEstimator, cal: &'a TokenCalibrator) -> Self {
+        Self {
+            inner,
+            cal,
+            id: format!(
+                "guard/{}/{}/{}",
+                cal.is_calibrated(),
+                cal.multiplier_bps,
+                inner.id()
+            ),
+        }
+    }
+}
+
+impl TokenEstimator for GuardEstimator<'_> {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn estimate(&self, text: &str) -> crate::TokenEstimate {
+        let cost = guard_tokens(text, self.inner, self.cal);
+        crate::TokenEstimate {
+            estimated: cost,
+            worst_case_upper_bound: cost,
+        }
+    }
 }
 
 pub fn calibrated_tokens(
@@ -405,20 +554,22 @@ pub fn guard_tokens(
     estimator: &dyn TokenEstimator,
     calibrator: &TokenCalibrator,
 ) -> u64 {
+    counts(text, estimator, calibrator).1
+}
+
+pub(crate) fn counts(
+    text: &str,
+    estimator: &dyn TokenEstimator,
+    calibrator: &TokenCalibrator,
+) -> (u64, u64) {
     let est = estimator.estimate(text);
     let calibrated = calibrator.calibrate(est.estimated);
-    if calibrator.is_calibrated() {
+    let guard = if calibrator.is_calibrated() {
         calibrated
     } else {
         calibrated.max(est.worst_case_upper_bound)
-    }
-}
-
-impl RenderedBlock {
-    /// The count the hard fit check uses for this block.
-    fn guard(&self) -> u64 {
-        self.guard_tokens.max(self.calibrated_tokens)
-    }
+    };
+    (calibrated, guard)
 }
 
 /// Truncates `text` cleanly at a valid UTF-8 boundary so calibrated token count never exceeds `max_tokens`.
@@ -443,51 +594,34 @@ fn fit_text_with(text: &str, max_tokens: u64, count: impl Fn(&str) -> u64) -> St
         return text.to_owned();
     }
 
-    let boundaries: Vec<usize> = text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(text.len()))
-        .collect();
-
-    let suffix = "...";
-    let suffix_toks = count(suffix);
-    let append_suffix = max_tokens > suffix_toks;
-
-    let mut lo = 0usize;
-    let mut hi = boundaries.len() - 1;
-    let mut best_idx = 0usize;
-
-    while lo <= hi {
-        let mid_idx = lo + (hi - lo) / 2;
-        let byte_end = boundaries[mid_idx];
-        let mut candidate = text[..byte_end].to_owned();
-        if append_suffix && byte_end < text.len() {
-            candidate.push_str(suffix);
-        }
-        if count(&candidate) <= max_tokens {
-            best_idx = mid_idx;
-            if mid_idx == boundaries.len() - 1 {
-                break;
-            }
-            lo = mid_idx + 1;
+    // Only return a prefix that was actually measured, including the marker.
+    // BPE merges can occasionally make a longer prefix cheaper.
+    let marker = if count("...") < max_tokens { "..." } else { "" };
+    let (mut lo, mut hi) = (0, text.len());
+    let mut candidate = String::new();
+    while hi - lo > 1 {
+        let mid = floor_char_boundary(text, lo + (hi - lo) / 2);
+        let mid = if mid == lo {
+            crate::segment::ceil_char_boundary(text, lo + 1)
         } else {
-            if mid_idx == 0 {
-                break;
-            }
-            hi = mid_idx - 1;
+            mid
+        };
+        if mid >= hi {
+            break;
+        }
+        candidate.clear();
+        candidate.push_str(&text[..mid]);
+        candidate.push_str(marker);
+        if count(&candidate) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-
-    let byte_end = boundaries[best_idx];
-    let mut out = text[..byte_end].to_owned();
-    if append_suffix && byte_end < text.len() {
-        out.push_str(suffix);
-    }
-    while !out.is_empty() && count(&out) > max_tokens {
-        let new_len = floor_char_boundary(&out, out.len().saturating_sub(1));
-        out.truncate(new_len);
-    }
-    out
+    candidate.clear();
+    candidate.push_str(&text[..lo]);
+    candidate.push_str(marker);
+    candidate
 }
 
 fn compute_prefix_hash(
@@ -499,7 +633,7 @@ fn compute_prefix_hash(
     l1: &[RenderedBlock],
     l0: &[RenderedBlock],
 ) -> [u8; 32] {
-    let mut enc = CanonicalEncoder::with_version_v1();
+    let mut enc = CanonicalEncoder::with_version();
     enc.write_fixed(&tool_schema_hash);
     for section in [system_l_pin, l3, l2, l1, l0] {
         enc.write_u32(u32::try_from(section.len()).unwrap_or(u32::MAX));
@@ -526,6 +660,7 @@ mod guard_tests {
             guard_tokens: guard_tokens(text, est, cal),
             cache_breakpoint: false,
             source_turn: None,
+            source_handle: None,
         }
     }
 
@@ -595,15 +730,27 @@ mod guard_tests {
         let fresh = TokenCalibrator::new();
         let blocks = [block(&text, &est, &fresh)];
         let mut left = 3_000;
-        let kept = fit_blocks_from_tail(&blocks, &mut left, &est, &fresh);
-        let kept_guard: u64 = kept.iter().map(RenderedBlock::guard).sum();
+        let kept = fit_blocks_from_tail(
+            blocks.into_iter().rev().map(|b| (b, false)),
+            &mut left,
+            &est,
+            &fresh,
+            None,
+        );
+        let kept_guard: u64 = kept.iter().map(|b| b.guard_tokens).sum();
         assert!(kept_guard <= 3_000, "{kept_guard}");
         assert!(kept[0].text.len() < text.len(), "the block was cut to fit");
 
         let cal = calibrated();
         let blocks = [block(&text, &est, &cal)];
         let mut left = 3_000;
-        let kept = fit_blocks_from_tail(&blocks, &mut left, &est, &cal);
+        let kept = fit_blocks_from_tail(
+            blocks.into_iter().rev().map(|b| (b, false)),
+            &mut left,
+            &est,
+            &cal,
+            None,
+        );
         assert_eq!(kept[0].text, text);
         assert_eq!(left, 1_000);
     }
@@ -618,7 +765,13 @@ mod guard_tests {
         let window = est.estimate(&prose).estimated * 10 / 7;
         let blocks = [block(&prose, &est, &fresh)];
         let mut left = window;
-        let kept = fit_blocks_from_tail(&blocks, &mut left, &est, &fresh);
+        let kept = fit_blocks_from_tail(
+            blocks.into_iter().rev().map(|b| (b, false)),
+            &mut left,
+            &est,
+            &fresh,
+            None,
+        );
         assert_eq!(kept[0].text, prose, "prose is not cut");
 
         for dense in [
@@ -628,8 +781,14 @@ mod guard_tests {
             let window = est.estimate(&dense).estimated * 5 / 4;
             let blocks = [block(&dense, &est, &fresh)];
             let mut left = window;
-            let kept = fit_blocks_from_tail(&blocks, &mut left, &est, &fresh);
-            let guard: u64 = kept.iter().map(RenderedBlock::guard).sum();
+            let kept = fit_blocks_from_tail(
+                blocks.into_iter().rev().map(|b| (b, false)),
+                &mut left,
+                &est,
+                &fresh,
+                None,
+            );
+            let guard: u64 = kept.iter().map(|b| b.guard_tokens).sum();
             assert!(guard <= window);
             assert!(kept[0].text.len() < dense.len(), "{:.20} is cut", dense);
         }

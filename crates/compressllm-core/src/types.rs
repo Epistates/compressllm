@@ -414,6 +414,10 @@ pub struct SourceSpan {
     pub byte_range: Range<u64>,
     pub line_range: Range<u32>,
     pub atom_id: Option<AtomId>,
+    /// This occurrence is a host check. Its verdict belongs to live work,
+    /// even if an ordinary turn has exactly the same blob.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verification: bool,
 }
 
 impl SourceSpan {
@@ -440,6 +444,7 @@ impl SourceSpan {
             byte_range,
             line_range,
             atom_id,
+            verification: false,
         })
     }
 
@@ -448,7 +453,8 @@ impl SourceSpan {
     }
 
     pub fn is_subspan_of(&self, parent: &SourceSpan) -> bool {
-        self.blob_id == parent.blob_id
+        self.verification == parent.verification
+            && self.blob_id == parent.blob_id
             && self.byte_range.start >= parent.byte_range.start
             && self.byte_range.end <= parent.byte_range.end
     }
@@ -462,6 +468,7 @@ impl CanonicalEncode for SourceSpan {
         enc.write_u32(self.line_range.start);
         enc.write_u32(self.line_range.end);
         enc.write_option(&self.atom_id);
+        enc.write_bool(self.verification);
     }
 }
 
@@ -473,7 +480,9 @@ impl CanonicalDecode for SourceSpan {
         let line_start = dec.read_u32()?;
         let line_end = dec.read_u32()?;
         let atom_id = dec.read_option()?;
-        Self::new(blob_id, byte_start..byte_end, line_start..line_end, atom_id)
+        let mut span = Self::new(blob_id, byte_start..byte_end, line_start..line_end, atom_id)?;
+        span.verification = dec.read_bool()?;
+        Ok(span)
     }
 }
 
@@ -481,21 +490,14 @@ impl CanonicalDecode for SourceSpan {
 /// Append-only and strictly immutable once minted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HandleId {
-    pub branch_prefix: Option<u16>,
+    pub branch: BranchId,
     pub seq: u32,
 }
 
 impl HandleId {
     pub const fn main(seq: u32) -> Self {
         Self {
-            branch_prefix: None,
-            seq,
-        }
-    }
-
-    pub const fn branched(branch_prefix: u16, seq: u32) -> Self {
-        Self {
-            branch_prefix: Some(branch_prefix),
+            branch: BranchId::MAIN,
             seq,
         }
     }
@@ -507,12 +509,12 @@ impl HandleId {
         let without_hash = core.strip_prefix('#')?;
         if let Some(rest) = without_hash.strip_prefix('b') {
             let (b_str, seq_str) = rest.split_once(':')?;
-            let branch_prefix = b_str.parse::<u16>().ok()?;
+            let branch = BranchId(b_str.parse().ok()?);
             let seq = seq_str.parse::<u32>().ok()?;
-            Some(Self::branched(branch_prefix, seq))
+            (branch != BranchId::MAIN && seq > 0).then_some(Self { branch, seq })
         } else {
             let seq = without_hash.parse::<u32>().ok()?;
-            Some(Self::main(seq))
+            (seq > 0).then_some(Self::main(seq))
         }
     }
 
@@ -527,7 +529,7 @@ impl HandleId {
             format!("[{self}]")
         } else {
             let scale = if raw_tokens >= 10_000 {
-                format!("{}k", (raw_tokens + 500) / 1000)
+                format!("{}k", (u64::from(raw_tokens) + 500) / 1000)
             } else if raw_tokens >= 1_000 {
                 let tenths = (raw_tokens + 50) / 100;
                 if tenths.is_multiple_of(10) {
@@ -548,46 +550,36 @@ impl HandleId {
 
 impl fmt::Display for HandleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.branch_prefix {
-            None => write!(f, "#{}", self.seq),
-            Some(b) => write!(f, "#b{b}:{}", self.seq),
+        if self.branch == BranchId::MAIN {
+            write!(f, "#{}", self.seq)
+        } else {
+            write!(f, "#b{}:{}", self.branch.0, self.seq)
         }
     }
 }
 
 impl CanonicalEncode for HandleId {
     fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
-        match self.branch_prefix {
-            None => enc.write_u8(0),
-            Some(b) => {
-                enc.write_u8(1);
-                enc.write_u16(b);
-            }
-        }
+        self.branch.encode_canonical(enc);
         enc.write_u32(self.seq);
     }
 }
 
 impl CanonicalDecode for HandleId {
     fn decode_canonical(dec: &mut CanonicalDecoder<'_>) -> Result<Self, KernelError> {
-        let branch_prefix = match dec.read_u8()? {
-            0 => None,
-            1 => Some(dec.read_u16()?),
-            other => {
-                return Err(KernelError::WireDecodeError(format!(
-                    "invalid HandleId tag {other}"
-                )));
-            }
-        };
+        let branch = BranchId::decode_canonical(dec)?;
         let seq = dec.read_u32()?;
-        Ok(Self { branch_prefix, seq })
+        if seq == 0 {
+            return Err(KernelError::WireDecodeError("invalid zero handle".into()));
+        }
+        Ok(Self { branch, seq })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleEntry {
     pub handle: HandleId,
-    pub sources: SmallVec<[SourceSpan; 2]>,
+    pub sources: SmallVec<SourceSpan, 2>,
     pub kind: BlobKind,
     pub raw_total_tokens: u32,
     pub sensitivity: SensitivityTier,
@@ -598,7 +590,6 @@ pub struct HandleEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleTable {
     entries: BTreeMap<HandleId, HandleEntry>,
-    next_seq: BTreeMap<Option<u16>, u32>,
 }
 
 impl HandleTable {
@@ -606,24 +597,38 @@ impl HandleTable {
         Self::default()
     }
 
-    pub fn to_snapshot(&self) -> (Vec<HandleEntry>, Vec<(Option<u16>, u32)>) {
-        (
-            self.entries.values().cloned().collect(),
-            self.next_seq.iter().map(|(&k, &v)| (k, v)).collect(),
-        )
+    pub(crate) fn from_snapshot(entries: Vec<HandleEntry>) -> Result<Self, KernelError> {
+        let mut table = Self::new();
+        for entry in entries {
+            if entry.handle.seq == 0
+                || entry.sources.is_empty()
+                || table.entries.insert(entry.handle, entry).is_some()
+            {
+                return Err(KernelError::WireDecodeError(
+                    "invalid or duplicate snapshot handle".into(),
+                ));
+            }
+        }
+        Ok(table)
     }
 
-    pub fn from_snapshot(entries: Vec<HandleEntry>, next_seq: Vec<(Option<u16>, u32)>) -> Self {
-        Self {
-            entries: entries.into_iter().map(|e| (e.handle, e)).collect(),
-            next_seq: next_seq.into_iter().collect(),
-        }
+    pub(crate) fn last_seq(&self, branch: BranchId) -> u32 {
+        // The ordered table is the sequence authority, including after a merge or restore.
+        let upper = HandleId {
+            branch,
+            seq: u32::MAX,
+        };
+        self.entries
+            .range(..=upper)
+            .next_back()
+            .filter(|(id, _)| id.branch == branch)
+            .map_or(0, |(id, _)| id.seq)
     }
 
     pub fn mint(
         &mut self,
-        branch_prefix: Option<u16>,
-        sources: SmallVec<[SourceSpan; 2]>,
+        branch: BranchId,
+        sources: SmallVec<SourceSpan, 2>,
         kind: BlobKind,
         raw_total_tokens: u32,
         sensitivity: SensitivityTier,
@@ -634,12 +639,11 @@ impl HandleTable {
                 "cannot mint handle with empty SourceSpans".into(),
             ));
         }
-        let seq_slot = self.next_seq.entry(branch_prefix).or_insert(1);
-        let handle = HandleId {
-            branch_prefix,
-            seq: *seq_slot,
-        };
-        *seq_slot = seq_slot.saturating_add(1);
+        let last = self.last_seq(branch);
+        let seq = last
+            .checked_add(1)
+            .ok_or_else(|| KernelError::InvariantViolation("handle sequence exhausted".into()))?;
+        let handle = HandleId { branch, seq };
         self.entries.insert(
             handle,
             HandleEntry {
@@ -658,7 +662,7 @@ impl HandleTable {
         self.entries.get(handle)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&HandleId, &HandleEntry)> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&HandleId, &HandleEntry)> {
         self.entries.iter()
     }
 
@@ -674,10 +678,6 @@ impl HandleTable {
     pub fn merge_disjoint(&mut self, other: &HandleTable) {
         for (handle, entry) in &other.entries {
             self.entries.entry(*handle).or_insert_with(|| entry.clone());
-            let slot = self.next_seq.entry(handle.branch_prefix).or_insert(1);
-            if *slot <= handle.seq {
-                *slot = handle.seq.saturating_add(1);
-            }
         }
     }
 }

@@ -1,0 +1,16 @@
+User requirement: preserve the checkout API at /v2/orders throughout the retry migration.
+Decision: legacy merchants use the X-Order-Key header for idempotency.
+FAILED tests/retry.rs::lost_ack when a worker restarts just after commit.
+Trace at src/queue.rs:184 shows a duplicate delivery before the receipt was persisted.
+Decision: use a transactional outbox instead of retrying the entire transaction.
+Modified: migrations/042.sql adds the order and attempt unique index.
+Constraint: keep PostgreSQL 14 support until all regions finish upgrading.
+Blocked: eu-west-2 migration needs DBA approval before production deployment.
+Decision: cap retries at 5 attempts for intermittent gateway timeouts.
+Modified: src/retry.rs applies exponential backoff and jitter to gateway retries.
+Load test: under peak traffic p99=870ms, above the latency target.
+User correction: reduce the retry cap to 3 attempts after the latency regression.
+Modified: config/live.toml now carries the lower retry limit.
+Result: 216 passed including the worker restart regression, with zero failures.
+Staging replay finished at p99=340ms, below the required latency threshold.
+Next: obtain approval from Mira and deploy a canary in the blocked region.

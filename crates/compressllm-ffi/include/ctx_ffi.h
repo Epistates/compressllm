@@ -22,8 +22,8 @@ const char *ctx_version(void);
  * The configuration must include "tenant_hex": 64 hex characters of secret key material.
  * Unknown keys and invalid values are rejected. Optional keys: session_tag, max_tokens,
  * safety_margin_tokens, safety_margin_bps, page_token_limit, cache_profile, estimator
- * ("auto", "heuristic", "o200k_base", "cl100k_base"), and the kernel policy knobs documented in
- * the README.
+ * ("auto", "heuristic", "o200k_base", "cl100k_base"), and the other policy fields listed in the Rust
+ * BridgeConfig type.
  * There is no default key, so NULL or a configuration without one fails.
  * Returns NULL on failure. If error_out is not NULL, a failure also stores a message in
  * *error_out, which the caller frees with `ctx_string_free`.

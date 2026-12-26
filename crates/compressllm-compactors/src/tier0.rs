@@ -1,13 +1,12 @@
 use compressllm_core::{
-    CompactionDraft, CompactionJob, HandleId, SensitivityTier, TokenEstimator,
-    segment::LogicalAtom, segment::Segmenter,
+    CompactionDraft, CompactionJob, HandleId, SensitivityTier, TokenCalibrator, TokenEstimator,
+    assembler::fit_text_to_tokens, evidence::Evidence, segment::LogicalAtom, segment::Segmenter,
 };
 
-use crate::diff::{UnifiedDiffResult, unified_line_diff};
 use crate::scrub::{ScrubMode, SecretPiiScrubber};
 use crate::segmenters::CompositeSegmenter;
 use crate::segmenters::log::clean_log_for_display;
-use crate::toc::SmartPage1TocBuilder;
+use compressllm_core::diff::{UnifiedDiffResult, unified_line_diff};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedIngest {
@@ -20,7 +19,7 @@ pub struct PreparedIngest {
     pub scrubbed_findings: usize,
 }
 
-/// Deterministic zero-LLM Tier 0 engine (`<1-2ms` ingest optimization + guaranteed extractive compaction).
+/// Deterministic zero-LLM ingest and extractive compaction.
 #[derive(Clone, Debug)]
 pub struct Tier0Deterministic {
     pub segmenter: CompositeSegmenter,
@@ -62,12 +61,12 @@ impl Tier0Deterministic {
         handle: HandleId,
         page_token_limit: u32,
         estimator: &dyn TokenEstimator,
-        atoms: &[LogicalAtom],
+        _atoms: &[LogicalAtom],
     ) -> PreparedIngest {
         let scrub = self.scrubber.scan_and_apply(raw_bytes, base_sensitivity);
         let stored_bytes = scrub.bytes;
         let scrubbed_findings = scrub.findings.len();
-        let sensitivity = scrub.effective_sensitivity;
+        let mut sensitivity = scrub.effective_sensitivity;
 
         let Ok(utf8) = std::str::from_utf8(&stored_bytes) else {
             let prompt_text = format!(
@@ -99,7 +98,13 @@ impl Tier0Deterministic {
 
         // Forward-only file-read deduplication (never mutates earlier L0 read -> 0 prefix cache break!)
         if let (Some(path), Some((prev_text, prev_handle))) = (uri, previous_snapshot) {
-            match unified_line_diff(prev_text, utf8, self.max_diff_hunk_lines) {
+            let previous = self
+                .scrubber
+                .scan_and_apply(prev_text.as_bytes(), base_sensitivity);
+            sensitivity = sensitivity.join(previous.effective_sensitivity);
+            let previous_text = String::from_utf8_lossy(&previous.bytes);
+            let path = compressllm_core::clip_chars(path, 160);
+            match unified_line_diff(&previous_text, utf8, self.max_diff_hunk_lines) {
                 UnifiedDiffResult::Unchanged => {
                     return PreparedIngest {
                         stored_bytes,
@@ -118,6 +123,12 @@ impl Tier0Deterministic {
                     removed,
                     diff_text,
                 } => {
+                    let diff_text = fit_text_to_tokens(
+                        &diff_text,
+                        u64::from(page_token_limit.min(384)),
+                        estimator,
+                        &TokenCalibrator::new(),
+                    );
                     return PreparedIngest {
                         stored_bytes,
                         sensitivity,
@@ -133,15 +144,17 @@ impl Tier0Deterministic {
             }
         }
 
-        // Pre-L0 huge-output externalization with Smart Page-1 Structural ToC
-        let cleaned_tokens = estimator.estimate(&display_text).estimated;
+        // Only use text after scrubbing, including in the preview.
+        let cleaned_tokens = if matches!(kind, compressllm_core::BlobKind::LogOutput) {
+            estimator.estimate(&display_text).estimated
+        } else {
+            u64::from(raw_tokens)
+        };
         if cleaned_tokens > u64::from(self.externalize_above_tokens) {
-            let toc = SmartPage1TocBuilder::build(atoms, page_token_limit, estimator, 6)
-                .unwrap_or_default();
-            let head: String = display_text.lines().take(6).collect::<Vec<_>>().join("\n");
-            let prompt_text = format!(
-                "[Externalized output {rendered_handle}]\n{toc}\n{head}\n[... rest externalized; call recall({handle}) ...]"
-            );
+            let mut evidence = Evidence::default();
+            evidence.push(&display_text, None, false);
+            let preview = evidence.render(u64::from(page_token_limit.min(192)), estimator);
+            let prompt_text = format!("[Externalized output {rendered_handle}]\n{preview}");
             return PreparedIngest {
                 stored_bytes,
                 sensitivity,
@@ -180,58 +193,13 @@ impl Tier0Deterministic {
     /// Zero-LLM extractive compaction preserving error polarity, exit codes, modified resources,
     /// and explicit `[tag]` citations so `SpanAligner` binds cleanly with `ExactCitation`.
     pub fn compact_job_deterministic(&self, job: &CompactionJob) -> CompactionDraft {
-        let mut lines = Vec::new();
-
-        // Priority 1: Preserve all failure / panic / non-zero exit lines first (never flip polarity).
-        for ta in &job.tagged_atoms {
-            let cleaned = clean_log_for_display(&ta.atom.text);
-            for raw_line in cleaned.lines() {
-                let l = raw_line.trim();
-                if l.contains("FAILED")
-                    || l.contains("PANIC")
-                    || l.contains("error[")
-                    || l.contains("Error:")
-                    || l.contains("exit=")
-                    || l.contains("exit code")
-                {
-                    let excerpt: String = l.chars().take(120).collect();
-                    lines.push(format!("{excerpt} [{}]", ta.tag_index));
-                    break;
-                }
-            }
-            if lines.len() >= 4 {
-                break;
-            }
-        }
-
-        // Priority 2: Representative claims from remaining atoms up to 6 lines total.
-        for ta in &job.tagged_atoms {
-            if lines.len() >= 6 {
-                break;
-            }
-            let tag_suffix = format!("[{}]", ta.tag_index);
-            if lines.iter().any(|l| l.ends_with(&tag_suffix)) {
-                continue;
-            }
-            let headline = ta
-                .atom
-                .label
-                .as_deref()
-                .or_else(|| ta.atom.text.lines().next())
-                .unwrap_or("turn data")
-                .trim();
-            if !headline.is_empty() {
-                let excerpt: String = headline.chars().take(96).collect();
-                lines.push(format!("{excerpt} {tag_suffix}"));
-            }
-        }
-
-        if lines.is_empty() {
-            lines.push("Archived epoch turns [1]".to_owned());
-        }
-
         CompactionDraft {
-            text: lines.join("\n"),
+            text: compressllm_core::evidence::summarize(
+                &job.tagged_atoms,
+                true,
+                job.budget_tokens,
+                &compressllm_core::DefaultHeuristicEstimator,
+            ),
             fact_slot_updates: Vec::new(),
         }
     }

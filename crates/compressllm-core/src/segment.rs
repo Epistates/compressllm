@@ -16,6 +16,25 @@ pub struct LogicalAtom {
 pub const MAX_SEGMENTED_BLOB_BYTES: usize = 32 * 1024 * 1024;
 const EXTERNALIZED_PREVIEW_BYTES: usize = 2048;
 
+/// Sentence and line boundaries in plain progress reports. Keep punctuation
+/// inside identifiers and decimal numbers. Never assemble a synthetic sentence.
+pub(crate) fn statements(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut start = 0;
+    text.char_indices().filter_map(move |(i, c)| {
+        let end = i + c.len_utf8();
+        if end != text.len()
+            && !matches!(c, '\n' | '\r' | '。' | '！' | '？')
+            && !(matches!(c, '.' | '!' | '?') && text[end..].starts_with(char::is_whitespace))
+        {
+            return None;
+        }
+        let raw = &text[start..end];
+        start = end;
+        let part = raw.trim_start();
+        (!part.is_empty()).then_some((end - part.len(), end))
+    })
+}
+
 /// Pure synchronous segmentation trait splitting raw blobs into cohesive `LogicalAtom`s.
 pub trait Segmenter: Send + Sync {
     fn segment(
@@ -371,7 +390,9 @@ pub fn split_by_token_limit(
         .unwrap_or(usize::MAX)
         .clamp(16, 1 << 20);
     while pos < end {
-        let cut = next_chunk_end(text, pos, end, limit, hint, estimator);
+        let cut = next_chunk_end(text, pos, end, limit, hint, |s| {
+            estimator.estimate(s).estimated
+        });
         hint = (cut - pos).max(16);
         ranges.push(pos..cut);
         pos = cut;
@@ -379,15 +400,15 @@ pub fn split_by_token_limit(
     ranges
 }
 
-fn next_chunk_end(
+pub(crate) fn next_chunk_end(
     text: &str,
     pos: usize,
     end: usize,
     limit: u64,
     hint: usize,
-    estimator: &dyn TokenEstimator,
+    count: impl Fn(&str) -> u64,
 ) -> usize {
-    let est = |to: usize| estimator.estimate(&text[pos..to]).estimated;
+    let est = |to: usize| count(&text[pos..to]);
     let mut good = pos;
     let mut good_est = 0u64;
     let mut window = hint;

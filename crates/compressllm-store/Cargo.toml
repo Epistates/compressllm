@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Tenant-keyed CAS, SQLite + FTS5 index, per-blob crypto-shredding, and GC for CompressLLM vNext"
+description = "In-memory and SQLite storage, full-text search and retention for CompressLLM sessions"
 
 [dependencies]
 compressllm-core.workspace = true

@@ -247,7 +247,7 @@ impl<C: LlmCaller + 'static> ConstraintClassifier for LlmConstraintClassifier<C>
         let resp = self
             .caller
             .complete(
-                "Extract standing user rules ONLY from the verbatim user turn. Output JSON: \
+                "Extract ONLY an exact contiguous quote of a standing rule from the new user turn. Never invent or reword a rule. Output JSON: \
                  {\"new_rule\": string|null, \"supersedes\": u64|null}.",
                 &format!(
                     "ACTIVE_RULES:\n{active}\n\nNEW_USER_TURN:\n{}",

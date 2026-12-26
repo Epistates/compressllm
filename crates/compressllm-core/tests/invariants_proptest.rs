@@ -22,7 +22,7 @@ fn ingest(
     sensitivity: SensitivityTier,
     kind: BlobKind,
     text: &[u8],
-    entities: SmallVec<[EntityId; 4]>,
+    entities: SmallVec<EntityId, 4>,
     ts: u64,
 ) -> compressllm_core::KernelOutput {
     kernel
@@ -112,6 +112,7 @@ proptest! {
         let atom_text = "fn authenticate_user(token: &str) { verify_signature(token); }";
         let bid = compressllm_core::BlobId([7u8; 32]);
         let ta = TaggedAtom {
+            authority: compressllm_core::AuthorityTier::ToolOutput,
             tag_index: 1,
             atom: compressllm_core::segment::LogicalAtom {
                 atom_id: compressllm_core::AtomId(1),
@@ -130,7 +131,7 @@ proptest! {
         let aligned = aligner.align(
             &adversarial_draft,
             &[ta],
-            None,
+            BranchId::MAIN,
             &mut handle_table,
             SensitivityTier::Internal,
             1,
@@ -247,6 +248,7 @@ fn i3_authority_channel_isolation_and_sensitivity_egress() {
         let mut cfg = SessionConfig::new(compressllm_core::TenantKey::from_bytes([0x5a; 32]));
         cfg.compactor_stage_max_sensitivity = SensitivityTier::Internal;
         cfg.verifier_stage_max_sensitivity = SensitivityTier::Internal;
+        cfg.defer_first_roll = false; // Exercise the early watermark path.
         cfg.budget = TokenBudget::new(450)
             .with_safety_margin(64, 500)
             .with_page_token_limit(120);
@@ -392,7 +394,7 @@ fn i4_prefix_stability_across_tail_and_forward_dedup() {
     let est = DefaultHeuristicEstimator;
 
     let code_v1 = b"fn validate() -> bool { true }\n";
-    let mut ent: SmallVec<[EntityId; 4]> = SmallVec::new();
+    let mut ent: SmallVec<EntityId, 4> = SmallVec::new();
     ent.push(EntityId::Resource("file://src/auth.rs".into()));
 
     ingest(
@@ -522,6 +524,19 @@ fn i6_lease_termination_and_bounded_compression_depth() {
     // Tail expires deterministically to keep only latest turn's mount
     assert!(b.active_tail().len() <= 1);
     assert!(!b.l3().is_empty(), "expected deep archive L3 manifests");
+    for p in b.l2().iter().chain(b.l3().iter()) {
+        let compressllm_core::piece::Piece::Compacted(cp) = p else {
+            panic!("expected archive")
+        };
+        assert!(!cp.span_map.entries.is_empty());
+        for mapping in &cp.span_map.entries {
+            assert_eq!(mapping.local_range, 0..cp.text.len() as u32);
+            assert_eq!(
+                mapping.confidence,
+                compressllm_core::algebra::ProvenanceConfidence::EpochFallback
+            );
+        }
+    }
     for p in b.l3().to_vec() {
         assert_eq!(p.generation(), 0, "L3 must be 0-LLM extractive");
     }
@@ -557,7 +572,7 @@ fn i7_deterministic_replay_tokenizer_independence_and_merge_conflict() {
                 live_resource: true,
             },
             bytes: b"fn login() { check(); }".to_vec(),
-            entities: smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+            entities: smallvec::SmallVec::from([EntityId::Resource("file://src/auth.rs".into())]),
             timestamp_ns: 20,
         },
     ];
@@ -579,6 +594,7 @@ fn i7_deterministic_replay_tokenizer_independence_and_merge_conflict() {
     // Fork branch, edit auth.rs on forked branch, merge back -> stale summary becomes PartiallyStale!
     let cfg_small = {
         let mut cfg = SessionConfig::new(compressllm_core::TenantKey::from_bytes([0x5a; 32]));
+        cfg.defer_first_roll = false; // Exercise the early watermark path.
         cfg.budget = TokenBudget::new(350)
             .with_safety_margin(64, 500)
             .with_page_token_limit(80);
@@ -596,7 +612,7 @@ fn i7_deterministic_replay_tokenizer_independence_and_merge_conflict() {
             SensitivityTier::Internal,
             BlobKind::TurnText,
             text.as_bytes(),
-            smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+            smallvec::SmallVec::from([EntityId::Resource("file://src/auth.rs".into())]),
             i * 10,
         );
         for eff in out.effects {
@@ -644,7 +660,7 @@ fn i7_deterministic_replay_tokenizer_independence_and_merge_conflict() {
                 live_resource: true,
             },
             bytes: b"fn login() { new_check(); }".to_vec(),
-            entities: smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+            entities: smallvec::SmallVec::from([EntityId::Resource("file://src/auth.rs".into())]),
             timestamp_ns: 999,
         },
         &est_default,

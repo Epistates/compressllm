@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Persistence layer for **CompressLLM vNext**:
+//! Persistence layer for **CompressLLM**:
 //! tenant-isolated content-addressed blobs (`XChaCha20Poly1305` per-blob crypto-shredding),
-//! atomic CAS `BranchHead`s, mark-and-sweep GC with `LegalHold`, `<10ms` SQLite FTS5 `ctx_query`,
-//! canonical wire compatibility verification, and optional Git fast-import auditing.
+//! atomic CAS `BranchHead`s, mark-and-sweep GC with `LegalHold`, SQLite FTS5 `ctx_query`,
+//! and optional Git fast-import auditing.
 //!
 //! The crate root re-exports the stores, their traits and the key file helpers. The crypto
 //! primitives, the Git exporter and the query-fusion helpers are public under their modules.
@@ -15,7 +15,6 @@ pub mod keyfile;
 pub mod memory;
 pub mod sqlite;
 pub mod traits;
-pub mod wire_compat;
 
 pub use error::StoreError;
 pub use keyfile::{default_key_path, generate_tenant_key, load_or_create_tenant_key};

@@ -8,16 +8,18 @@ use crate::algebra::{
 };
 use crate::error::KernelError;
 use crate::segment::LogicalAtom;
-use crate::types::{BlobKind, HandleTable, SourceSpan};
+use crate::types::{BlobKind, BranchId, HandleTable, SourceSpan};
 
 /// Logical atom tagged with deterministic `[1..=n]` local citation ID prior to ML compaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaggedAtom {
     pub tag_index: u32,
+    /// Bound by the host at ingest. Source text cannot promote its own authority.
+    pub authority: crate::AuthorityTier,
     pub atom: LogicalAtom,
     pub raw_tokens: u32,
     pub kind: BlobKind,
-    pub entities: SmallVec<[EntityId; 4]>,
+    pub entities: SmallVec<EntityId, 4>,
     pub deps: VersionVector,
 }
 
@@ -63,7 +65,7 @@ impl SpanAligner {
         &self,
         draft_text: &str,
         atoms: &[TaggedAtom],
-        branch_prefix: Option<u16>,
+        branch_id: BranchId,
         handle_table: &mut HandleTable,
         sensitivity: SensitivityTier,
         created_turn: u64,
@@ -114,7 +116,7 @@ impl SpanAligner {
                 )
             };
 
-            let mut sources: SmallVec<[SourceSpan; 2]> = SmallVec::new();
+            let mut sources: SmallVec<SourceSpan, 2> = SmallVec::new();
             let mut raw_total_tokens = 0u32;
             let mut dominant_kind = atoms[chosen_indices[0]].kind.clone();
             for &idx in &chosen_indices {
@@ -127,7 +129,7 @@ impl SpanAligner {
             }
 
             let handle = handle_table.mint(
-                branch_prefix,
+                branch_id,
                 sources.clone(),
                 dominant_kind.clone(),
                 raw_total_tokens,
@@ -290,6 +292,7 @@ mod tests {
         let len = text.len() as u64;
         TaggedAtom {
             tag_index: idx,
+            authority: crate::AuthorityTier::ToolOutput,
             atom: LogicalAtom {
                 atom_id: AtomId(u64::from(idx)),
                 span: SourceSpan::new(
@@ -323,7 +326,7 @@ mod tests {
             .align(
                 "Implemented exponential backoff [999]\nVerified retry loop [1..2]",
                 &atoms,
-                None,
+                BranchId::MAIN,
                 &mut table,
                 SensitivityTier::Internal,
                 5,

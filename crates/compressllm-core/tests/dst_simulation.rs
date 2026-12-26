@@ -12,6 +12,9 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use smallvec::SmallVec;
 
+// One ingest per simulation step. The step identifies an occurrence, even for identical bytes.
+type Transcript = BTreeMap<BranchId, Vec<(usize, BlobId, Vec<u8>)>>;
+
 struct PendingCompaction {
     job_id: compressllm_core::JobId,
     deliver_at_step: usize,
@@ -28,7 +31,7 @@ fn verify_all_invariants_at_step(
     seed: u64,
     step: usize,
     kernel: &SessionKernel,
-    oracle_blobs: &BTreeMap<BranchId, Vec<(BlobId, Vec<u8>)>>,
+    oracle_blobs: &Transcript,
     redacted: &BTreeSet<BlobId>,
     expected_pin_count: &BTreeMap<BranchId, usize>,
     estimator: &dyn TokenEstimator,
@@ -40,7 +43,7 @@ fn verify_all_invariants_at_step(
     for (&branch_id, expected_list) in oracle_blobs {
         // I1: Total lossless byte reconstruction across L0/L1/L2/L3 + Merkle reachability
         let mut expected_bytes = Vec::new();
-        for (bid, bytes) in expected_list {
+        for (_, bid, bytes) in expected_list {
             if !redacted.contains(bid) {
                 expected_bytes.extend_from_slice(bytes);
             }
@@ -149,7 +152,7 @@ fn dst_fault_injected_chaos_simulation() {
         let mut kernel = SessionKernel::new(cfg.clone()).unwrap();
         let mut active_est: Box<dyn TokenEstimator> = Box::new(DefaultHeuristicEstimator);
 
-        let mut oracle_blobs: BTreeMap<BranchId, Vec<(BlobId, Vec<u8>)>> = BTreeMap::new();
+        let mut oracle_blobs: Transcript = BTreeMap::new();
         oracle_blobs.insert(BranchId::MAIN, Vec::new());
         let mut redacted = BTreeSet::new();
         let mut expected_pins: BTreeMap<BranchId, usize> = BTreeMap::new();
@@ -279,7 +282,9 @@ fn dst_fault_injected_chaos_simulation() {
                                 "trace line\n".repeat(4)
                             )
                             .into_bytes(),
-                            smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+                            smallvec::SmallVec::from([EntityId::Resource(
+                                "file://src/auth.rs".into(),
+                            )]),
                         ),
                         2 => (
                             TurnRole::Tool,
@@ -290,7 +295,9 @@ fn dst_fault_injected_chaos_simulation() {
                                 live_resource: true,
                             },
                             format!("fn auth_v{}() -> bool {{ true }}\n", step % 4).into_bytes(),
-                            smallvec::smallvec![EntityId::Resource("file://src/auth.rs".into())],
+                            smallvec::SmallVec::from([EntityId::Resource(
+                                "file://src/auth.rs".into(),
+                            )]),
                         ),
                         3 => (
                             TurnRole::Tool,
@@ -335,7 +342,7 @@ fn dst_fault_injected_chaos_simulation() {
                     oracle_blobs
                         .get_mut(&branch_id)
                         .unwrap()
-                        .push((bid, bytes.clone()));
+                        .push((step, bid, bytes.clone()));
 
                     let out = kernel
                         .step(
@@ -418,18 +425,16 @@ fn dst_fault_injected_chaos_simulation() {
                                 active_est.as_ref(),
                             )
                             .unwrap();
-                        // Sync oracle for MAIN with non-duplicate newly arrived L0 blobs from src
-                        let mut seen: BTreeSet<BlobId> = oracle_blobs[&BranchId::MAIN]
+                        // Only shared occurrences are already present on the target.
+                        let mut seen: BTreeSet<_> = oracle_blobs[&BranchId::MAIN]
                             .iter()
-                            .map(|(b, _)| *b)
+                            .map(|entry| entry.0)
                             .collect();
                         let src_list = oracle_blobs[&src].clone();
-                        let dst_list = oracle_blobs.get_mut(&BranchId::MAIN).unwrap();
-                        for (bid, bytes) in src_list {
-                            if seen.insert(bid) {
-                                dst_list.push((bid, bytes));
-                            }
-                        }
+                        oracle_blobs
+                            .get_mut(&BranchId::MAIN)
+                            .unwrap()
+                            .extend(src_list.into_iter().filter(|entry| seen.insert(entry.0)));
                     }
                 }
                 11 => {
@@ -454,7 +459,7 @@ fn dst_fault_injected_chaos_simulation() {
                         .unwrap_err();
                     assert!(matches!(err, KernelError::AuthorityViolation(_)));
 
-                    if let Some((bid, _)) = oracle_blobs[&branch_id].first().cloned()
+                    if let Some((_, bid, _)) = oracle_blobs[&branch_id].first().cloned()
                         && !redacted.contains(&bid)
                         && rng.random_bool(0.2)
                     {
