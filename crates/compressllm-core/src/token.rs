@@ -284,7 +284,6 @@ pub struct TokenCalibrator {
 struct CalibratorWire {
     multiplier_bps: u64,
     observations: u64,
-    #[serde(default)]
     recent: Vec<u64>,
 }
 
@@ -598,7 +597,7 @@ mod tests {
             "saturates instead of wrapping"
         );
         let low: TokenCalibrator =
-            serde_json::from_str(r#"{"multiplier_bps":0,"observations":0}"#).unwrap();
+            serde_json::from_str(r#"{"multiplier_bps":0,"observations":0,"recent":[]}"#).unwrap();
         assert_eq!(low.multiplier_bps, MIN_MULTIPLIER_BPS);
         assert_eq!(low.calibrate(1000), 500);
     }

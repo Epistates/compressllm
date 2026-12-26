@@ -10,8 +10,7 @@ use crate::algebra::{
 };
 use crate::align::{SpanAligner, TaggedAtom};
 use crate::assembler::{
-    AssembledPrompt, EphemeralTailEntry, LsmPromptAssembler, ProviderCacheProfile,
-    fit_text_to_tokens,
+    AssembledPrompt, EphemeralTailEntry, ProviderCacheProfile, fit_text_to_tokens,
 };
 use crate::ecc::{DeterministicEcc, EccGateDecision, EccSyndrome, apply_ecc_kernel_gate};
 use crate::error::KernelError;
@@ -24,9 +23,7 @@ use crate::types::{
     BlobId, BlobKind, BranchId, ConstraintId, HandleEntry, HandleId, HandleTable, JobId, LsmLevel,
     PieceId, RedactionReason, RetentionPolicy, RootHash, SourceSpan, TurnRole,
 };
-use crate::wire::{
-    CanonicalEncode, CanonicalEncoder, TenantKey, WIRE_VERSION_V1, hash_blob, hash_root,
-};
+use crate::wire::{CanonicalEncode, CanonicalEncoder, TenantKey, hash_blob, hash_root};
 
 /// Lossy-decodes at most `max_chars` characters from the front of `bytes` without copying the rest.
 fn utf8_preview(bytes: &[u8], max_chars: usize) -> String {
@@ -57,9 +54,7 @@ fn scale_bps(value: u64, bps: u64) -> u64 {
     u64::try_from(u128::from(value) * u128::from(bps) / 10_000).unwrap_or(u64::MAX)
 }
 
-fn default_l0_tool_mask_min_tokens() -> u32 {
-    128
-}
+const SNAPSHOT_VERSION: u16 = 9;
 
 /// Configuration policy knobs governing compaction, KV-caching, DLP egress, and circuit breaking.
 ///
@@ -70,6 +65,12 @@ pub struct SessionConfig {
     pub tenant: TenantKey,
     pub session_tag: String,
     pub budget: TokenBudget,
+    /// Keep short sessions intact while their guarded prompt fits.
+    pub defer_first_roll: bool,
+    /// Enable only with host-controlled tool names and structured exit codes.
+    pub auto_work: bool,
+    /// Keep a bounded searchable window for query-driven views and later compaction.
+    pub index_history: bool,
     pub l0_soft_watermark_bps: u64,
     pub l0_hard_cap_bps: u64,
     pub drain_fraction_bps: u64,
@@ -77,9 +78,7 @@ pub struct SessionConfig {
     pub max_l2_episodes: usize,
     pub max_blob_bytes: usize,
     pub externalize_above_tokens: u32,
-    #[serde(default)]
     pub l0_tool_mask_after_turns: Option<u64>,
-    #[serde(default = "default_l0_tool_mask_min_tokens")]
     pub l0_tool_mask_min_tokens: u32,
     pub compactor_stage_max_sensitivity: SensitivityTier,
     pub verifier_stage_max_sensitivity: SensitivityTier,
@@ -98,6 +97,9 @@ impl SessionConfig {
             tenant,
             session_tag: "default-session".into(),
             budget: TokenBudget::default(),
+            defer_first_roll: true,
+            auto_work: false,
+            index_history: false,
             l0_soft_watermark_bps: 6_000,
             l0_hard_cap_bps: 9_000,
             drain_fraction_bps: 8_000, // Deep drain hysteresis (~80%)
@@ -106,7 +108,7 @@ impl SessionConfig {
             max_blob_bytes: 2 * 1024 * 1024,
             externalize_above_tokens: 4_000,
             l0_tool_mask_after_turns: None,
-            l0_tool_mask_min_tokens: default_l0_tool_mask_min_tokens(),
+            l0_tool_mask_min_tokens: 128,
             compactor_stage_max_sensitivity: SensitivityTier::Internal,
             verifier_stage_max_sensitivity: SensitivityTier::Internal,
             circuit_breaker_threshold: 3,
@@ -207,11 +209,8 @@ pub struct StoredBlob {
     pub authority: AuthorityTier,
     pub ingested_turn: u64,
     pub atoms: Vec<LogicalAtom>,
-    #[serde(default)]
     pub original_byte_len: usize,
-    #[serde(default)]
     pub payload_evicted: bool,
-    #[serde(default)]
     pub preview: String,
 }
 
@@ -225,8 +224,12 @@ pub struct CompactionJob {
     pub turn_range: Range<u64>,
     pub timestamp_range: (u64, u64),
     pub tagged_atoms: Vec<TaggedAtom>,
+    // Keep verification handles out of the compactor's numbered evidence.
+    verification_handles: Vec<HandleId>,
+    /// Older evidence is read-only context, outside the local citation namespace.
+    pub prior: Vec<PriorEvidence>,
     pub deps: VersionVector,
-    pub entities: SmallVec<[EntityId; 4]>,
+    pub entities: SmallVec<EntityId, 4>,
     pub trust_mask: TrustMask,
     pub max_sensitivity: SensitivityTier,
     pub budget_tokens: u64,
@@ -278,6 +281,10 @@ pub enum Effect {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AuditEvent {
+    StaleVerification {
+        branch_id: BranchId,
+        source: HandleId,
+    },
     TurnIngested {
         branch_id: BranchId,
         turn_seq: u64,
@@ -357,6 +364,13 @@ pub struct EventReport {
 }
 
 impl EventReport {
+    /// The turn is archived but its verdict was rejected.
+    pub fn stale_verification(&self) -> bool {
+        self.audit_events
+            .iter()
+            .any(|a| matches!(a, AuditEvent::StaleVerification { .. }))
+    }
+
     fn into_output(self) -> KernelOutput {
         KernelOutput {
             effects: self.effects,
@@ -396,7 +410,7 @@ impl DroppedBranch {
 }
 
 /// One turn to ingest. Build it with [`TurnInput::new`] and the `with_*` methods.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TurnInput {
     pub branch_id: BranchId,
@@ -404,8 +418,9 @@ pub struct TurnInput {
     pub authority: AuthorityTier,
     pub sensitivity: SensitivityTier,
     pub kind: BlobKind,
+    #[serde(with = "hex_bytes")]
     pub bytes: Vec<u8>,
-    pub entities: SmallVec<[EntityId; 4]>,
+    pub entities: SmallVec<EntityId, 4>,
     pub timestamp_ns: u64,
 }
 
@@ -450,7 +465,7 @@ impl TurnInput {
     }
 
     #[must_use]
-    pub fn with_entities(mut self, entities: SmallVec<[EntityId; 4]>) -> Self {
+    pub fn with_entities(mut self, entities: SmallVec<EntityId, 4>) -> Self {
         self.entities = entities;
         self
     }
@@ -549,6 +564,25 @@ impl KernelOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum KernelEvent {
+    CommitEdits(EditBatch),
+    RecoverNote(Recovery),
+    FlagCorrections {
+        branch_id: BranchId,
+        ticket: CorrectionTicket,
+        flagged: Vec<u16>,
+    },
+    Curate {
+        branch_id: BranchId,
+        update: NoteUpdate,
+    },
+    RecordWork {
+        branch_id: BranchId,
+        update: WorkUpdate,
+    },
+    IngestVerification {
+        turn: Box<TurnInput>,
+        check: Verification,
+    },
     IngestTurn {
         branch_id: BranchId,
         role: TurnRole,
@@ -557,7 +591,7 @@ pub enum KernelEvent {
         kind: BlobKind,
         #[serde(with = "hex_bytes")]
         bytes: Vec<u8>,
-        entities: SmallVec<[EntityId; 4]>,
+        entities: SmallVec<EntityId, 4>,
         timestamp_ns: u64,
     },
     ObserveEntity {
@@ -633,8 +667,13 @@ pub enum KernelEvent {
 /// tie the trees, the handle table and the overlay together cannot be broken from outside.
 #[derive(Clone, Debug)]
 pub struct BranchState {
+    workspace: Workspace,
+    history: history::History,
+    notes: LivingSummary,
+    // Derived at admission and restore. Search never walks the archive.
+    note_terms: BTreeMap<String, BTreeSet<String>>,
+    work: WorkState,
     id: BranchId,
-    branch_prefix: Option<u16>,
     l3: SumTree,
     l2: SumTree,
     l1: SumTree,
@@ -654,11 +693,6 @@ impl BranchState {
     /// The branch id.
     pub fn id(&self) -> BranchId {
         self.id
-    }
-
-    /// The wire prefix of a forked branch; `None` for the main branch.
-    pub fn branch_prefix(&self) -> Option<u16> {
-        self.branch_prefix
     }
 
     /// The L3 (oldest, most compressed) tree.
@@ -711,7 +745,8 @@ impl BranchState {
         &self.active_tail
     }
 
-    /// Blob ids in ingest order.
+    /// Turn and pin payloads in causal order, including repeated occurrences.
+    /// Use [`SessionKernel::commits_since`] for identities and branch edges.
     pub fn ingested_order(&self) -> &[BlobId] {
         &self.ingested_order
     }
@@ -727,14 +762,13 @@ impl BranchState {
     }
 
     fn new(id: BranchId, tenant: TenantKey) -> Self {
-        let branch_prefix = if id == BranchId::MAIN {
-            None
-        } else {
-            Some(u16::try_from(id.0).unwrap_or(u16::MAX))
-        };
         Self {
             id,
-            branch_prefix,
+            workspace: Workspace::default(),
+            history: history::History::default(),
+            notes: LivingSummary::default(),
+            note_terms: BTreeMap::new(),
+            work: WorkState::default(),
             l3: SumTree::new(tenant.clone()),
             l2: SumTree::new(tenant.clone()),
             l1: SumTree::new(tenant.clone()),
@@ -786,14 +820,19 @@ impl BranchState {
     }
 
     pub fn canonical_root_hash(&self, tenant: &TenantKey) -> RootHash {
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         self.id.encode_canonical(&mut enc);
+        enc.write_option(&self.workspace.root);
+        enc.write_bool(self.workspace.blocked);
         self.l3.root_hash().encode_canonical(&mut enc);
         self.l2.root_hash().encode_canonical(&mut enc);
         self.l1.root_hash().encode_canonical(&mut enc);
         self.l0.root_hash().encode_canonical(&mut enc);
         let active_cids = self.constraints.active_ids();
         enc.write_slice(&active_cids);
+        self.work.commit_root(&mut enc, &self.clock);
+        self.notes.commit_root(&mut enc, self);
+        self.history.commit_root(&mut enc, &self.clock);
         hash_root(tenant, &enc.finish())
     }
 }
@@ -801,8 +840,10 @@ impl BranchState {
 /// JSON-safe snapshot of a single branch for persistent restart hydration (`compressllm-store`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchSnapshot {
+    pub history: Vec<HistoryEntry>,
+    pub notes: LivingSummary,
+    pub work: WorkState,
     pub id: BranchId,
-    pub branch_prefix: Option<u16>,
     pub l3_pieces: Vec<Piece>,
     pub l2_pieces: Vec<Piece>,
     pub l1_pieces: Vec<Piece>,
@@ -813,21 +854,20 @@ pub struct BranchSnapshot {
     pub causal_edges: Vec<CausalEdge>,
     pub clock: Vec<(EntityId, u64)>,
     pub handle_entries: Vec<HandleEntry>,
-    pub handle_next_seq: Vec<(Option<u16>, u32)>,
     pub latest_resource_snapshot: Vec<(String, (PieceId, BlobId, HandleId))>,
     pub active_tail: Vec<EphemeralTailEntry>,
-    pub ingested_order: Vec<BlobId>,
+    pub commit_root: Option<RootHash>,
     pub turn_seq: u64,
     /// A compaction job handed out but not yet completed. Kept so a replayed
     /// `CompleteCompaction` finds its job after a restore.
-    #[serde(default)]
     pub in_flight_compaction: Option<InFlightCompaction>,
 }
 
 /// JSON-safe deterministic snapshot of `SessionKernel` state across persistent restarts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelSnapshot {
-    pub wire_version: u16,
+    pub journal: JournalSnapshot,
+    pub snapshot_version: u16,
     pub config: SessionConfig,
     pub blobs: Vec<StoredBlob>,
     pub redacted_blobs: BTreeSet<BlobId>,
@@ -839,14 +879,64 @@ pub struct KernelSnapshot {
     pub next_branch_id: u64,
 }
 
-/// Pure synchronous Sans-I/O kernel implementing the full CompressLLM vNext state machine.
+mod commits;
+pub use commits::{
+    AnchorMatch, Commit, CommitHead, CommitKind, DeltaStop, EditBatch, FileEdit, JournalSnapshot,
+    WorkspaceDelta,
+};
+use commits::{Journal, Workspace};
+mod conditions;
+pub use conditions::{ConditionDraft, ConditionRequest};
+mod decision;
+pub use decision::{
+    DecisionGuard, DecisionRequest, DecisionVerdict, DecisionView, FieldCondition, FieldTest,
+    ObservationField, RuleSelector, ToolObservation,
+};
+mod history;
+pub use history::{EvidenceView, HistoryEntry};
+mod notes;
+pub use notes::{
+    AmendmentRequest, AmendmentView, CorrectionOffer, CorrectionTarget, CorrectionTicket,
+    InlineNote, LivingSummary, NoteEdit, NoteOffer, NoteRef, NoteUpdate, PriorEvidence, Recovery,
+    RecoveryOffer, RecoveryTicket,
+};
+mod recall;
+mod work;
+use recall::PageIndex;
+pub(crate) use work::{Projection, RecallRead};
+pub use work::{
+    Verification, WorkItem, WorkKind, WorkState, WorkStatus, WorkUpdate, WorkspaceRevision,
+};
+
+/// Host-supplied comparison of two versions of one assistant draft.
+/// The handles belong to the selected branch and are ordered by creation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftLink {
+    #[serde(with = "notes::rendered")]
+    pub earlier: HandleId,
+    #[serde(with = "notes::rendered")]
+    pub later: HandleId,
+}
+
+/// Read-only context selection. No options change the branch or its roll boundaries.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewOptions<'a> {
+    pub focus: Option<&'a str>,
+    pub ranking: Option<(&'a str, &'a crate::ranking::EvidenceRanker)>,
+    pub draft_link: Option<DraftLink>,
+}
+
+/// Pure synchronous Sans-I/O kernel implementing the CompressLLM session state machine.
 pub struct SessionKernel {
+    journal: Journal,
     config: SessionConfig,
     blobs: BTreeMap<BlobId, StoredBlob>,
     redacted_blobs: BTreeSet<BlobId>,
     branches: BTreeMap<BranchId, BranchState>,
     calibrator: TokenCalibrator,
     token_index: TokenIndex,
+    last_pages: std::sync::Mutex<Option<PageIndex>>,
     segmenter: DefaultLogicalSegmenter,
     aligner: SpanAligner,
     consecutive_ml_failures: u32,
@@ -855,6 +945,22 @@ pub struct SessionKernel {
     event_log: Option<Vec<KernelEvent>>,
     next_job_id: u64,
     next_branch_id: u64,
+}
+
+// Rewriting text invalidates every parent-local byte offset. Preserve all
+// recall handles, but only claim episode-level provenance for the new text.
+fn archive_map(mut entries: Vec<SpanMapping>, text: &str) -> Result<SpanMap, KernelError> {
+    let end = u32::try_from(text.len())
+        .map_err(|_| KernelError::InvalidSpan("archive text exceeds span range".into()))?;
+    for mapping in &mut entries {
+        mapping.local_range = if mapping.sources.iter().all(|s| s.verification) {
+            end..end
+        } else {
+            0..end
+        };
+        mapping.confidence = crate::algebra::ProvenanceConfidence::EpochFallback;
+    }
+    SpanMap::new(entries)
 }
 
 impl SessionKernel {
@@ -868,11 +974,13 @@ impl SessionKernel {
         );
         Ok(Self {
             config,
+            journal: Journal::default(),
             blobs: BTreeMap::new(),
             redacted_blobs: BTreeSet::new(),
             branches,
             calibrator: TokenCalibrator::new(),
             token_index: TokenIndex::new(),
+            last_pages: std::sync::Mutex::default(),
             segmenter: DefaultLogicalSegmenter,
             aligner: SpanAligner::default(),
             consecutive_ml_failures: 0,
@@ -969,6 +1077,8 @@ impl SessionKernel {
     fn hot_blob_ids(&self) -> BTreeSet<BlobId> {
         let mut hot = BTreeSet::new();
         for b in self.branches.values() {
+            hot.extend(b.notes.blobs());
+            hot.extend(b.history.blobs());
             for piece in b.l0.iter() {
                 for span in piece.all_source_spans() {
                     hot.insert(span.blob_id);
@@ -986,9 +1096,20 @@ impl SessionKernel {
         hot
     }
 
+    /// Payloads required for current turns, pins and in-flight work after replay.
+    pub fn missing_hot_blobs(&self) -> Vec<BlobId> {
+        self.hot_blob_ids()
+            .into_iter()
+            .filter(|id| {
+                !self.redacted_blobs.contains(id)
+                    && self.blobs.get(id).is_some_and(|b| b.payload_evicted)
+            })
+            .collect()
+    }
+
     /// Evicts cold blob payloads & atom vectors from memory once persisted externally in `BlobStore`,
     /// keeping metadata (`id`, `kind`, `sensitivity`, `authority`, `original_byte_len`) and hot `L0` blobs.
-    pub fn evict_cold_blob_payloads(&mut self, _branch_id: BranchId) -> usize {
+    pub fn evict_cold_blob_payloads(&mut self) -> usize {
         let hot = self.hot_blob_ids();
         let mut evicted = 0usize;
         for (blob_id, blob) in &mut self.blobs {
@@ -1039,21 +1160,27 @@ impl SessionKernel {
         bytes: Vec<u8>,
         estimator: &dyn TokenEstimator,
     ) -> Result<(), KernelError> {
-        let (kind, page_limit) = {
-            let blob = self
-                .blobs
-                .get(&blob_id)
-                .ok_or_else(|| KernelError::UnknownBlob(format!("{blob_id}")))?;
-            (blob.kind.clone(), self.config.budget.page_token_limit)
-        };
-        let atoms = self
-            .segmenter
-            .segment(blob_id, &kind, &bytes, page_limit, estimator);
         let blob = self
             .blobs
             .get_mut(&blob_id)
-            .ok_or_else(|| KernelError::UnknownBlob(format!("{blob_id}")))?;
-        blob.original_byte_len = bytes.len();
+            .ok_or_else(|| KernelError::UnknownBlob(blob_id.to_string()))?;
+        if self.redacted_blobs.contains(&blob_id) {
+            return Err(KernelError::UnknownBlob(blob_id.to_string()));
+        }
+        if bytes.len() != blob.original_byte_len
+            || hash_blob(&self.config.tenant, &blob.kind.to_canonical_bytes(), &bytes) != blob_id
+        {
+            return Err(KernelError::LineageViolation(
+                "payload does not match blob id".into(),
+            ));
+        }
+        let atoms = self.segmenter.segment(
+            blob_id,
+            &blob.kind,
+            &bytes,
+            self.config.budget.page_token_limit,
+            estimator,
+        );
         blob.bytes = bytes;
         blob.atoms = atoms;
         blob.payload_evicted = false;
@@ -1066,15 +1193,16 @@ impl SessionKernel {
     }
 
     /// Exports a portable JSON-serializable `KernelSnapshot`.
+    /// This contains sensitive plaintext, including the tenant key and edit journal.
     /// When `strip_cold_payloads` is true, cold blob byte buffers/atoms are omitted from the snapshot
     /// (`payload_evicted = true`) because they live encrypted in `BlobStore`.
     pub fn to_snapshot(&self, strip_cold_payloads: bool) -> KernelSnapshot {
-        let hot = self.hot_blob_ids();
+        let hot = strip_cold_payloads.then(|| self.hot_blob_ids());
         let blobs = self
             .blobs
             .values()
             .map(|b| {
-                if strip_cold_payloads && !hot.contains(&b.id) && !b.payload_evicted {
+                if !b.payload_evicted && hot.as_ref().is_some_and(|ids| !ids.contains(&b.id)) {
                     StoredBlob {
                         id: b.id,
                         kind: b.kind.clone(),
@@ -1083,7 +1211,7 @@ impl SessionKernel {
                         authority: b.authority,
                         ingested_turn: b.ingested_turn,
                         atoms: Vec::new(),
-                        original_byte_len: b.original_byte_len.max(b.bytes.len()),
+                        original_byte_len: b.original_byte_len,
                         payload_evicted: true,
                         preview: b.preview.clone(),
                     }
@@ -1099,10 +1227,11 @@ impl SessionKernel {
             .map(|b| {
                 let (active_constraints, constraint_history, constraint_next_id) =
                     b.constraints.to_snapshot();
-                let (handle_entries, handle_next_seq) = b.handles.to_snapshot();
                 BranchSnapshot {
+                    history: b.history.snapshot(),
+                    notes: b.notes.clone(),
+                    work: b.work.clone(),
                     id: b.id,
-                    branch_prefix: b.branch_prefix,
                     l3_pieces: b.l3.to_vec(),
                     l2_pieces: b.l2.to_vec(),
                     l1_pieces: b.l1.to_vec(),
@@ -1112,15 +1241,14 @@ impl SessionKernel {
                     constraint_next_id,
                     causal_edges: b.overlay.edges.clone(),
                     clock: b.clock.0.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-                    handle_entries,
-                    handle_next_seq,
+                    handle_entries: b.handles.iter().map(|(_, entry)| entry.clone()).collect(),
                     latest_resource_snapshot: b
                         .latest_resource_snapshot
                         .iter()
                         .map(|(k, v)| (k.clone(), *v))
                         .collect(),
                     active_tail: b.active_tail.clone(),
-                    ingested_order: b.ingested_order.clone(),
+                    commit_root: b.workspace.root,
                     turn_seq: b.turn_seq,
                     in_flight_compaction: b.in_flight_compaction.clone(),
                 }
@@ -1128,7 +1256,8 @@ impl SessionKernel {
             .collect();
 
         KernelSnapshot {
-            wire_version: WIRE_VERSION_V1,
+            snapshot_version: SNAPSHOT_VERSION,
+            journal: self.journal.snapshot(),
             config: self.config.clone(),
             blobs,
             redacted_blobs: self.redacted_blobs.clone(),
@@ -1143,21 +1272,33 @@ impl SessionKernel {
 
     /// Restores a `SessionKernel` deterministically from a validated `KernelSnapshot`.
     pub fn from_snapshot(snap: KernelSnapshot) -> Result<Self, KernelError> {
-        if snap.wire_version != WIRE_VERSION_V1 {
+        if snap.snapshot_version != SNAPSHOT_VERSION {
             return Err(KernelError::WireDecodeError(format!(
-                "unsupported snapshot wire_version {}",
-                snap.wire_version
+                "unsupported snapshot version {}",
+                snap.snapshot_version
             )));
         }
         snap.config.validate()?;
         let tenant = snap.config.tenant.clone();
-        let blobs: BTreeMap<BlobId, StoredBlob> =
-            snap.blobs.into_iter().map(|b| (b.id, b)).collect();
+        let mut blobs = BTreeMap::new();
+        for blob in snap.blobs {
+            if (!blob.payload_evicted && blob.bytes.len() != blob.original_byte_len)
+                || (blob.payload_evicted && (!blob.bytes.is_empty() || !blob.atoms.is_empty()))
+                || blobs.insert(blob.id, blob).is_some()
+            {
+                return Err(KernelError::WireDecodeError(
+                    "invalid or duplicate snapshot blob".into(),
+                ));
+            }
+        }
         let mut branches = BTreeMap::new();
         for bs in snap.branches {
-            let state = BranchState {
+            let mut state = BranchState {
+                history: history::History::default(),
+                notes: bs.notes,
+                note_terms: BTreeMap::new(),
+                work: bs.work,
                 id: bs.id,
-                branch_prefix: bs.branch_prefix,
                 l3: SumTree::from_pieces(tenant.clone(), bs.l3_pieces),
                 l2: SumTree::from_pieces(tenant.clone(), bs.l2_pieces),
                 l1: SumTree::from_pieces(tenant.clone(), bs.l1_pieces),
@@ -1169,25 +1310,56 @@ impl SessionKernel {
                 ),
                 overlay: CausalOverlay::from_edges(bs.causal_edges),
                 clock: StateClock(bs.clock.into_iter().collect()),
-                handles: HandleTable::from_snapshot(bs.handle_entries, bs.handle_next_seq),
+                handles: HandleTable::from_snapshot(bs.handle_entries)?,
                 latest_resource_snapshot: bs.latest_resource_snapshot.into_iter().collect(),
                 active_tail: bs.active_tail,
-                ingested_order: bs.ingested_order,
+                ingested_order: Vec::new(),
+                workspace: Workspace::restoring(bs.commit_root),
                 in_flight_compaction: bs.in_flight_compaction,
                 turn_seq: bs.turn_seq,
             };
-            branches.insert(state.id, state);
+            if state.id.0 >= snap.next_branch_id
+                || state.handles.iter().any(|(id, entry)| {
+                    id.branch.0 >= snap.next_branch_id
+                        || entry
+                            .sources
+                            .iter()
+                            .any(|src| !blobs.contains_key(&src.blob_id))
+                })
+            {
+                return Err(KernelError::WireDecodeError(
+                    "invalid snapshot branch sequence or handle source".into(),
+                ));
+            }
+            state.validate_work(&blobs)?;
+            state.restore_history(bs.history, &blobs, &snap.redacted_blobs, &snap.config)?;
+            state.validate_notes(&blobs, &snap.redacted_blobs, &tenant)?;
+            if branches.insert(state.id, state).is_some() {
+                return Err(KernelError::WireDecodeError(
+                    "duplicate snapshot branch".into(),
+                ));
+            }
         }
-        branches
-            .entry(BranchId::MAIN)
-            .or_insert_with(|| BranchState::new(BranchId::MAIN, tenant));
+        if !branches.contains_key(&BranchId::MAIN) {
+            return Err(KernelError::WireDecodeError("missing main branch".into()));
+        }
+        let journal = Journal::restore(
+            snap.journal,
+            &snap.config,
+            snap.next_branch_id,
+            &mut branches,
+            &blobs,
+            &snap.redacted_blobs,
+        )?;
         Ok(Self {
+            journal,
             config: snap.config,
             blobs,
             redacted_blobs: snap.redacted_blobs,
             branches,
             calibrator: snap.calibrator,
             token_index: TokenIndex::new(),
+            last_pages: std::sync::Mutex::default(),
             segmenter: DefaultLogicalSegmenter,
             aligner: SpanAligner::default(),
             consecutive_ml_failures: snap.consecutive_ml_failures,
@@ -1203,29 +1375,101 @@ impl SessionKernel {
         branch_id: BranchId,
         estimator: &dyn TokenEstimator,
     ) -> Result<AssembledPrompt, KernelError> {
-        let b = self.branch(branch_id)?;
-        LsmPromptAssembler::assemble(
-            &self.config.tenant,
-            &self.config.session_tag,
-            &b.constraints,
-            &b.l3,
-            &b.l2,
-            &b.l1,
-            &b.l0,
-            &b.active_tail,
-            &b.overlay,
-            &self.redacted_blobs,
-            self.config.tool_schema_hash,
+        self.compile(
+            branch_id,
             &self.config.budget,
             estimator,
-            &self.calibrator,
+            ViewOptions::default(),
         )
+    }
+
+    /// Render a task-focused view without rolling, recalibrating or changing the
+    /// session budget. The host may narrow the available text budget per request.
+    pub fn compile(
+        &self,
+        branch_id: BranchId,
+        budget: &TokenBudget,
+        estimator: &dyn TokenEstimator,
+        options: ViewOptions<'_>,
+    ) -> Result<AssembledPrompt, KernelError> {
+        self.compile_inner(branch_id, budget, estimator, options, None)
+    }
+
+    /// Compile normally, then spend spare space on one already selected
+    /// historical assistant quote. If cold, return the ordinary view and a
+    /// single blob request. Retry once with the requested bytes. Selection
+    /// and eligibility are recomputed, and the bytes never enter the kernel.
+    pub fn compile_with_recall(
+        &self,
+        branch: BranchId,
+        budget: &TokenBudget,
+        estimator: &dyn TokenEstimator,
+        options: ViewOptions<'_>,
+        fetched: Option<(BlobId, &[u8])>,
+    ) -> Result<(AssembledPrompt, Option<BlobId>), KernelError> {
+        let mut read = RecallRead {
+            fetched,
+            request: None,
+        };
+        let prompt = self.compile_inner(branch, budget, estimator, options, Some(&mut read))?;
+        Ok((prompt, read.request))
+    }
+
+    fn compile_inner(
+        &self,
+        branch_id: BranchId,
+        budget: &TokenBudget,
+        estimator: &dyn TokenEstimator,
+        options: ViewOptions<'_>,
+        read: Option<&mut RecallRead<'_>>,
+    ) -> Result<AssembledPrompt, KernelError> {
+        if budget.max_tokens == 0
+            || budget.max_tokens > MAX_CONFIG_TOKENS
+            || budget.safety_margin_bps > 10_000
+        {
+            return Err(KernelError::InvalidConfig("invalid view budget".into()));
+        }
+        if budget.effective_limit(&self.calibrator)
+            > self.config.budget.effective_limit(&self.calibrator)
+        {
+            return Err(KernelError::InvalidConfig(
+                "view exceeds configured prompt budget".into(),
+            ));
+        }
+        let b = self.branch(branch_id)?;
+        let plan = self.projection(b, options)?;
+        Ok(self.render_view(b, &plan, budget, estimator, read)?.prompt)
+    }
+
+    /// Render the configured view and, when useful, a smaller alternative from
+    /// the very same projection. Reject reductions that lose selected evidence.
+    pub fn provider_views(
+        &self,
+        branch_id: BranchId,
+        estimator: &dyn TokenEstimator,
+        options: ViewOptions<'_>,
+        compact_tokens: Option<u64>,
+    ) -> Result<(AssembledPrompt, Option<AssembledPrompt>), KernelError> {
+        let b = self.branch(branch_id)?;
+        let plan = self.projection(b, options)?;
+        let full = self.render_view(b, &plan, &self.config.budget, estimator, None)?;
+        let compact = compact_tokens
+            .filter(|&n| n > 0 && n < full.prompt.total_guard_tokens)
+            .and_then(|n| {
+                let budget = TokenBudget::new(n).with_safety_margin(0, 0);
+                self.render_view(b, &plan, &budget, estimator, None).ok()
+            })
+            .filter(|small| small.preserves(&full))
+            .map(|view| view.prompt);
+        Ok((full.prompt, compact))
     }
 
     /// Reconstructs the exact raw ingested byte stream in order while proving Merkle reachability (`I1`).
     pub fn reconstruct_raw(&self, branch_id: BranchId) -> Result<Vec<u8>, KernelError> {
         let b = self.branch(branch_id)?;
-        let mut reachable_blobs = BTreeSet::new();
+        // Merged pins are historical evidence only. Their commitment is
+        // in the journal, without granting them authority on the target.
+        let mut reachable_blobs = self.journal.historical_pins(b);
         for c in b.constraints.active_constraints() {
             reachable_blobs.insert(c.span.blob_id);
         }
@@ -1288,9 +1532,7 @@ impl SessionKernel {
 
     /// Starts queueing every state-changing event for [`SessionKernel::drain_event_log`].
     ///
-    /// A host persists the drained events as an append-only log; replaying them through `step`, in
-    /// order, on top of the snapshot they follow rebuilds the same state. Events that failed are
-    /// queued too, because a failed step can still have changed state before it errored.
+    /// Persist drained events in order alongside the snapshot they follow.
     pub fn enable_event_log(&mut self) {
         self.event_log.get_or_insert_with(Vec::new);
     }
@@ -1303,16 +1545,16 @@ impl SessionKernel {
             .unwrap_or_default()
     }
 
-    /// Replays logged events onto this kernel. Per-event errors are ignored: the original run saw
-    /// the same errors and the same partial effects.
+    /// Stop on the first rejected event. Discard the partially replayed kernel on error.
     pub fn replay_events(
         &mut self,
         events: impl IntoIterator<Item = KernelEvent>,
         estimator: &dyn TokenEstimator,
-    ) {
+    ) -> Result<(), KernelError> {
         for ev in events {
-            let _ = self.step(ev, estimator);
+            self.step(ev, estimator)?;
         }
+        Ok(())
     }
 
     fn log_event(&mut self, make: impl FnOnce() -> KernelEvent) {
@@ -1329,6 +1571,28 @@ impl SessionKernel {
         estimator: &dyn TokenEstimator,
     ) -> Result<KernelOutput, KernelError> {
         match event {
+            KernelEvent::CommitEdits(batch) => {
+                self.commit_edits(batch).map(|_| KernelOutput::empty())
+            }
+            KernelEvent::FlagCorrections {
+                branch_id,
+                ticket,
+                flagged,
+            } => self
+                .flag_corrections(branch_id, ticket, flagged)
+                .map(|_| KernelOutput::empty()),
+            KernelEvent::RecoverNote(repair) => {
+                self.recover_note(repair).map(|_| KernelOutput::empty())
+            }
+            KernelEvent::Curate { branch_id, update } => self
+                .curate(branch_id, update, estimator)
+                .map(|_| KernelOutput::empty()),
+            KernelEvent::RecordWork { branch_id, update } => self
+                .record_work(branch_id, update)
+                .map(|_| KernelOutput::empty()),
+            KernelEvent::IngestVerification { turn, check } => self
+                .ingest_verification(*turn, check, estimator)
+                .map(EventReport::into_output),
             KernelEvent::IngestTurn {
                 branch_id,
                 role,
@@ -1462,6 +1726,8 @@ impl SessionKernel {
         turn: TurnInput,
         estimator: &dyn TokenEstimator,
     ) -> Result<EventReport, KernelError> {
+        self.branch(turn.branch_id)?;
+        self.journal.ensure_capacity()?;
         self.log_event(|| KernelEvent::IngestTurn {
             branch_id: turn.branch_id,
             role: turn.role,
@@ -1472,28 +1738,55 @@ impl SessionKernel {
             entities: turn.entities.clone(),
             timestamp_ns: turn.timestamp_ns,
         });
-        let TurnInput {
-            branch_id,
-            role,
-            authority,
-            sensitivity,
-            kind,
-            bytes,
-            entities,
-            timestamp_ns,
-        } = turn;
-        self.handle_ingest(
-            branch_id,
-            role,
-            authority,
-            sensitivity,
-            kind,
-            bytes,
-            entities,
-            timestamp_ns,
-            estimator,
-        )
-        .map(EventReport::from)
+        self.handle_ingest(turn, None, estimator)
+            .map(EventReport::from)
+    }
+
+    /// Preflight the role and adapter before indexing a manual tool reply.
+    pub fn validate_verification_source(&self, turn: &TurnInput) -> Result<(), KernelError> {
+        if turn.role != TurnRole::Tool
+            || turn.authority != AuthorityTier::ToolOutput
+            || work::Signal::parse(
+                turn.role,
+                turn.authority,
+                &turn.kind,
+                &turn.bytes,
+                self.config.auto_work,
+            )
+            .is_some()
+        {
+            return Err(KernelError::InvalidConfig(
+                "expected a host tool result without an automatic action".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Archive a tool reply and bind its verdict before evaluating roll watermarks.
+    /// Check EventReport::stale_verification before relying on the new result.
+    pub fn ingest_verification(
+        &mut self,
+        turn: TurnInput,
+        check: Verification,
+        estimator: &dyn TokenEstimator,
+    ) -> Result<EventReport, KernelError> {
+        self.branch(turn.branch_id)?;
+        WorkUpdate::validate(
+            &check.key,
+            &WorkKind::Verification {
+                revision: check.revision,
+                passed: check.passed,
+            },
+            check.depends_on.len(),
+        )?;
+        self.validate_verification_source(&turn)?;
+        self.journal.ensure_capacity()?;
+        self.log_event(|| KernelEvent::IngestVerification {
+            turn: Box::new(turn.clone()),
+            check: check.clone(),
+        });
+        self.handle_ingest(turn, Some(check), estimator)
+            .map(EventReport::from)
     }
 
     /// Bumps the state clock for an entity seen on a branch.
@@ -1502,6 +1795,7 @@ impl SessionKernel {
         branch_id: BranchId,
         entity: EntityId,
     ) -> Result<(), KernelError> {
+        self.branch(branch_id)?;
         self.log_event(|| KernelEvent::ObserveEntity {
             branch_id,
             entity: entity.clone(),
@@ -1510,6 +1804,8 @@ impl SessionKernel {
             .branches
             .get_mut(&branch_id)
             .ok_or_else(|| KernelError::UnknownBranch(format!("{branch_id:?}")))?;
+        b.work.invalidate_latest();
+        b.work.advance_revision();
         b.clock.bump(entity);
         Ok(())
     }
@@ -1520,6 +1816,29 @@ impl SessionKernel {
         constraint: ConstraintInput,
         estimator: &dyn TokenEstimator,
     ) -> Result<EventReport, KernelError> {
+        // Reject invalid supersessions before advancing the sequence, recording
+        // a blob or appending an event that would fail on every subsequent replay.
+        let branch = self.branch(constraint.branch_id)?;
+        if !constraint.authority.is_high_integrity() {
+            return Err(KernelError::AuthorityViolation(
+                "only user or system can pin".into(),
+            ));
+        }
+        if let Some(id) = constraint.supersede_id {
+            let current = branch
+                .constraints
+                .active_constraints()
+                .find(|c| c.constraint_id == id)
+                .ok_or_else(|| {
+                    KernelError::UnknownBlob(format!("unknown active constraint {id:?}"))
+                })?;
+            if constraint.authority < current.authority {
+                return Err(KernelError::AuthorityViolation(
+                    "cannot supersede higher authority".into(),
+                ));
+            }
+        }
+        self.journal.ensure_capacity()?;
         self.log_event(|| KernelEvent::PinConstraint {
             branch_id: constraint.branch_id,
             authority: constraint.authority,
@@ -1556,16 +1875,16 @@ impl SessionKernel {
         authority: AuthorityTier,
         target_id: ConstraintId,
     ) -> Result<(), KernelError> {
-        self.log_event(|| KernelEvent::UntrustedConstraintAttempt {
-            branch_id,
-            authority,
-            target_id,
-        });
         let b = self
             .branches
             .get_mut(&branch_id)
             .ok_or_else(|| KernelError::UnknownBranch(format!("{branch_id:?}")))?;
         b.constraints.remove_by_authority(target_id, authority)?;
+        self.log_event(|| KernelEvent::UntrustedConstraintAttempt {
+            branch_id,
+            authority,
+            target_id,
+        });
         Ok(())
     }
 
@@ -1592,6 +1911,7 @@ impl SessionKernel {
         syndrome: Result<EccSyndrome, CompactionFailure>,
         estimator: &dyn TokenEstimator,
     ) -> Result<EventReport, KernelError> {
+        self.branch(branch_id)?;
         self.log_event(|| KernelEvent::CompleteEcc {
             branch_id,
             candidate_piece_id,
@@ -1615,17 +1935,20 @@ impl SessionKernel {
             .ok_or_else(|| KernelError::InvariantViolation("recall produced no page".into()))
     }
 
-    /// Forks a branch and returns the new branch's id. With `None` the kernel allocates the id.
+    /// Allocate a fresh branch. Explicit IDs must increase to keep handles
+    /// unique even after a branch is merged and subsequently dropped.
     pub fn fork_branch(
         &mut self,
         source_branch: BranchId,
         new_branch_id: Option<BranchId>,
     ) -> Result<BranchId, KernelError> {
+        self.journal.ensure_capacity()?;
+        let id = self.handle_fork_branch(source_branch, new_branch_id)?;
         self.log_event(|| KernelEvent::ForkBranch {
             source_branch,
             new_branch_id,
         });
-        self.handle_fork_branch(source_branch, new_branch_id)
+        Ok(id)
     }
 
     /// Merges one branch into another.
@@ -1634,12 +1957,27 @@ impl SessionKernel {
         source_branch: BranchId,
         target_branch: BranchId,
     ) -> Result<EventReport, KernelError> {
+        self.journal.ensure_capacity()?;
+        let source = self.branch(source_branch)?;
+        let target = self.branch(target_branch)?;
+        if source_branch == target_branch {
+            return Err(KernelError::InvalidConfig(
+                "cannot merge a branch into itself".into(),
+            ));
+        }
+        if !source.workspace.matches(&target.workspace) {
+            return Err(KernelError::InvalidConfig(
+                "different workspaces require an explicit merge receipt".into(),
+            ));
+        }
+        let source = source.commit_head();
+        let output = self.merge_context(source_branch, target_branch)?;
+        self.append_commit(target_branch, CommitKind::Merge { source });
         self.log_event(|| KernelEvent::MergeBranch {
             source_branch,
             target_branch,
         });
-        self.handle_merge_branch(source_branch, target_branch)
-            .map(EventReport::from)
+        Ok(output.into())
     }
 
     /// Deletes a branch and lets go of the blobs only it referenced.
@@ -1650,8 +1988,9 @@ impl SessionKernel {
     /// not point back at its parent. Blobs that any surviving branch still references stay;
     /// redaction marks are kept. The event is logged, so replay reproduces the drop.
     pub fn drop_branch(&mut self, branch_id: BranchId) -> Result<DroppedBranch, KernelError> {
+        let dropped = self.handle_drop_branch(branch_id)?;
         self.log_event(|| KernelEvent::DropBranch { branch_id });
-        self.handle_drop_branch(branch_id)
+        Ok(dropped)
     }
 
     /// Crypto-shreds a blob's bytes from kernel memory and marks it redacted.
@@ -1683,6 +2022,7 @@ impl SessionKernel {
         branch_id: BranchId,
         text: String,
     ) -> Result<(), KernelError> {
+        self.branch(branch_id)?;
         self.log_event(|| KernelEvent::AttachEphemeralTail {
             branch_id,
             text: text.clone(),
@@ -1705,6 +2045,7 @@ impl SessionKernel {
         branch_id: BranchId,
         estimator: &dyn TokenEstimator,
     ) -> Result<usize, KernelError> {
+        self.branch(branch_id)?;
         self.log_event(|| KernelEvent::MaskStaleToolOutputs { branch_id });
         self.mask_stale_l0_tool_outputs(branch_id, estimator)
     }
@@ -1717,6 +2058,7 @@ impl SessionKernel {
         overflow: OverflowObservation,
         estimator: &dyn TokenEstimator,
     ) -> Result<EventReport, KernelError> {
+        self.branch(branch_id)?;
         self.log_event(|| KernelEvent::RecoverContextOverflow {
             branch_id,
             estimated_tokens: overflow.estimated_tokens,
@@ -1735,23 +2077,30 @@ impl SessionKernel {
         .map(EventReport::from)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_ingest(
         &mut self,
-        branch_id: BranchId,
-        role: TurnRole,
-        authority: AuthorityTier,
-        sensitivity: SensitivityTier,
-        mut kind: BlobKind,
-        bytes: Vec<u8>,
-        mut entities: SmallVec<[EntityId; 4]>,
-        timestamp_ns: u64,
+        turn: TurnInput,
+        check: Option<Verification>,
         estimator: &dyn TokenEstimator,
     ) -> Result<KernelOutput, KernelError> {
-        if !self.branches.contains_key(&branch_id) {
-            return Err(KernelError::UnknownBranch(format!("{branch_id:?}")));
-        }
-
+        let TurnInput {
+            branch_id,
+            role,
+            authority,
+            sensitivity,
+            mut kind,
+            bytes,
+            mut entities,
+            timestamp_ns,
+        } = turn;
+        // Classify before a binary payload can discard the original tool name.
+        let signal = check
+            .map(work::Signal::Test)
+            .or_else(|| work::Signal::parse(role, authority, &kind, &bytes, self.config.auto_work));
+        let verification = matches!(
+            signal,
+            Some(work::Signal::Test(_) | work::Signal::InvalidTest)
+        );
         // Guardrail: auto-tag non-UTF-8 payloads as Binary.
         if !matches!(kind, BlobKind::Binary { .. } | BlobKind::Redacted { .. })
             && std::str::from_utf8(&bytes).is_err()
@@ -1764,7 +2113,10 @@ impl SessionKernel {
         }
 
         let caller_supplied_entities = !entities.is_empty();
-        if !caller_supplied_entities {
+        if verification {
+            // Log paths are observations, never edits to those files.
+            entities.clear();
+        } else if !caller_supplied_entities {
             if let Ok(text_utf8) = std::str::from_utf8(&bytes) {
                 entities = extract_deterministic_entities(text_utf8, &kind);
             }
@@ -1809,7 +2161,8 @@ impl SessionKernel {
             .map(|a| a.span.line_range.end)
             .unwrap_or(2)
             .max(1);
-        let full_span = SourceSpan::new(blob_id, 0..(byte_len as u64), 1..line_count, None)?;
+        let mut full_span = SourceSpan::new(blob_id, 0..(byte_len as u64), 1..line_count, None)?;
+        full_span.verification = verification;
 
         let mut output = KernelOutput::empty();
         output.audit_events.push(AuditEvent::TurnIngested {
@@ -1818,11 +2171,15 @@ impl SessionKernel {
             blob_id,
         });
 
-        // Record ingested order for lossless I1 reconstruction.
-        {
-            let b = self.branches.get_mut(&branch_id).expect("checked");
-            b.ingested_order.push(blob_id);
-        }
+        self.append_commit(
+            branch_id,
+            CommitKind::Turn {
+                blob: blob_id,
+                role,
+                authority,
+                sensitivity,
+            },
+        );
 
         // System-authority system instructions go directly to High-Integrity Track (L-Pin).
         if role == TurnRole::System && authority == AuthorityTier::System {
@@ -1860,9 +2217,20 @@ impl SessionKernel {
             && let Ok(text_utf8) = std::str::from_utf8(&bytes)
         {
             let b = self.branches.get(&branch_id).expect("checked");
-            let isolated_input = b
+            let mut isolated_input = b
                 .constraints
                 .isolated_superseding_input(text_utf8, authority)?;
+            if !self.redacted_blobs.is_empty() {
+                let visible: BTreeSet<_> = b
+                    .constraints
+                    .active_constraints()
+                    .filter(|c| !self.redacted_blobs.contains(&c.span.blob_id))
+                    .map(|c| c.constraint_id)
+                    .collect();
+                isolated_input
+                    .active_constraints
+                    .retain(|(id, _, _)| visible.contains(id));
+            }
             output.effects.push(Effect::RunConstraintClassifier {
                 branch_id,
                 turn_seq,
@@ -1880,12 +2248,11 @@ impl SessionKernel {
         )
         .unwrap_or(u32::MAX);
 
-        let branch_prefix = self.branches[&branch_id].branch_prefix;
         let handle = {
             let b = self.branches.get_mut(&branch_id).expect("checked");
             b.handles.mint(
-                branch_prefix,
-                smallvec::smallvec![full_span.clone()],
+                branch_id,
+                smallvec::SmallVec::from([full_span.clone()]),
                 kind.clone(),
                 raw_tokens,
                 sensitivity,
@@ -1905,33 +2272,52 @@ impl SessionKernel {
             )
         } else {
             let text_utf8 = std::str::from_utf8(&bytes).unwrap_or("[binary]");
-            if let BlobKind::CodeSnapshot { ref uri, .. } = kind {
-                let b = self.branches.get(&branch_id).expect("checked");
-                if let Some((prev_pid, prev_bid, prev_handle)) = b.latest_resource_snapshot.get(uri)
-                {
-                    prev_superseded = Some((*prev_pid, EntityId::Resource(uri.clone())));
-                    let prev_bytes = self
-                        .blobs
-                        .get(prev_bid)
-                        .map(|sb| String::from_utf8_lossy(&sb.bytes).into_owned())
-                        .unwrap_or_default();
-                    let diff_summary = compact_forward_line_diff(&prev_bytes, text_utf8);
-                    let rendered =
-                        handle.format_rendered(raw_tokens, page_limit, kind.short_glyph());
-                    format!(
-                        "[Updated snapshot {uri} (forward diff vs {prev_handle}) {rendered}]\n{diff_summary}"
-                    )
-                } else if estimator.estimate(text_utf8).estimated
-                    > u64::from(self.config.externalize_above_tokens)
-                {
-                    externalize_stub(text_utf8, &atoms, handle, raw_tokens, page_limit, &kind)
+            let previous = if let BlobKind::CodeSnapshot { ref uri, .. } = kind {
+                self.branches[&branch_id]
+                    .latest_resource_snapshot
+                    .get(uri)
+                    .map(|(pid, bid, h)| {
+                        prev_superseded = Some((*pid, EntityId::Resource(uri.clone())));
+                        (uri, bid, h)
+                    })
+            } else {
+                None
+            };
+            let rendered = handle.format_rendered(raw_tokens, page_limit, kind.short_glyph());
+            if let Some((uri, bid, prev_handle)) = previous
+                && let Some(prev) = self.blobs.get(bid)
+                && prev.sensitivity <= sensitivity
+                && !self.redacted_blobs.contains(bid)
+            {
+                let summary = if *bid == blob_id {
+                    "(unchanged)".to_owned()
+                } else if prev.payload_evicted {
+                    "(previous snapshot archived; compare handles for changes)".to_owned()
                 } else {
-                    text_utf8.to_owned()
-                }
+                    let old = std::str::from_utf8(&prev.bytes).unwrap_or_default();
+                    match crate::diff::unified_line_diff(old, text_utf8, 16) {
+                        crate::diff::UnifiedDiffResult::Unchanged => "(unchanged)".to_owned(),
+                        crate::diff::UnifiedDiffResult::Changed { diff_text, .. } => {
+                            fit_text_to_tokens(
+                                &diff_text,
+                                u64::from(page_limit.min(384)),
+                                estimator,
+                                &self.calibrator,
+                            )
+                        }
+                    }
+                };
+                format!(
+                    "[Updated snapshot {} (forward diff vs {prev_handle}) {rendered}]\n{summary}",
+                    crate::clip_chars(uri, 160)
+                )
             } else if estimator.estimate(text_utf8).estimated
                 > u64::from(self.config.externalize_above_tokens)
             {
-                externalize_stub(text_utf8, &atoms, handle, raw_tokens, page_limit, &kind)
+                let mut evidence = crate::evidence::Evidence::default();
+                evidence.push(text_utf8, None, false);
+                let preview = evidence.render(u64::from(page_limit.min(192)), estimator);
+                format!("[Externalized large output {rendered}]\n{preview}")
             } else {
                 text_utf8.to_owned()
             }
@@ -1950,6 +2336,11 @@ impl SessionKernel {
             entities.clone(),
             prompt_text,
         );
+        self.branches
+            .get_mut(&branch_id)
+            .expect("checked")
+            .work
+            .observe(handle, role, authority, &kind, &preview_str);
         let new_pid = piece.id;
         self.record_blob(
             blob_id,
@@ -1980,6 +2371,28 @@ impl SessionKernel {
                 });
             }
 
+            if !verification
+                && self.config.index_history
+                && !self.redacted_blobs.contains(&blob_id)
+                && self.blobs[&blob_id]
+                    .sensitivity
+                    .can_egress_to(self.config.compactor_stage_max_sensitivity)
+                && entities.len() <= 32
+            {
+                b.index_turn(handle, role, authority, &entities, &self.blobs[&blob_id]);
+            }
+
+            if let Some(signal) = signal {
+                if matches!(signal, work::Signal::Test(_)) && self.redacted_blobs.contains(&blob_id)
+                {
+                    output.audit_events.push(AuditEvent::StaleVerification {
+                        branch_id,
+                        source: handle,
+                    });
+                } else {
+                    b.apply_signal(signal, handle, blob_id, &mut output.audit_events);
+                }
+            }
             if let Some((old_pid, ent)) = prev_superseded {
                 b.overlay.record_edge(CausalEdge::Supersedes {
                     old: old_pid,
@@ -2074,12 +2487,6 @@ impl SessionKernel {
         timestamp_ns: u64,
         estimator: &dyn TokenEstimator,
     ) -> Result<KernelOutput, KernelError> {
-        if !authority.is_high_integrity() {
-            return Err(KernelError::AuthorityViolation(format!(
-                "{authority:?} cannot pin rules into L-Pin"
-            )));
-        }
-
         let bytes = text.as_bytes().to_vec();
         let kind = BlobKind::TurnText;
         let blob_id = hash_blob(&self.config.tenant, &kind.to_canonical_bytes(), &bytes);
@@ -2089,9 +2496,16 @@ impl SessionKernel {
                 .get_mut(&branch_id)
                 .ok_or_else(|| KernelError::UnknownBranch(format!("{branch_id:?}")))?;
             b.turn_seq = b.turn_seq.saturating_add(1);
-            b.ingested_order.push(blob_id);
             b.turn_seq
         };
+        self.append_commit(
+            branch_id,
+            CommitKind::Pin {
+                blob: blob_id,
+                authority,
+                sensitivity,
+            },
+        );
 
         let atoms = self.segmenter.segment(
             blob_id,
@@ -2100,21 +2514,18 @@ impl SessionKernel {
             self.config.budget.page_token_limit,
             estimator,
         );
-        let preview_str: String = String::from_utf8_lossy(&bytes).chars().take(160).collect();
-        self.blobs.entry(blob_id).or_insert_with(|| StoredBlob {
-            id: blob_id,
+        let span = SourceSpan::new(blob_id, 0..(bytes.len() as u64), 1..2, None)?;
+        let preview = utf8_preview(&bytes, 160);
+        self.record_blob(
+            blob_id,
             kind,
-            bytes: bytes.clone(),
+            bytes,
+            atoms,
+            preview,
             sensitivity,
             authority,
-            ingested_turn: turn_seq,
-            atoms,
-            original_byte_len: bytes.len(),
-            payload_evicted: false,
-            preview: preview_str,
-        });
-
-        let span = SourceSpan::new(blob_id, 0..(bytes.len() as u64), 1..2, None)?;
+            turn_seq,
+        );
         let b = self.branches.get_mut(&branch_id).expect("checked");
         let cid = b.constraints.alloc_id();
         let piece = ConstraintPiece::new(
@@ -2150,23 +2561,85 @@ impl SessionKernel {
         let soft_cap = scale_bps(l0_budget, self.config.l0_soft_watermark_bps).max(16);
         let hard_cap = scale_bps(l0_budget, self.config.l0_hard_cap_bps).max(soft_cap);
 
-        let (l0_tokens, l0_len, has_in_flight) = {
+        let (l0_tokens, raw, l0_len, has_in_flight) = {
             let b = self.branches.get(&branch_id).expect("checked");
             let est = b.l0.total_tokens(estimator, &mut self.token_index);
             (
                 self.calibrator.calibrate(est.estimated),
+                est.estimated,
                 b.l0.len(),
                 b.in_flight_compaction.is_some(),
             )
         };
 
-        if l0_len == 0 {
+        // Never turn the current user request into an assistant summary.
+        if l0_len == 0
+            || l0_tokens < soft_cap
+            || (l0_len == 1
+                && matches!(self.branches[&branch_id].l0.get(0), Some(Piece::Verbatim(v)) if v.role == TurnRole::User))
+        {
             return Ok(());
         }
 
-        let drain_count = scale_bps(l0_len as u64, self.config.drain_fraction_bps)
-            .clamp(1, if l0_len > 1 { (l0_len - 1) as u64 } else { 1 })
-            as usize;
+        // Do not trade a cacheable, intact transcript for a summary that
+        // cannot improve coverage. Once history is tiered, use the usual
+        // watermarks to make space for older evidence and asynchronous work.
+        let b = &self.branches[&branch_id];
+        if self.config.defer_first_roll
+            && !has_in_flight
+            && b.l1.is_empty()
+            && b.l2.is_empty()
+            && b.l3.is_empty()
+            && l0_tokens <= eff_limit
+        {
+            let pins = b
+                .constraints
+                .active_constraints()
+                .filter(|c| !self.redacted_blobs.contains(&c.span.blob_id))
+                .fold(0u64, |sum, c| {
+                    sum.saturating_add(crate::assembler::guard_tokens(
+                        &c.text,
+                        estimator,
+                        &self.calibrator,
+                    ))
+                });
+            let guarded_tokens = if self.calibrator.is_calibrated()
+                && self.calibrator.multiplier_bps == 10_000
+            {
+                raw
+            } else {
+                let guarded = crate::assembler::GuardEstimator::new(estimator, &self.calibrator);
+                b.l0.total_tokens(&guarded, &mut self.token_index).estimated
+            };
+            if pins.saturating_add(guarded_tokens) <= eff_limit {
+                return Ok(());
+            }
+        }
+
+        // Drain by token mass. One large observation may account for nearly the
+        // entire working set. Keep the newest piece whenever an older one exists.
+        let target = scale_bps(raw, self.config.drain_fraction_bps).max(1);
+        let drain_count =
+            b.l0.prefix_covering_tokens(target, estimator, &mut self.token_index)
+                .clamp(1, l0_len.saturating_sub(1).max(1));
+
+        // Prefer a complete exchange at the start of the retained suffix. If a
+        // single long tool loop spans the cut, keep the token-based boundary.
+        let drain_count = (1..=drain_count).rev().take(4).find(|&idx| {
+            matches!(b.l0.get(idx), Some(Piece::Verbatim(v)) if v.role == TurnRole::User)
+        }).unwrap_or(drain_count);
+
+        // A check-only prefix has nothing for a summarizer to write. Preserve
+        // its lineage locally without starting or replacing a provider job.
+        if b.l0
+            .iter()
+            .take(drain_count)
+            .all(|p| matches!(p, Piece::Verbatim(v) if v.span.verification))
+        {
+            self.execute_tier0_l0_roll(branch_id, drain_count, false, estimator)?;
+            self.cascade_l1_l2_l3(branch_id, estimator)?;
+            return Ok(());
+        }
 
         if l0_tokens >= hard_cap {
             // Emergency synchronous Tier 0 roll guarantees Liveness (`I8`) & Token Bounds (`I5`).
@@ -2240,7 +2713,13 @@ impl SessionKernel {
 
             let job = self.build_compaction_job(branch_id, drain_count, estimator)?;
             if self.circuit_breaker_open {
-                let _ = self.execute_tier0_l0_roll(branch_id, drain_count, false, estimator)?;
+                let _ = self.execute_tier0_l0_roll_from_job(
+                    branch_id,
+                    &job,
+                    drain_count,
+                    false,
+                    estimator,
+                )?;
                 output
                     .audit_events
                     .push(AuditEvent::Tier0FallbackCompaction {
@@ -2261,7 +2740,13 @@ impl SessionKernel {
                     stage_limit: self.config.compactor_stage_max_sensitivity,
                     fallback: "Tier0Deterministic".into(),
                 });
-                let _ = self.execute_tier0_l0_roll(branch_id, drain_count, false, estimator)?;
+                let _ = self.execute_tier0_l0_roll_from_job(
+                    branch_id,
+                    &job,
+                    drain_count,
+                    false,
+                    estimator,
+                )?;
                 self.cascade_l1_l2_l3(branch_id, estimator)?;
                 return Ok(());
             }
@@ -2285,13 +2770,11 @@ impl SessionKernel {
         estimator: &dyn TokenEstimator,
     ) -> Result<CompactionJob, KernelError> {
         let b = self.branch(branch_id)?;
-        let pieces = b.l0.to_vec();
-        let slice = &pieces[..drain_count.min(pieces.len())];
-
-        let mut covered_piece_ids = Vec::with_capacity(slice.len());
+        let mut covered_piece_ids = Vec::with_capacity(drain_count.min(b.l0.len()));
         let mut tagged_atoms = Vec::new();
+        let mut verification_handles = Vec::new();
         let mut deps = VersionVector::new();
-        let mut entities: SmallVec<[EntityId; 4]> = SmallVec::new();
+        let mut entities: SmallVec<EntityId, 4> = SmallVec::new();
         let mut trust_mask = TrustMask::EMPTY;
         let mut max_sensitivity = SensitivityTier::Public;
         let mut turn_start = u64::MAX;
@@ -2300,8 +2783,12 @@ impl SessionKernel {
         let mut max_ts = 0u64;
         let mut next_tag = 1u32;
 
-        for piece in slice {
+        for piece in b.l0.iter().take(drain_count) {
             covered_piece_ids.push(piece.id());
+            let authority = piece
+                .trust_mask()
+                .lowest_tier()
+                .unwrap_or(AuthorityTier::UntrustedExternal);
             let tr = piece.turn_range();
             turn_start = turn_start.min(tr.start);
             turn_end = turn_end.max(tr.end);
@@ -2317,14 +2804,42 @@ impl SessionKernel {
                 deps.insert_max(e.clone(), b.clock.get(e));
             }
 
+            if let Piece::Verbatim(v) = piece
+                && v.span.verification
+            {
+                verification_handles.push(v.handle.ok_or_else(|| {
+                    KernelError::LineageViolation("verification missing handle".into())
+                })?);
+                continue;
+            }
             for span in piece.all_source_spans() {
                 if let Some(blob) = self.blobs.get(&span.blob_id) {
+                    if self.redacted_blobs.contains(&span.blob_id) {
+                        tagged_atoms.push(TaggedAtom {
+                            tag_index: next_tag,
+                            authority,
+                            raw_tokens: 1,
+                            atom: LogicalAtom {
+                                atom_id: crate::AtomId(1),
+                                span,
+                                text: "[REDACTED]".into(),
+                                label: None,
+                            },
+                            kind: blob.kind.clone(),
+                            entities: SmallVec::new(),
+                            deps: VersionVector::new(),
+                        });
+                        next_tag = next_tag.saturating_add(1);
+                        continue;
+                    }
+                    max_sensitivity = max_sensitivity.join(blob.sensitivity);
                     for atom in &blob.atoms {
                         let raw_tokens =
                             u32::try_from(estimator.estimate(&atom.text).estimated.max(1))
                                 .unwrap_or(u32::MAX);
                         tagged_atoms.push(TaggedAtom {
                             tag_index: next_tag,
+                            authority,
                             atom: atom.clone(),
                             raw_tokens,
                             kind: blob.kind.clone(),
@@ -2337,10 +2852,12 @@ impl SessionKernel {
             }
         }
 
+        let prior = self.job_evidence(b, &tagged_atoms, turn_start, max_sensitivity, estimator);
         let job_id = JobId(self.next_job_id);
         self.next_job_id = self.next_job_id.saturating_add(1);
 
         Ok(CompactionJob {
+            prior,
             job_id,
             branch_id,
             target_level: LsmLevel::L1,
@@ -2349,12 +2866,42 @@ impl SessionKernel {
             turn_range: turn_start..turn_end,
             timestamp_range: (min_ts, max_ts),
             tagged_atoms,
+            verification_handles,
             deps,
             entities,
             trust_mask,
             max_sensitivity,
             budget_tokens: self.config.budget.page_token_limit as u64,
         })
+    }
+
+    /// Attach immutable check handles as archive references. No substring
+    /// of the summary claims to represent a verification.
+    fn attach_verifications(
+        branch: &BranchState,
+        job: &CompactionJob,
+        map: &mut SpanMap,
+        text: &str,
+    ) -> Result<(), KernelError> {
+        let end = u32::try_from(text.len())
+            .map_err(|_| KernelError::InvalidSpan("compaction exceeds span range".into()))?;
+        for &handle in &job.verification_handles {
+            let entry = branch
+                .handles
+                .get(&handle)
+                .filter(|entry| matches!(entry.sources.as_slice(), [span] if span.verification))
+                .ok_or_else(|| {
+                    KernelError::LineageViolation("invalid verification handle".into())
+                })?;
+            map.entries.push(SpanMapping {
+                local_range: end..end,
+                handle,
+                sources: entry.sources.clone(),
+                raw_total_tokens: entry.raw_total_tokens,
+                confidence: crate::algebra::ProvenanceConfidence::EpochFallback,
+            });
+        }
+        Ok(())
     }
 
     /// Pure deterministic Tier 0 extractive compaction (`0` LLM cost, guaranteed lossless spans).
@@ -2377,7 +2924,7 @@ impl SessionKernel {
         is_emergency: bool,
         estimator: &dyn TokenEstimator,
     ) -> Result<PieceId, KernelError> {
-        let compacted = self.build_tier0_piece_from_job(job, is_emergency)?;
+        let compacted = self.build_tier0_piece_from_job(job, is_emergency, estimator)?;
         let pid = compacted.id;
 
         {
@@ -2398,78 +2945,55 @@ impl SessionKernel {
         &mut self,
         job: &CompactionJob,
         is_emergency: bool,
+        estimator: &dyn TokenEstimator,
     ) -> Result<CompactedPiece, KernelError> {
         let b = self.branches.get_mut(&job.branch_id).expect("checked");
         let page_limit = self.config.budget.page_token_limit;
 
-        let mut sources: SmallVec<[SourceSpan; 2]> = SmallVec::new();
+        let mut sources: SmallVec<SourceSpan, 2> = SmallVec::new();
         let mut raw_tokens = 0u32;
-        let mut priority_parts = Vec::new();
-        let mut general_parts = Vec::new();
         for ta in &job.tagged_atoms {
             sources.push(ta.atom.span.clone());
             raw_tokens = raw_tokens.saturating_add(ta.raw_tokens);
-            for line in ta.atom.text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let is_high_signal = trimmed.contains("FAILED")
-                    || trimmed.contains("PANIC")
-                    || trimmed.contains("error[")
-                    || trimmed.contains("Error:")
-                    || trimmed.contains("exit=")
-                    || trimmed.contains("exit code")
-                    || trimmed.contains("[Session ");
-                let snippet: String = trimmed.chars().take(120).collect();
-                if is_high_signal && priority_parts.len() < 4 {
-                    if !priority_parts.contains(&snippet) {
-                        priority_parts.push(snippet);
-                    }
-                } else if general_parts.len() < 8 && !general_parts.contains(&snippet) {
-                    general_parts.push(snippet);
-                }
-                break;
-            }
         }
-        let mut summary_parts = priority_parts;
-        for part in general_parts {
-            if summary_parts.len() >= 8 {
-                break;
-            }
-            if !summary_parts.contains(&part) {
-                summary_parts.push(part);
-            }
-        }
-        let handle = b.handles.mint(
-            b.branch_prefix,
-            sources.clone(),
-            BlobKind::TurnText,
-            raw_tokens.max(1),
-            job.max_sensitivity,
-            job.turn_range.end.saturating_sub(1),
-        )?;
-        let rendered_handle = handle.format_rendered(raw_tokens, page_limit, None);
-        let headline = if summary_parts.is_empty() {
-            format!(
-                "Turns {}..{} archived {rendered_handle}",
-                job.turn_range.start, job.turn_range.end
-            )
+        let mut header = format!("Turns {}..{}", job.turn_range.start, job.turn_range.end);
+        let mut span_map = SpanMap::default();
+        if !sources.is_empty() {
+            let handle = b.handles.mint(
+                b.id,
+                sources.clone(),
+                BlobKind::TurnText,
+                raw_tokens.max(1),
+                job.max_sensitivity,
+                job.turn_range.end.saturating_sub(1),
+            )?;
+            header.push(' ');
+            header.push_str(&handle.format_rendered(raw_tokens, page_limit, None));
+            span_map.entries.push(SpanMapping {
+                local_range: 0..0,
+                handle,
+                sources,
+                raw_total_tokens: raw_tokens.max(1),
+                confidence: crate::algebra::ProvenanceConfidence::EpochFallback,
+            });
+        } else if let Some(last) = job.verification_handles.last() {
+            header.push_str(&format!(" [archived checks {last}]"));
         } else {
-            format!(
-                "Turns {}..{}: {} {rendered_handle}",
-                job.turn_range.start,
-                job.turn_range.end,
-                summary_parts.join(" | ")
-            )
+            return Err(KernelError::LineageViolation("empty compaction".into()));
+        }
+        let available = job
+            .budget_tokens
+            .saturating_sub(estimator.estimate(&header).estimated + 1);
+        let excerpts = crate::evidence::summarize(&job.tagged_atoms, false, available, estimator);
+        let headline = if excerpts.is_empty() {
+            header
+        } else {
+            format!("{header}\n{excerpts}")
         };
-        let span_map = SpanMap::new(vec![SpanMapping {
-            local_range: 0..(u32::try_from(headline.len()).unwrap_or(u32::MAX)),
-            handle,
-            sources,
-            raw_total_tokens: raw_tokens.max(1),
-            confidence: crate::algebra::ProvenanceConfidence::ExactCitation,
-        }])?;
+        if let Some(mapping) = span_map.entries.first_mut() {
+            mapping.local_range.end = u32::try_from(headline.len()).unwrap_or(u32::MAX);
+        }
+        Self::attach_verifications(b, job, &mut span_map, &headline)?;
 
         CompactedPiece::new(
             &self.config.tenant,
@@ -2479,7 +3003,7 @@ impl SessionKernel {
             job.timestamp_range,
             headline,
             span_map,
-            SmallVec::from_slice(&job.covered_piece_ids),
+            SmallVec::from(job.covered_piece_ids.as_slice()),
             job.deps.clone(),
             job.entities.clone(),
             job.trust_mask,
@@ -2508,10 +3032,18 @@ impl SessionKernel {
         let mut output = KernelOutput::empty();
         let job = in_flight.job;
 
+        // A concurrent edit invalidates the model's input but is not a
+        // provider failure. Keep the emergency stub or roll the local prefix.
         let draft = match result {
+            _ if !self.prior_is_current(&job, estimator) => {
+                output
+                    .audit_events
+                    .push(AuditEvent::StaleCompactionDiscarded { branch_id, job_id });
+                Err("linked evidence changed".to_owned())
+            }
             Ok(d) => {
                 self.consecutive_ml_failures = 0;
-                d
+                Ok(d)
             }
             Err(fail) => {
                 self.consecutive_ml_failures = self.consecutive_ml_failures.saturating_add(1);
@@ -2521,24 +3053,30 @@ impl SessionKernel {
                         consecutive_failures: self.consecutive_ml_failures,
                     });
                 }
-                if in_flight.emergency_stub_piece_id.is_none() {
-                    // Check if prefix still matches current L0 before applying Tier 0 fallback.
-                    if self.l0_prefix_matches(branch_id, &job.covered_piece_ids) {
-                        let _ = self.execute_tier0_l0_roll(
-                            branch_id,
-                            job.covered_piece_ids.len(),
-                            false,
-                            estimator,
-                        )?;
-                        output
-                            .audit_events
-                            .push(AuditEvent::Tier0FallbackCompaction {
-                                branch_id,
-                                reason: format!("compactor failure: {fail:?}"),
-                            });
-                    }
+                Err(format!("compactor failure: {fail:?}"))
+            }
+        };
+        let draft = match draft {
+            Ok(d) => d,
+            Err(reason) => {
+                if in_flight.emergency_stub_piece_id.is_none()
+                    && self.l0_prefix_matches(branch_id, &job.covered_piece_ids)
+                {
+                    self.execute_tier0_l0_roll_from_job(
+                        branch_id,
+                        &job,
+                        job.covered_piece_ids.len(),
+                        false,
+                        estimator,
+                    )?;
+                    output
+                        .audit_events
+                        .push(AuditEvent::Tier0FallbackCompaction { branch_id, reason });
                 }
                 self.cascade_l1_l2_l3(branch_id, estimator)?;
+                if in_flight.coalesced_pending {
+                    self.evaluate_roll_watermarks(branch_id, estimator, &mut output)?;
+                }
                 return Ok(output);
             }
         };
@@ -2562,10 +3100,9 @@ impl SessionKernel {
         }
 
         // Step 1: Honest 3-step SpanAligner
-        let (branch_prefix, active_constraints_snapshot, page_limit) = {
+        let (active_constraints_snapshot, page_limit) = {
             let b = self.branch(branch_id)?;
             (
-                b.branch_prefix,
                 b.constraints
                     .active_constraints()
                     .cloned()
@@ -2579,7 +3116,7 @@ impl SessionKernel {
             self.aligner.align(
                 &draft.text,
                 &job.tagged_atoms,
-                branch_prefix,
+                branch_id,
                 &mut b.handles,
                 job.max_sensitivity,
                 job.turn_range.end.saturating_sub(1),
@@ -2591,7 +3128,7 @@ impl SessionKernel {
             Ok(a) => a,
             Err(reason) => {
                 // Empty/invalid ML output degrades safely to Tier 0!
-                let piece = self.build_tier0_piece_from_job(&job, false)?;
+                let piece = self.build_tier0_piece_from_job(&job, false, estimator)?;
                 self.commit_l1_piece(
                     branch_id,
                     piece,
@@ -2638,7 +3175,13 @@ impl SessionKernel {
             })
             .collect();
         let input_refs: Vec<&Provenanced<()>> = input_provs.iter().collect();
-        let combined = Provenanced::combine(&input_refs, aligned.text.clone(), final_span_map)?;
+        let mut combined = Provenanced::combine(&input_refs, aligned.text.clone(), final_span_map)?;
+        Self::attach_verifications(
+            self.branch(branch_id)?,
+            &job,
+            &mut combined.spans,
+            &combined.value,
+        )?;
 
         // Always-on <1ms DeterministicEcc + Rust Kernel Gate.
         let raw_atoms: Vec<LogicalAtom> =
@@ -2669,7 +3212,7 @@ impl SessionKernel {
 
         let piece = match gate {
             EccGateDecision::RejectedToTier0 { reason } => {
-                let fallback = self.build_tier0_piece_from_job(&job, false)?;
+                let fallback = self.build_tier0_piece_from_job(&job, false, estimator)?;
                 output.audit_events.push(AuditEvent::EccRejectedToTier0 {
                     branch_id,
                     piece_id: fallback.id,
@@ -2699,7 +3242,7 @@ impl SessionKernel {
                     job.timestamp_range,
                     combined.value,
                     combined.spans,
-                    SmallVec::from_slice(&job.covered_piece_ids),
+                    SmallVec::from(job.covered_piece_ids.as_slice()),
                     deps,
                     entities,
                     combined.trust_mask,
@@ -2791,8 +3334,7 @@ impl SessionKernel {
                 self.next_job_id = self.next_job_id.saturating_add(1);
                 let b = self.branch(branch_id)?;
                 let candidate_text =
-                    b.l1.to_vec()
-                        .into_iter()
+                    b.l1.iter()
                         .find(|p| p.id() == pid)
                         .map(|p| p.render_text())
                         .unwrap_or_default();
@@ -2832,7 +3374,7 @@ impl SessionKernel {
         created_turn: u64,
     ) -> Result<SpanMap, KernelError> {
         let covered: Vec<SourceSpan> = span_map.all_sources();
-        let mut uncovered: SmallVec<[SourceSpan; 2]> = SmallVec::new();
+        let mut uncovered: SmallVec<SourceSpan, 2> = SmallVec::new();
         let mut uncovered_tokens = 0u32;
 
         for ta in atoms {
@@ -2848,7 +3390,7 @@ impl SessionKernel {
         if !uncovered.is_empty() {
             let b = self.branches.get_mut(&branch_id).expect("checked");
             let handle = b.handles.mint(
-                b.branch_prefix,
+                b.id,
                 uncovered.clone(),
                 BlobKind::TurnText,
                 uncovered_tokens.max(1),
@@ -2948,17 +3490,17 @@ impl SessionKernel {
                                 h.format_rendered(raw_tokens, page_limit, v.kind.short_glyph())
                             })
                             .unwrap_or_else(|| "[#0]".to_owned());
-                        let first_line: String = v
-                            .prompt_text
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("tool output archived")
-                            .chars()
-                            .take(120)
-                            .collect();
+                        let mut evidence = crate::evidence::Evidence::default();
+                        evidence.push(&v.prompt_text, None, false);
+                        let excerpts = evidence.render(64, estimator);
                         let masked_text =
-                            format!("[ToolOutput masked {rendered_handle}: {first_line}]");
+                            format!("[ToolOutput masked {rendered_handle}]\n{excerpts}");
+                        if estimator.estimate(&masked_text).estimated
+                            >= estimator.estimate(&v.prompt_text).estimated
+                        {
+                            updated.push(Piece::Verbatim(v));
+                            continue;
+                        }
                         masked_count += 1;
                         Piece::Verbatim(VerbatimPiece::new(
                             &tenant,
@@ -3020,10 +3562,10 @@ impl SessionKernel {
             }
             let slice = &pieces[..consolidate_cnt];
 
-            let mut parents: SmallVec<[PieceId; 4]> = SmallVec::new();
+            let mut parents: SmallVec<PieceId, 4> = SmallVec::new();
             let mut mappings = Vec::new();
             let mut deps = VersionVector::new();
-            let mut entities: SmallVec<[EntityId; 4]> = SmallVec::new();
+            let mut entities: SmallVec<EntityId, 4> = SmallVec::new();
             let mut trust_mask = TrustMask::EMPTY;
             let mut max_sens = SensitivityTier::Public;
             let mut parity_notes: Vec<VerifiedParityNote> = Vec::new();
@@ -3032,9 +3574,7 @@ impl SessionKernel {
             let mut turn_end = 0u64;
             let mut ts0 = u64::MAX;
             let mut ts1 = 0u64;
-            let mut lines = Vec::new();
-            let mut seen_lines = BTreeSet::new();
-            let mut used_tokens = 0u64;
+            let mut evidence = crate::evidence::Evidence::default();
 
             for p in slice {
                 parents.push(p.id());
@@ -3055,42 +3595,21 @@ impl SessionKernel {
                     deps = deps.join(&cp.deps);
                     max_in_gen = max_in_gen.max(cp.generation);
                     parity_notes.extend(cp.ecc_parity.iter().cloned());
-                    for raw_line in cp.text.lines() {
-                        let summary_line = raw_line.trim();
-                        if summary_line.is_empty() {
-                            continue;
-                        }
-                        if lines.len() >= 12 {
-                            break;
-                        }
-                        let line_tok = self
-                            .calibrator
-                            .calibrate(estimator.estimate(summary_line).estimated)
-                            .max(1);
-                        if !lines.is_empty() && used_tokens.saturating_add(line_tok) > l2_token_cap
-                        {
-                            continue;
-                        }
-                        if seen_lines.insert(summary_line.to_owned()) {
-                            lines.push(summary_line.to_owned());
-                            used_tokens = used_tokens.saturating_add(line_tok);
-                        }
-                    }
+                    evidence.push(&cp.text, None, false);
                     mappings.extend(cp.span_map.entries.clone());
                 }
             }
 
-            let text = if lines.is_empty() {
-                format!("Episode turns {turn_start}..{turn_end}")
-            } else {
-                lines.join("\n")
-            };
+            let mut text = evidence.render(l2_token_cap, estimator);
+            if text.is_empty() {
+                text = format!("Episode turns {turn_start}..{turn_end}");
+            }
             let generation = if max_in_gen == 0 {
                 0
             } else {
                 max_in_gen.saturating_add(1).min(2)
             };
-            let span_map = SpanMap::new(mappings)?;
+            let span_map = archive_map(mappings, &text)?;
             let ep = CompactedPiece::new(
                 &self.config.tenant,
                 LsmLevel::L2,
@@ -3172,6 +3691,7 @@ impl SessionKernel {
                 ep.turn_range.start, ep.turn_range.end
             );
 
+            let span_map = archive_map(ep.span_map.entries, &manifest_line)?;
             let manifest = CompactedPiece::new(
                 &self.config.tenant,
                 LsmLevel::L3,
@@ -3179,8 +3699,8 @@ impl SessionKernel {
                 ep.turn_range,
                 ep.timestamp_range,
                 manifest_line,
-                ep.span_map,
-                SmallVec::from_slice(&[ep.id]),
+                span_map,
+                SmallVec::from([ep.id]),
                 ep.deps,
                 ep.entities,
                 ep.trust_mask,
@@ -3203,24 +3723,44 @@ impl SessionKernel {
         branch_id: BranchId,
         candidate_piece_id: PieceId,
         syndrome: Result<EccSyndrome, CompactionFailure>,
-        _estimator: &dyn TokenEstimator,
+        estimator: &dyn TokenEstimator,
     ) -> Result<KernelOutput, KernelError> {
         let Ok(syn) = syndrome else {
             return Ok(KernelOutput::empty());
         };
         let b = self.branch(branch_id)?;
-        let l1_pieces = b.l1.to_vec();
-        let Some((idx, Piece::Compacted(cp))) = l1_pieces
-            .iter()
-            .enumerate()
-            .find(|(_, p)| p.id() == candidate_piece_id)
+        let Some((idx, Piece::Compacted(cp))) =
+            b.l1.iter()
+                .enumerate()
+                .find(|(_, p)| p.id() == candidate_piece_id)
         else {
             return Ok(KernelOutput::empty());
         };
 
+        // An aligned summary may cite many atoms from the same blob. Read each
+        // source once in ingestion order, even when the draft reordered claims.
+        let sources = cp.span_map.all_sources();
+        let mut seen = BTreeSet::new();
         let mut raw_atoms = Vec::new();
-        for span in cp.span_map.all_sources() {
-            if let Some(blob) = self.blobs.get(&span.blob_id) {
+        let start = cp.turn_range.start.saturating_sub(1) as usize;
+        let len = cp.turn_range.end.saturating_sub(cp.turn_range.start) as usize;
+        let cited: BTreeSet<_> = sources
+            .iter()
+            .filter(|s| !s.verification)
+            .map(|s| s.blob_id)
+            .collect();
+        for bid in b
+            .ingested_order
+            .iter()
+            .skip(start)
+            .take(len)
+            .chain(sources.iter().map(|s| &s.blob_id))
+        {
+            if cited.contains(bid)
+                && seen.insert(*bid)
+                && !self.redacted_blobs.contains(bid)
+                && let Some(blob) = self.blobs.get(bid)
+            {
                 raw_atoms.extend(blob.atoms.iter().cloned());
             }
         }
@@ -3229,10 +3769,21 @@ impl SessionKernel {
 
         match apply_ecc_kernel_gate(&raw_atoms, &syn, &active_constraints) {
             EccGateDecision::RejectedToTier0 { reason } => {
-                let fallback_text = format!(
-                    "Turns {}..{} archived cleanly [ECC fallback: {reason}]",
+                // Rebuild from source. A verifier's rejection reason belongs in
+                // the audit log, never in the conversation as a factual summary.
+                let mut evidence = crate::evidence::Evidence::default();
+                for atom in &raw_atoms {
+                    evidence.push(&atom.text, None, false);
+                }
+                let handle = cp.span_map.entries[0].handle;
+                let header = format!(
+                    "Turns {}..{} archived {handle}",
                     cp.turn_range.start, cp.turn_range.end
                 );
+                let budget = u64::from(self.config.budget.page_token_limit)
+                    .saturating_sub(estimator.estimate(&header).estimated + 1);
+                let fallback_text = format!("{header}\n{}", evidence.render(budget, estimator));
+                let span_map = archive_map(cp.span_map.entries.clone(), &fallback_text)?;
                 let replacement = CompactedPiece::new(
                     &self.config.tenant,
                     cp.level,
@@ -3240,7 +3791,7 @@ impl SessionKernel {
                     cp.turn_range.clone(),
                     cp.timestamp_range,
                     fallback_text,
-                    cp.span_map.clone(),
+                    span_map,
                     cp.parents.clone(),
                     cp.deps.clone(),
                     cp.entities.clone(),
@@ -3295,189 +3846,35 @@ impl SessionKernel {
         Ok(out)
     }
 
-    fn handle_recall(
-        &self,
-        branch_id: BranchId,
-        target_handle: Option<HandleId>,
-        query: Option<String>,
-        page: u32,
-        estimator: &dyn TokenEstimator,
-    ) -> Result<KernelOutput, KernelError> {
-        let b = self.branch(branch_id)?;
-        let page = page.max(1);
-        let page_limit = u64::from(self.config.budget.page_token_limit.max(64));
-        let mut out = KernelOutput::empty();
-
-        if let Some(handle_id) = target_handle {
-            let entry = b
-                .handles
-                .get(&handle_id)
-                .ok_or_else(|| KernelError::DanglingHandle(format!("{handle_id}")))?;
-
-            for src in &entry.sources {
-                if self.redacted_blobs.contains(&src.blob_id) {
-                    let banner = "[REDACTED]".to_owned();
-                    let toks = estimator.estimate(&banner).estimated;
-                    out.recall_result = Some(RecallPage {
-                        target_handle: Some(handle_id),
-                        page: 1,
-                        total_pages: 1,
-                        toc: None,
-                        staleness_banner: Some(banner.clone()),
-                        content: banner,
-                        calibrated_tokens: toks,
-                    });
-                    return Ok(out);
-                }
-            }
-
-            let mut staleness_banner = None;
-            if let BlobKind::CodeSnapshot {
-                ref uri,
-                live_resource: true,
-            } = entry.kind
-            {
-                let ent = EntityId::Resource(uri.clone());
-                let timeline = b.overlay.entity_timeline(&ent);
-                if timeline.len() > 1 {
-                    let last_turn = timeline.last().map(|(t, _)| *t).unwrap_or(0);
-                    if last_turn > entry.created_turn {
-                        staleness_banner = Some(format!(
-                            "[HISTORICAL SNAPSHOT — STALE: {uri} modified after turn {}; read live file or diff]",
-                            entry.created_turn
-                        ));
-                    }
-                }
-            }
-
-            // Gather raw atoms across entry.sources (filtering by query if provided).
-            let mut matched_atoms = Vec::new();
-            for src in &entry.sources {
-                if let Some(blob) = self.blobs.get(&src.blob_id) {
-                    for atom in &blob.atoms {
-                        if atom.span.is_subspan_of(src) || src.is_subspan_of(&atom.span) {
-                            if let Some(ref q) = query
-                                && !atom
-                                    .text
-                                    .to_ascii_lowercase()
-                                    .contains(&q.to_ascii_lowercase())
-                            {
-                                continue;
-                            }
-                            matched_atoms.push(atom.clone());
-                        }
-                    }
-                }
-            }
-
-            // Paginate deterministically within `page_limit`!
-            let pages = paginate_atoms(
-                &matched_atoms,
-                staleness_banner.as_deref(),
-                page_limit,
-                estimator,
-                &self.calibrator,
-            );
-            let total_pages = u32::try_from(pages.len()).unwrap_or(u32::MAX).max(1);
-            let idx = ((page - 1) as usize).min(pages.len().saturating_sub(1));
-            let content = pages.get(idx).cloned().unwrap_or_default();
-            let toc = if page == 1 && total_pages > 1 {
-                Some(build_toc(&matched_atoms, page_limit, estimator))
-            } else {
-                None
-            };
-            let full_content = match (&staleness_banner, &toc) {
-                (Some(ban), Some(t)) => format!("{ban}\n{t}\n{content}"),
-                (Some(ban), None) => format!("{ban}\n{content}"),
-                (None, Some(t)) => format!("{t}\n{content}"),
-                (None, None) => content,
-            };
-            let fitted = fit_text_to_tokens(&full_content, page_limit, estimator, &self.calibrator);
-            let toks = self
-                .calibrator
-                .calibrate(estimator.estimate(&fitted).estimated);
-            out.recall_result = Some(RecallPage {
-                target_handle: Some(handle_id),
-                page,
-                total_pages,
-                toc,
-                staleness_banner,
-                content: fitted,
-                calibrated_tokens: toks,
-            });
-            return Ok(out);
-        }
-
-        // Branch-wide deterministic global query (`ctx_query` semantics): exact counts + bounded excerpt.
-        let needle = query.unwrap_or_default().to_ascii_lowercase();
-        let mut match_count = 0usize;
-        let mut excerpts = Vec::new();
-        for blob_id in &b.ingested_order {
-            if self.redacted_blobs.contains(blob_id) {
-                continue;
-            }
-            if let Some(blob) = self.blobs.get(blob_id) {
-                for atom in &blob.atoms {
-                    if needle.is_empty() || atom.text.to_ascii_lowercase().contains(&needle) {
-                        match_count += 1;
-                        if excerpts.len() < 8 {
-                            let snippet: String = atom.text.chars().take(120).collect();
-                            excerpts.push(format!("[turn {}] {}", blob.ingested_turn, snippet));
-                        }
-                    }
-                }
-            }
-        }
-        let body = format!(
-            "Exact matches for {:?}: {}\n{}",
-            needle,
-            match_count,
-            excerpts.join("\n")
-        );
-        let fitted = fit_text_to_tokens(&body, page_limit, estimator, &self.calibrator);
-        let toks = self
-            .calibrator
-            .calibrate(estimator.estimate(&fitted).estimated);
-        out.recall_result = Some(RecallPage {
-            target_handle: None,
-            page: 1,
-            total_pages: 1,
-            toc: None,
-            staleness_banner: None,
-            content: fitted,
-            calibrated_tokens: toks,
-        });
-        Ok(out)
-    }
-
     fn handle_fork_branch(
         &mut self,
         source_branch: BranchId,
         new_branch_id: Option<BranchId>,
     ) -> Result<BranchId, KernelError> {
-        let src = self.branch(source_branch)?.clone();
-        let new_id = match new_branch_id {
-            Some(id) => id,
-            None => {
-                let id = BranchId(self.next_branch_id);
-                self.next_branch_id = self.next_branch_id.saturating_add(1);
-                id
-            }
-        };
-        let parent_root = src.canonical_root_hash(&self.config.tenant);
-        let mut forked = src;
+        let new_id = new_branch_id.unwrap_or(BranchId(self.next_branch_id));
+        if new_id.0 < self.next_branch_id || new_id.0 == u64::MAX {
+            return Err(KernelError::InvalidConfig(format!(
+                "branch ID must be in {}..{}",
+                self.next_branch_id,
+                u64::MAX
+            )));
+        }
+        let mut forked = self.branch(source_branch)?.clone();
+        let parent_root = forked.canonical_root_hash(&self.config.tenant);
+        self.next_branch_id = new_id.0 + 1;
         forked.id = new_id;
-        forked.branch_prefix = if new_id == BranchId::MAIN {
-            None
-        } else {
-            Some(u16::try_from(new_id.0).unwrap_or(u16::MAX))
-        };
         forked.in_flight_compaction = None;
         forked.overlay.record_edge(CausalEdge::BranchedFrom {
             child_branch: new_id,
             parent_root,
         });
         self.branches.insert(new_id, forked);
+        self.append_commit(
+            new_id,
+            CommitKind::Fork {
+                source: source_branch,
+            },
+        );
         Ok(new_id)
     }
 
@@ -3495,6 +3892,7 @@ impl SessionKernel {
         }
         let candidates = branch.referenced_blobs();
         self.branches.remove(&branch_id);
+        self.journal.prune(&self.branches);
         let mut still_referenced = BTreeSet::new();
         for b in self.branches.values() {
             still_referenced.extend(b.referenced_blobs());
@@ -3518,7 +3916,7 @@ impl SessionKernel {
 
     /// Merges `source_branch` clock/overlay/new tail pieces into `target_branch`.
     /// Deterministically advances `StateClock` so stale summaries on `target_branch` evaluate to `PartiallyStale`.
-    fn handle_merge_branch(
+    fn merge_context(
         &mut self,
         source_branch: BranchId,
         target_branch: BranchId,
@@ -3530,7 +3928,9 @@ impl SessionKernel {
             .ok_or_else(|| KernelError::UnknownBranch(format!("{target_branch:?}")))?;
 
         // CRDT merge of StateClock + CausalOverlay + disjoint Handles!
+        dst.work.invalidate_latest();
         dst.clock.merge(&src.clock);
+        dst.work.invalidate_all_checks();
         dst.overlay.merge(&src.overlay);
         dst.handles.merge_disjoint(&src.handles);
 
@@ -3571,13 +3971,6 @@ impl SessionKernel {
         merge_tier(&src.l1, &mut dst.l1);
         merge_tier(&src.l0, &mut dst.l0);
 
-        let mut existing_blobs: BTreeSet<BlobId> = dst.ingested_order.iter().copied().collect();
-        for bid in src.ingested_order {
-            if existing_blobs.insert(bid) {
-                dst.ingested_order.push(bid);
-            }
-        }
-
         let mut out = KernelOutput::empty();
         out.audit_events.push(AuditEvent::BranchMerged {
             source: source_branch,
@@ -3594,7 +3987,7 @@ impl SessionKernel {
         let original_len = self
             .blobs
             .get(&blob_id)
-            .map(|b| b.bytes.len().max(b.original_byte_len) as u64)
+            .map(|b| b.original_byte_len as u64)
             .unwrap_or(0);
         if let Some(blob) = self.blobs.get_mut(&blob_id) {
             blob.bytes.clear();
@@ -3607,6 +4000,11 @@ impl SessionKernel {
             blob.payload_evicted = true;
         }
         self.redacted_blobs.insert(blob_id);
+        self.journal.redact(blob_id, &mut self.branches);
+        for branch in self.branches.values_mut() {
+            branch.redact_notes(blob_id);
+            branch.history.redact(blob_id);
+        }
 
         let mut out = KernelOutput::empty();
         out.audit_events
@@ -3994,7 +4392,7 @@ fn is_entity_fact_grounded_in_atoms(subject: &str, value: &str, raw_atoms: &[Log
 }
 
 fn push_unique_entity(
-    out: &mut SmallVec<[EntityId; 4]>,
+    out: &mut SmallVec<EntityId, 4>,
     first_resource: &mut Option<String>,
     ent: EntityId,
 ) {
@@ -4009,12 +4407,12 @@ fn push_unique_entity(
 }
 
 /// Pure zero-LLM deterministic extractor populating resource paths and symbol definitions for `entity_timeline_index`.
-pub fn extract_deterministic_entities(text: &str, kind: &BlobKind) -> SmallVec<[EntityId; 4]> {
+pub fn extract_deterministic_entities(text: &str, kind: &BlobKind) -> SmallVec<EntityId, 4> {
     const EXTENSIONS: [&str; 17] = [
         ".rs", ".ts", ".tsx", ".js", ".py", ".go", ".sql", ".toml", ".yaml", ".yml", ".json",
         ".md", ".sh", ".c", ".h", ".cpp", ".java",
     ];
-    let mut out: SmallVec<[EntityId; 4]> = SmallVec::new();
+    let mut out: SmallVec<EntityId, 4> = SmallVec::new();
     let mut first_resource: Option<String> = None;
 
     if let BlobKind::CodeSnapshot { uri, .. } = kind
@@ -4075,108 +4473,6 @@ pub fn extract_deterministic_entities(text: &str, kind: &BlobKind) -> SmallVec<[
     }
 
     out
-}
-
-fn compact_forward_line_diff(old: &str, new: &str) -> String {
-    let old_lines: BTreeSet<&str> = old.lines().collect();
-    let new_lines: BTreeSet<&str> = new.lines().collect();
-    let added: Vec<&&str> = new_lines.difference(&old_lines).take(12).collect();
-    let removed: Vec<&&str> = old_lines.difference(&new_lines).take(12).collect();
-    let mut out = String::new();
-    for line in removed {
-        out.push_str("- ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in added {
-        out.push_str("+ ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    if out.is_empty() {
-        "(no line changes)".into()
-    } else {
-        out
-    }
-}
-
-fn externalize_stub(
-    text: &str,
-    atoms: &[LogicalAtom],
-    handle: HandleId,
-    raw_tokens: u32,
-    page_limit: u32,
-    kind: &BlobKind,
-) -> String {
-    let rendered_handle = handle.format_rendered(raw_tokens, page_limit, kind.short_glyph());
-    let head: String = text.chars().take(200).collect();
-    let labels: Vec<&str> = atoms
-        .iter()
-        .filter_map(|a| a.label.as_deref())
-        .take(5)
-        .collect();
-    if labels.is_empty() {
-        format!("[Externalized large output {rendered_handle}]\n{head}...")
-    } else {
-        format!(
-            "[Externalized large output {rendered_handle} | sections: {}]\n{head}...",
-            labels.join(", ")
-        )
-    }
-}
-
-fn paginate_atoms(
-    atoms: &[LogicalAtom],
-    banner: Option<&str>,
-    page_limit: u64,
-    estimator: &dyn TokenEstimator,
-    calibrator: &TokenCalibrator,
-) -> Vec<String> {
-    if atoms.is_empty() {
-        return vec![String::new()];
-    }
-    let reserve = banner
-        .map(|b| calibrator.calibrate(estimator.estimate(b).estimated) + 48)
-        .unwrap_or(48)
-        .min(page_limit / 2);
-    let content_limit = page_limit.saturating_sub(reserve).max(16);
-
-    let mut pages = Vec::new();
-    let mut cur = String::new();
-    for atom in atoms {
-        let atom_fitted = fit_text_to_tokens(&atom.text, content_limit, estimator, calibrator);
-        let candidate = if cur.is_empty() {
-            atom_fitted.clone()
-        } else {
-            format!("{cur}\n{atom_fitted}")
-        };
-        if calibrator.calibrate(estimator.estimate(&candidate).estimated) <= content_limit {
-            cur = candidate;
-        } else {
-            if !cur.is_empty() {
-                pages.push(cur);
-            }
-            cur = atom_fitted;
-        }
-    }
-    if !cur.is_empty() {
-        pages.push(cur);
-    }
-    pages
-}
-
-fn build_toc(atoms: &[LogicalAtom], _page_limit: u64, _estimator: &dyn TokenEstimator) -> String {
-    let headings: Vec<String> = atoms
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| a.label.as_ref().map(|l| format!("atom {}: {l}", i + 1)))
-        .take(6)
-        .collect();
-    if headings.is_empty() {
-        format!("[ToC: {} logical atoms]", atoms.len())
-    } else {
-        format!("[ToC: {}]", headings.join(" | "))
-    }
 }
 
 #[cfg(test)]
@@ -4352,6 +4648,7 @@ mod tests {
     #[test]
     fn fact_slot_updates_populate_and_supersede_causal_overlay_ledger() {
         let cfg = SessionConfig {
+            defer_first_roll: false,
             budget: TokenBudget::new(400)
                 .with_safety_margin(40, 500)
                 .with_page_token_limit(96),
@@ -4445,6 +4742,7 @@ mod tests {
     #[test]
     fn hard_cap_emergency_roll_replaces_mismatched_in_flight_and_schedules_upgrade() {
         let cfg = SessionConfig {
+            defer_first_roll: false,
             budget: TokenBudget::new(180)
                 .with_safety_margin(10, 0)
                 .with_page_token_limit(96),
@@ -4748,6 +5046,7 @@ mod tests {
     #[test]
     fn accepted_l1_compaction_indexes_entity_facts_and_observations_into_dossier() {
         let cfg = SessionConfig {
+            defer_first_roll: false,
             max_l1_blocks: 1,
             max_l2_episodes: 1,
             budget: TokenBudget::new(400)
@@ -4829,6 +5128,7 @@ mod tests {
                 byte_range: 0..90,
                 line_range: 1..3,
                 atom_id: Some(crate::AtomId(1)),
+                verification: false,
             },
             text: "[D1:1] Caroline: I moved from Sweden 4 years ago.\n[D1:2] Melanie: I love camping and painting."
                 .into(),
@@ -4854,6 +5154,7 @@ mod tests {
     #[test]
     fn clause_subject_scoping_does_not_leak_observations_to_listener() {
         let cfg = SessionConfig {
+            defer_first_roll: false,
             tenant: TenantKey::from_bytes([13u8; 32]),
             session_tag: "clause-scope".into(),
             budget: TokenBudget::new(240)
@@ -5267,7 +5568,7 @@ mod tests {
             .collect();
         let restored_snap: KernelSnapshot = serde_json::from_slice(&json).unwrap();
         let mut rebuilt = SessionKernel::from_snapshot(restored_snap).unwrap();
-        rebuilt.replay_events(events, &est);
+        rebuilt.replay_events(events, &est).unwrap();
 
         assert_eq!(rebuilt.to_snapshot(false), live.to_snapshot(false));
     }
@@ -5316,7 +5617,9 @@ mod tests {
         );
 
         let mut replayed = SessionKernel::new(SessionConfig::default()).unwrap();
-        replayed.replay_events(typed.drain_event_log(), &est);
+        replayed
+            .replay_events(typed.drain_event_log(), &est)
+            .unwrap();
         assert_eq!(
             typed.canonical_root_hash(BranchId::MAIN).unwrap(),
             replayed.canonical_root_hash(BranchId::MAIN).unwrap()
@@ -5406,7 +5709,7 @@ mod tests {
             .collect();
         assert!(events.contains(&KernelEvent::DropBranch { branch_id: doomed }));
         let mut rebuilt = SessionKernel::from_snapshot(base).unwrap();
-        rebuilt.replay_events(events, &est);
+        rebuilt.replay_events(events, &est).unwrap();
         assert_eq!(rebuilt.to_snapshot(false), live.to_snapshot(false));
         assert!(rebuilt.branch(doomed).is_err());
     }

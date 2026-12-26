@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use compressllm_core::{
     AtomId, BlobId, BlobKind, BranchId, RedactionReason, RetentionPolicy, RootHash, SourceSpan,
-    TenantKey, segment::LogicalAtom, wire::CanonicalEncode, wire::WIRE_VERSION_V1, wire::hash_blob,
+    TenantKey, segment::LogicalAtom, wire::CanonicalEncode, wire::WIRE_VERSION, wire::hash_blob,
 };
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -24,35 +24,9 @@ use crate::traits::{
     StoredNode,
 };
 
-/// Schema version stored in `PRAGMA user_version`. Opening a database with a newer version is refused.
-pub const SCHEMA_VERSION: i64 = 2;
-
-/// One migration step: upgrades the schema from version `index` to `index + 1` inside a transaction.
-type Migration = fn(&rusqlite::Transaction<'_>) -> Result<(), StoreError>;
-
-/// Ordered migrations. To change the schema, append a step and bump [`SCHEMA_VERSION`]; never edit
-/// a released step.
-const MIGRATIONS: &[Migration] = &[migrate_0_to_1, migrate_1_to_2];
-
-/// Adds the proxy's conversation table.
-fn migrate_1_to_2(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-    tx.execute_batch(
-        "
-            CREATE TABLE IF NOT EXISTS conversations (
-                tenant_ns     BLOB NOT NULL,
-                key_hash      BLOB NOT NULL,
-                branch_id     INTEGER NOT NULL,
-                last_used_ns  INTEGER NOT NULL,
-                state_enc     BLOB NOT NULL,
-                PRIMARY KEY (tenant_ns, key_hash)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_conversations_lru
-                ON conversations(tenant_ns, last_used_ns);
-            ",
-    )?;
-    Ok(())
-}
+/// Only this schema may be opened. Initialize empty databases atomically.
+pub const SCHEMA_VERSION: i64 = 4;
+const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CLLM") as i64;
 
 /// Embedded single-file SQLite + FTS5 persistent backend with per-blob `XChaCha20Poly1305` crypto-shredding.
 ///
@@ -68,25 +42,39 @@ pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
 }
 
-/// Baseline schema. A database from before schema versioning may hold an `atom_embeddings` table
-/// keyed without the turn; embeddings are derived data (re-created by the embedding backfill), so
-/// that table is dropped and rebuilt.
-fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-    let old_embeddings: bool = tx
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'atom_embeddings'
-             AND sql NOT LIKE '%turn_seq, blob_id, atom_id%'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if old_embeddings {
-        tx.execute_batch("DROP TABLE atom_embeddings;")?;
+fn initialize_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let app: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if found == SCHEMA_VERSION && app == APPLICATION_ID {
+        return Ok(());
+    }
+    if found != 0
+        || app != 0
+        || tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Err(StoreError::UnsupportedSchema {
+            found,
+            application_id: app,
+        });
     }
     tx.execute_batch(
         "
-            CREATE TABLE IF NOT EXISTS blobs (
+            CREATE TABLE conversations (
+                tenant_ns     BLOB NOT NULL,
+                key_hash      BLOB NOT NULL,
+                branch_id     INTEGER NOT NULL,
+                last_used_ns  INTEGER NOT NULL,
+                state_enc     BLOB NOT NULL,
+                PRIMARY KEY (tenant_ns, key_hash)
+            );
+
+            CREATE INDEX idx_conversations_lru
+                ON conversations(tenant_ns, last_used_ns);
+
+            CREATE TABLE blobs (
                 tenant_ns       BLOB NOT NULL,
                 blob_id         BLOB NOT NULL,
                 wire_version    INTEGER NOT NULL,
@@ -99,14 +87,14 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, blob_id)
             );
 
-            CREATE TABLE IF NOT EXISTS blob_keys (
+            CREATE TABLE blob_keys (
                 tenant_ns       BLOB NOT NULL,
                 blob_id         BLOB NOT NULL,
                 dek             BLOB NOT NULL,
                 PRIMARY KEY (tenant_ns, blob_id)
             );
 
-            CREATE TABLE IF NOT EXISTS tree_nodes (
+            CREATE TABLE tree_nodes (
                 tenant_ns       BLOB NOT NULL,
                 node_hash       BLOB NOT NULL,
                 wire_version    INTEGER NOT NULL,
@@ -116,7 +104,7 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, node_hash)
             );
 
-            CREATE TABLE IF NOT EXISTS event_log (
+            CREATE TABLE event_log (
                 tenant_ns       BLOB NOT NULL,
                 stream_id       INTEGER NOT NULL,
                 seq             INTEGER NOT NULL,
@@ -124,7 +112,7 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, stream_id, seq)
             );
 
-            CREATE TABLE IF NOT EXISTS branch_heads (
+            CREATE TABLE branch_heads (
                 tenant_ns       BLOB NOT NULL,
                 branch_id       INTEGER NOT NULL,
                 root_hash       BLOB NOT NULL,
@@ -133,14 +121,14 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, branch_id)
             );
 
-            CREATE TABLE IF NOT EXISTS state_kv (
+            CREATE TABLE state_kv (
                 tenant_ns       BLOB NOT NULL,
                 state_key       TEXT NOT NULL,
                 payload_enc     BLOB NOT NULL,
                 PRIMARY KEY (tenant_ns, state_key)
             );
 
-            CREATE TABLE IF NOT EXISTS atoms_meta (
+            CREATE TABLE atoms_meta (
                 row_id      INTEGER PRIMARY KEY AUTOINCREMENT,
                 tenant_ns   BLOB NOT NULL,
                 branch_id   INTEGER NOT NULL,
@@ -154,20 +142,20 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 text        TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_atoms_lookup
+            CREATE INDEX idx_atoms_lookup
                 ON atoms_meta(tenant_ns, branch_id, blob_id);
 
-            CREATE INDEX IF NOT EXISTS idx_atoms_branch_turn
+            CREATE INDEX idx_atoms_branch_turn
                 ON atoms_meta(tenant_ns, branch_id, turn_seq, atom_id);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS atoms_fts USING fts5(
+            CREATE VIRTUAL TABLE atoms_fts USING fts5(
                 text,
                 content='atoms_meta',
                 content_rowid='row_id',
                 tokenize='porter unicode61'
             );
 
-            CREATE TABLE IF NOT EXISTS atom_embeddings (
+            CREATE TABLE atom_embeddings (
                 tenant_ns  BLOB NOT NULL,
                 branch_id  INTEGER NOT NULL,
                 turn_seq   INTEGER NOT NULL,
@@ -178,10 +166,10 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, branch_id, turn_seq, blob_id, atom_id)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_atom_emb_branch
+            CREATE INDEX idx_atom_emb_branch
                 ON atom_embeddings(tenant_ns, branch_id);
 
-            CREATE TABLE IF NOT EXISTS turn_entities (
+            CREATE TABLE turn_entities (
                 tenant_ns  BLOB NOT NULL,
                 branch_id  INTEGER NOT NULL,
                 turn_seq   INTEGER NOT NULL,
@@ -190,10 +178,13 @@ fn migrate_0_to_1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
                 PRIMARY KEY (tenant_ns, branch_id, turn_seq, entity_key)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_turn_entities_lookup
+            CREATE INDEX idx_turn_entities_lookup
                 ON turn_entities(tenant_ns, branch_id, entity_key);
             ",
     )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -213,6 +204,8 @@ impl SqliteStore {
         durability: DurabilityMode,
         enable_wal: bool,
     ) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        initialize_schema(&mut conn)?;
         if enable_wal {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
@@ -221,35 +214,13 @@ impl SqliteStore {
             DurabilityMode::Normal => "NORMAL",
         };
         conn.pragma_update(None, "synchronous", sync_mode)?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // Overwrite deleted content with zeros so redaction does not leave it in freed pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
 
-        Self::migrate(&mut conn)?;
-
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
-    }
-
-    /// Brings the schema to [`SCHEMA_VERSION`], refusing databases written by a newer build.
-    fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-        let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if found > SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        for (idx, step) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            step(&tx)?;
-            // `user_version` cannot be bound as a parameter; the value is a trusted constant.
-            tx.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))?;
-            tx.commit()?;
-        }
-        Ok(())
     }
 
     async fn run_blocking<F, T>(&self, f: F) -> Result<T, StoreError>
@@ -304,7 +275,7 @@ impl BlobStore for SqliteStore {
                     params![
                         ns.as_slice(),
                         id.0.as_slice(),
-                        i64::from(WIRE_VERSION_V1),
+                        i64::from(WIRE_VERSION),
                         kind_bytes,
                         payload_enc,
                         original_len,
@@ -450,7 +421,7 @@ impl BlobStore for SqliteStore {
                 params![
                     ns.as_slice(),
                     node.node_hash.as_slice(),
-                    i64::from(WIRE_VERSION_V1),
+                    i64::from(WIRE_VERSION),
                     node.canonical_bytes,
                     children_bytes,
                     blob_refs_bytes,
@@ -2756,54 +2727,20 @@ mod tests {
         );
     }
 
-    /// A database written at schema version 1 (before the conversation table) opens at the
-    /// current version with its data intact, and the new table works.
     #[tokio::test]
-    async fn version_one_database_migrates_to_the_conversation_table() {
+    async fn conversations_survive_reopening_the_current_database() {
         let dir = tempfile::TempDir::new().unwrap();
-        let db = dir.path().join("v1.sqlite");
+        let db = dir.path().join("current.sqlite");
         let tenant = TenantKey::from_bytes([0x21; 32]);
-        {
-            let mut conn = Connection::open(&db).unwrap();
-            let tx = conn.transaction().unwrap();
-            migrate_0_to_1(&tx).unwrap();
-            tx.execute_batch("PRAGMA user_version = 1;").unwrap();
-            tx.commit().unwrap();
-            let ns = tenant_namespace(&tenant);
-            let enc = encrypt_tenant_bytes(&tenant, b"old-key", b"old value").unwrap();
-            conn.execute(
-                "INSERT INTO state_kv (tenant_ns, state_key, payload_enc) VALUES (?1, 'old-key', ?2)",
-                params![ns.as_slice(), enc],
-            )
-            .unwrap();
-            let has_table: bool = conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE name = 'conversations'",
-                    [],
-                    |_| Ok(true),
-                )
-                .optional()
-                .unwrap()
-                .unwrap_or(false);
-            assert!(!has_table, "version 1 has no conversation table");
-        }
-
         let store = SqliteStore::open(&db, DurabilityMode::Normal).unwrap();
-        let version: i64 = Connection::open(&db)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(
-            store.get_state_kv(&tenant, "old-key").await.unwrap(),
-            Some(b"old value".to_vec())
-        );
         let rec = ConversationRecord {
             branch_id: BranchId(4),
             last_used_ns: 9,
             state: b"s".to_vec(),
         };
         store.put_conversation(&tenant, "k", &rec).await.unwrap();
+        drop(store);
+        let store = SqliteStore::open(&db, DurabilityMode::Normal).unwrap();
         assert_eq!(
             store.get_conversation(&tenant, "k").await.unwrap(),
             Some(rec)

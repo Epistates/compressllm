@@ -74,7 +74,8 @@ impl TailPolicy {
     /// with a `window`-token context that folds once a request reaches `trigger` tokens.
     #[must_use]
     pub fn budget_tokens(&self, window: u64, trigger: u64) -> u64 {
-        let share = (window / self.window_divisor.max(1)).clamp(self.floor_tokens, self.cap_tokens);
+        let share = (window / self.window_divisor.max(1))
+            .clamp(self.floor_tokens.min(self.cap_tokens), self.cap_tokens);
         share.min(trigger / self.trigger_divisor.max(1))
     }
 }
@@ -89,7 +90,11 @@ impl TailPolicy {
 pub fn plan_cut(costs: &[u64], budget_tokens: u64) -> Option<usize> {
     let mut keep_from = costs.len().checked_sub(1)?;
     let mut kept = costs[keep_from];
-    while keep_from > 0 && kept.saturating_add(costs[keep_from - 1]) <= budget_tokens {
+    while keep_from > 0
+        && kept
+            .checked_add(costs[keep_from - 1])
+            .is_some_and(|sum| sum <= budget_tokens)
+    {
         keep_from -= 1;
         kept += costs[keep_from];
     }
@@ -190,8 +195,9 @@ pub fn render_pinned(items: &[&str], per_item_chars: usize, total_chars: usize) 
     let (clipped, counts): (Vec<String>, Vec<usize>) = items
         .iter()
         .map(|p| {
-            let (kept, chars) = keep_ends_counted(p.trim(), per_item_chars);
-            (neutralize_headings(&kept), chars)
+            let kept = neutralize_headings(&keep_ends(p.trim(), per_item_chars));
+            let chars = fit_chars(&kept);
+            (kept, chars)
         })
         .unzip();
     let sizes: Vec<usize> = counts.iter().map(|c| c + 24).collect();
@@ -224,6 +230,13 @@ pub fn render_pinned(items: &[&str], per_item_chars: usize, total_chars: usize) 
         } else {
             gap += 1;
         }
+    }
+    if gap > 0 {
+        let _ = writeln!(
+            text,
+            "[{gap} requests omitted here; the full text is in the archive]"
+        );
+        dropped += gap;
     }
     PinnedRender { text, dropped }
 }
@@ -266,6 +279,12 @@ impl Checkpoint {
     /// themselves; those later copies are part of the notes.
     #[must_use]
     pub fn prior_work(previous: &str) -> &str {
+        if let Some(notes) = previous
+            .strip_prefix(WORK_HEADING)
+            .and_then(|s| s.strip_prefix('\n'))
+        {
+            return notes;
+        }
         let marker = format!("\n{WORK_HEADING}\n");
         previous
             .split_once(marker.as_str())
@@ -276,6 +295,20 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budgets_handle_overflow_and_trailing_omissions() {
+        assert_eq!(plan_cut(&[1, u64::MAX], u64::MAX), Some(1));
+        assert_eq!(
+            TailPolicy::default()
+                .with_bounds(12, 4)
+                .budget_tokens(1000, 1000),
+            4
+        );
+        let pinned = render_pinned(&["goal", "too long", "also long"], 100, 28);
+        assert_eq!(pinned.dropped, 2);
+        assert!(pinned.text.contains("2 requests omitted"));
+    }
 
     #[test]
     fn tail_budget_is_a_fifth_of_the_window_within_floor_and_cap() {

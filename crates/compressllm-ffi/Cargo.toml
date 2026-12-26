@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Synchronous JSON bridge, panic-safe C ABI, and Python/TypeScript bindings for the CompressLLM kernel"
+description = "JSON and C interfaces to CompressLLM with Python and TypeScript wrappers"
 
 [features]
 default = ["bpe"]

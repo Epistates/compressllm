@@ -720,3 +720,452 @@ async fn a_resumed_session_keeps_the_proportional_cadence() {
     }
     assert_eq!(session.persist_stats().await.snapshots, 0);
 }
+
+#[tokio::test]
+async fn inline_corrections_are_bound_to_one_offer_and_survive_a_restart() {
+    use compressllm_core::InlineNote;
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("inline.sqlite");
+    let b = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        builder_for(store, "inline", 10_000).open_or_create(b)
+    };
+    let links = || {
+        vec![InlineNote {
+            key: "atlas/backup".into(),
+            passages: vec![1],
+            cue: String::new(),
+            requires: vec![],
+        }]
+    };
+    {
+        let s = open().await.unwrap();
+        ingest(&s, b, 1, "Atlas backup uses red.".into()).await;
+        let offer = s.note_offer(b).await.unwrap();
+        s.curate_inline(b, &offer, links()).await.unwrap();
+        assert!(s.curate_inline(b, &offer, links()).await.is_err());
+        s.snapshot_now().await.unwrap();
+        ingest(&s, b, 2, "Atlas backup now uses blue.".into()).await;
+        let next = s.note_offer(b).await.unwrap();
+        assert_eq!(next.related, ["atlas/backup"]);
+        s.curate_inline(b, &next, links()).await.unwrap();
+    }
+    let s = open().await.unwrap();
+    let result = s.search_history(b, "Atlas backup", 128).await.unwrap();
+    assert!(result.text.contains("blue") && !result.text.contains("red"));
+}
+
+#[tokio::test]
+async fn linked_evidence_survives_log_replay_then_cold_eviction_and_snapshot_restart() {
+    use compressllm_core::{NoteEdit, NoteUpdate, ViewOptions};
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("notes.sqlite");
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        builder_for(store, "notes", 10_000).open_or_create(BranchId::MAIN)
+    };
+    let b = BranchId::MAIN;
+    let evidence = {
+        let session = open().await.unwrap();
+        ingest(
+            &session,
+            b,
+            1,
+            "Release limits.\nDuring maintenance. West uses 42ms. East uses 77ms.".into(),
+        )
+        .await;
+        session.snapshot_now().await.unwrap();
+        let offer = session.note_offer(b).await.unwrap();
+        assert_eq!(offer.passages[&3], "During maintenance.\nWest uses 42ms.");
+        session
+            .curate(
+                b,
+                NoteUpdate {
+                    source: offer.source,
+                    revision: offer.revision,
+                    edits: vec![NoteEdit::Set {
+                        key: "limits/west".into(),
+                        passages: vec![3],
+                        requires: vec![],
+                        cue: "wrong value 3ms".into(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        session.note_index(b).await.unwrap()[0].evidence
+    };
+    {
+        let session = open().await.unwrap();
+        assert_eq!(session.note_index(b).await.unwrap()[0].evidence, evidence);
+        for i in 2..35 {
+            ingest(&session, b, i, turn_text(i)).await;
+        }
+        session.flush_background_tasks().await;
+        assert!(
+            !session
+                .kernel
+                .lock()
+                .await
+                .branch(b)
+                .unwrap()
+                .l1()
+                .is_empty()
+        );
+        session.evict_cold_blobs().await;
+        session.snapshot_now().await.unwrap();
+    }
+    let session = open().await.unwrap();
+    ingest(
+        &session,
+        b,
+        35,
+        "What are the west limits during maintenance?".into(),
+    )
+    .await;
+    let compiled = session
+        .compile(
+            b,
+            &TokenBudget::new(384).with_safety_margin(0, 0),
+            ViewOptions::default(),
+        )
+        .await
+        .unwrap();
+    let block = compiled
+        .history_l1
+        .iter()
+        .find(|x| x.source_handle == Some(evidence))
+        .unwrap();
+    assert!(block.text.contains("During maintenance.") && block.text.contains("42ms"));
+    assert!(!block.text.contains("3ms") && !block.text.contains("77ms"));
+    assert_eq!(
+        session
+            .kernel
+            .lock()
+            .await
+            .handle_text(b, evidence)
+            .unwrap(),
+        "During maintenance.\nWest uses 42ms."
+    );
+}
+
+#[tokio::test]
+async fn flagged_evidence_survives_log_replay_and_snapshot_resume() {
+    use compressllm_core::{NoteEdit, NoteUpdate};
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("flags.sqlite");
+    let b = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        builder_for(store, "flags", 10_000).open_or_create(b)
+    };
+    let evidence = {
+        let s = open().await.unwrap();
+        ingest(&s, b, 1, "Set queue threshold to 25.".into()).await;
+        let o = s.note_offer(b).await.unwrap();
+        s.curate(
+            b,
+            NoteUpdate {
+                source: o.source,
+                revision: o.revision,
+                edits: vec![NoteEdit::Set {
+                    key: "queue/limit".into(),
+                    passages: vec![1],
+                    requires: vec![],
+                    cue: String::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        ingest(&s, b, 2, "Actually cap the queue at 20.".into()).await;
+        s.snapshot_now().await.unwrap();
+        let offer = s.correction_offer(b).await.unwrap();
+        let evidence = offer.ticket.targets[0].evidence;
+        s.flag_corrections(b, offer.ticket, vec![1]).await.unwrap();
+        evidence
+    };
+    for _ in 0..2 {
+        let s = open().await.unwrap();
+        let notes = s.note_index(b).await.unwrap();
+        assert!(notes[0].flagged && notes[0].stale);
+        assert_eq!(notes[0].evidence, evidence);
+        s.snapshot_now().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn searchable_turns_survive_log_replay_and_cold_snapshot_resume() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let b = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        let (mut config, mut policy) =
+            RuntimeConfig::from_persona(PersonaPreset::CodingAgentHarness, tenant(), "history");
+        config.index_history = true;
+        config.budget = TokenBudget::new(1400).with_page_token_limit(240);
+        policy.sync_compaction = true;
+        policy.auto_embed_on_ingest = false;
+        policy.persistence.checkpoint_every_turns = 10_000;
+        ContextSessionBuilder::new(store, config, policy).open_or_create(b)
+    };
+    let initial = {
+        let session = open().await.unwrap();
+        session.snapshot_now().await.unwrap();
+        ingest(&session, b, 1, "Use indigo for the western route.".into()).await;
+        let text = session.search_history(b, "indigo", 128).await.unwrap().text;
+        assert!(text.contains("western route"));
+        text
+    };
+    {
+        let session = open().await.unwrap();
+        assert_eq!(
+            session.search_history(b, "indigo", 128).await.unwrap().text,
+            initial
+        );
+        for i in 2..35 {
+            ingest(&session, b, i, turn_text(i)).await;
+        }
+        session.kernel.lock().await.evict_cold_blob_payloads();
+        session.snapshot_now().await.unwrap();
+    }
+    let resumed = open().await.unwrap();
+    assert_eq!(
+        resumed.search_history(b, "indigo", 128).await.unwrap().text,
+        initial
+    );
+}
+
+#[tokio::test]
+async fn workspace_receipts_survive_failed_append_retry_log_replay_and_redaction() {
+    use compressllm_core::{CommitKind, EditBatch, FileEdit, KernelError, RedactionReason};
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("receipts.sqlite");
+    let main = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        builder_for(store, "edits", 10_000).open_or_create(main)
+    };
+    let (receipt, end) = {
+        let session = open().await.unwrap();
+        session.snapshot_now().await.unwrap();
+        let base = session.commit_head(main).await.unwrap();
+        let mut batch = EditBatch {
+            expected: base,
+            operation: 1,
+            merge: None,
+            sensitivity: SensitivityTier::Internal,
+            edits: vec![FileEdit::Create {
+                path: "a".into(),
+                text: "α\r\n".into(),
+            }],
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_append BEFORE INSERT ON event_log BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
+        assert!(session.commit_edits(batch.clone()).await.is_err());
+        conn.execute_batch("DROP TRIGGER fail_append;").unwrap();
+        let first = session.commit_edits(batch.clone()).await.unwrap();
+        batch.expected = first;
+        batch.operation = 2;
+        batch.edits = vec![FileEdit::Replace {
+            path: "a".into(),
+            offset: 2,
+            old: "\r\n".into(),
+            new: "!".into(),
+        }];
+        let end = session.commit_edits(batch.clone()).await.unwrap();
+        assert_eq!(end.id, 2);
+        assert!(
+            conn.query_row("SELECT count(*) FROM event_log", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+                > 0
+        );
+        (batch, end)
+    };
+    {
+        let session = open().await.unwrap();
+        assert_eq!(session.commit_edits(receipt).await.unwrap(), end);
+        assert_eq!(
+            session.check_anchor(end, "a", "!").await.unwrap(),
+            compressllm_core::AnchorMatch::Unique { offset: 2 }
+        );
+        let delta = session.workspace_delta(main, 0, 1024).await.unwrap();
+        assert_eq!(delta.through, end.id);
+        assert_eq!(delta.text.lines().count(), 2);
+        let blob = {
+            let kernel = session.kernel.lock().await;
+            assert_eq!(
+                kernel.branch(main).unwrap().workspace_file("a").unwrap(),
+                Some("α!")
+            );
+            let CommitKind::Edits { blob, .. } =
+                kernel.commits_since(main, 0, 1).unwrap()[0].change
+            else {
+                panic!()
+            };
+            blob
+        };
+        session
+            .redact_blob(blob, RedactionReason::Pii)
+            .await
+            .unwrap();
+    }
+    let session = open().await.unwrap();
+    let k = session.kernel.lock().await;
+    assert_eq!(k.branch(main).unwrap().commit_head(), end);
+    assert_eq!(k.edits_at(main, end.id), Err(KernelError::HistoryGap));
+    assert!(k.to_snapshot(false).journal.batches.is_empty());
+}
+
+#[tokio::test]
+async fn recovered_exception_survives_log_and_snapshot_restart() {
+    use compressllm_core::{InlineNote, Recovery};
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("recover.sqlite");
+    let b = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        builder_for(store, "recovery", 10_000).open_or_create(b)
+    };
+    {
+        let session = open().await.unwrap();
+        ingest(
+            &session,
+            b,
+            1,
+            "Atlas ships weekly.\nSuspend during a freeze.".into(),
+        )
+        .await;
+        let offer = session.note_offer(b).await.unwrap();
+        session
+            .curate_inline(
+                b,
+                &offer,
+                vec![InlineNote {
+                    key: "atlas".into(),
+                    passages: vec![1],
+                    cue: String::new(),
+                    requires: vec![],
+                }],
+            )
+            .await
+            .unwrap();
+        session.snapshot_now().await.unwrap();
+        let offer = session.recovery_offer(b, "freeze", 128).await.unwrap();
+        session
+            .recover_note(Recovery {
+                ticket: offer.tickets[0].clone(),
+                key: "atlas".into(),
+            })
+            .await
+            .unwrap();
+    }
+    {
+        let session = open().await.unwrap();
+        assert!(
+            session
+                .search_history(b, "atlas", 128)
+                .await
+                .unwrap()
+                .text
+                .contains("freeze")
+        );
+        session.snapshot_now().await.unwrap();
+    }
+    let session = open().await.unwrap();
+    assert!(
+        session
+            .search_history(b, "atlas", 128)
+            .await
+            .unwrap()
+            .text
+            .contains("freeze")
+    );
+}
+
+#[tokio::test]
+async fn a_cold_assistant_excerpt_expands_after_sqlite_restart_without_becoming_resident() {
+    use compressllm_core::{EstimatorChoice, ViewOptions, ranking::EvidenceRanker};
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("recall.sqlite");
+    let b = BranchId::MAIN;
+    let open = || {
+        let store = Arc::new(SqliteStore::open(&db, DurabilityMode::StrictFsync).unwrap());
+        let (mut config, mut policy) =
+            RuntimeConfig::from_persona(PersonaPreset::CodingAgentHarness, tenant(), "recall");
+        config.budget = TokenBudget::new(8192).with_safety_margin(0, 0);
+        config.defer_first_roll = false;
+        config.l0_soft_watermark_bps = 100;
+        config.l0_hard_cap_bps = 100;
+        policy.estimator = EstimatorChoice::Heuristic;
+        policy.sync_compaction = true;
+        policy.auto_embed_on_ingest = false;
+        ContextSessionBuilder::new(store, config, policy).open_or_create(b)
+    };
+    let draft = format!(
+        "Indigo review.\n{}Hold until Friday.",
+        "Review ongoing.\n".repeat(40)
+    );
+    let handle = {
+        let session = open().await.unwrap();
+        session
+            .ingest_turn(
+                b,
+                TurnRole::Assistant,
+                AuthorityTier::Assistant,
+                SensitivityTier::Internal,
+                BlobKind::TurnText,
+                draft.as_bytes().to_vec(),
+                SmallVec::new(),
+                1,
+            )
+            .await
+            .unwrap();
+        let source = session
+            .kernel
+            .lock()
+            .await
+            .branch(b)
+            .unwrap()
+            .latest_handle()
+            .unwrap();
+        ingest(&session, b, 2, "Continue.".into()).await;
+        session.evict_cold_blobs().await;
+        session.snapshot_now().await.unwrap();
+        source
+    };
+    let session = open().await.unwrap();
+    let budget = TokenBudget::new(2048).with_safety_margin(0, 0);
+    let options = ViewOptions {
+        ranking: Some(("indigo", &EvidenceRanker::LONGMEMEVAL)),
+        ..Default::default()
+    };
+    let original = session.compile(b, &budget, options).await.unwrap();
+    let expanded = session
+        .compile_with_recall(b, &budget, options)
+        .await
+        .unwrap();
+    assert_ne!(original.prefix_hash, expanded.prefix_hash);
+    assert!(
+        expanded
+            .history_l1
+            .iter()
+            .any(|block| block.source_handle == Some(handle) && block.text.contains(&draft))
+    );
+    assert_eq!(
+        session
+            .kernel
+            .lock()
+            .await
+            .evicted_blobs_for_handle(b, handle)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        original,
+        session.compile(b, &budget, options).await.unwrap()
+    );
+}

@@ -249,7 +249,7 @@ async fn cold_blob_eviction_bounds_ram_and_preserves_lossless_recall() {
     session.flush_background_tasks().await;
 
     // Compaction already evicts cold payloads; invoking evict_cold_blobs directly is idempotent.
-    let _ = session.evict_cold_blobs(BranchId::MAIN).await;
+    let _ = session.evict_cold_blobs().await;
     let retained_bytes = session.kernel.lock().await.in_memory_blob_bytes();
     assert!(
         retained_bytes < total_ingested / 2,

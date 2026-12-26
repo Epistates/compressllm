@@ -45,7 +45,7 @@ pub struct VerbatimPiece {
     pub span: SourceSpan,
     pub kind: BlobKind,
     pub handle: Option<HandleId>,
-    pub entities: SmallVec<[EntityId; 4]>,
+    pub entities: SmallVec<EntityId, 4>,
     /// Prompt text representation (raw slice, forward-only diff stub, or externalized handle stub).
     pub prompt_text: Arc<str>,
     pub raw_line_count: u32,
@@ -63,7 +63,7 @@ impl VerbatimPiece {
         span: SourceSpan,
         kind: BlobKind,
         handle: Option<HandleId>,
-        entities: SmallVec<[EntityId; 4]>,
+        entities: SmallVec<EntityId, 4>,
         prompt_text: impl Into<Arc<str>>,
     ) -> Self {
         let prompt_text: Arc<str> = prompt_text.into();
@@ -72,7 +72,7 @@ impl VerbatimPiece {
             .end
             .saturating_sub(span.line_range.start)
             .max(1);
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(0); // Verbatim tag
         enc.write_u64(turn_seq);
         enc.write_u64(timestamp_ns);
@@ -114,9 +114,9 @@ pub struct CompactedPiece {
     pub timestamp_range: (u64, u64),
     pub text: Arc<str>,
     pub span_map: SpanMap,
-    pub parents: SmallVec<[PieceId; 4]>,
+    pub parents: SmallVec<PieceId, 4>,
     pub deps: VersionVector,
-    pub entities: SmallVec<[EntityId; 4]>,
+    pub entities: SmallVec<EntityId, 4>,
     pub trust_mask: TrustMask,
     pub sensitivity: SensitivityTier,
     pub ecc_parity: Vec<VerifiedParityNote>,
@@ -134,9 +134,9 @@ impl CompactedPiece {
         timestamp_range: (u64, u64),
         text: impl Into<Arc<str>>,
         span_map: SpanMap,
-        parents: SmallVec<[PieceId; 4]>,
+        parents: SmallVec<PieceId, 4>,
         deps: VersionVector,
-        entities: SmallVec<[EntityId; 4]>,
+        entities: SmallVec<EntityId, 4>,
         trust_mask: TrustMask,
         sensitivity: SensitivityTier,
         ecc_parity: Vec<VerifiedParityNote>,
@@ -184,7 +184,7 @@ impl CompactedPiece {
         }
 
         let text: Arc<str> = text.into();
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(1); // Compacted tag
         level.encode_canonical(&mut enc);
         enc.write_u8(generation);
@@ -257,7 +257,7 @@ impl ConstraintPiece {
         }
 
         let text: Arc<str> = text.into();
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_u8(2); // Constraint tag
         constraint_id.encode_canonical(&mut enc);
         enc.write_str(&text);

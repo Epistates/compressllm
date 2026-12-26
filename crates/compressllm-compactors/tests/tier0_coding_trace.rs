@@ -1,11 +1,12 @@
 use compressllm_compactors::{
-    CompositeSegmenter, ScrubMode, SecretPiiScrubber, Tier0Deterministic, diff::UnifiedDiffResult,
-    diff::unified_line_diff, segmenters::ast::AstCodeSegmenter,
-    segmenters::log::clean_log_for_display, toc::SmartPage1TocBuilder,
+    CompositeSegmenter, ScrubMode, SecretPiiScrubber, Tier0Deterministic,
+    segmenters::ast::AstCodeSegmenter, segmenters::log::clean_log_for_display,
+    toc::SmartPage1TocBuilder,
 };
 use compressllm_core::{
     AuthorityTier, BlobId, BlobKind, BranchId, DataFormat, DefaultHeuristicEstimator, HandleId,
     KernelEvent, SensitivityTier, SessionConfig, SessionKernel, TokenEstimator, TurnRole,
+    diff::{UnifiedDiffResult, unified_line_diff},
     segment::Segmenter,
 };
 use smallvec::SmallVec;

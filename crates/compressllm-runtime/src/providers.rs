@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use compressllm_core::{
     AssembledPrompt, KernelError, LsmLevel, ProviderCacheProfile, TurnRole,
@@ -605,13 +605,34 @@ fn role_str(role: TurnRole) -> &'static str {
     }
 }
 
-/// Stateful provider KV-cache simulator tracking longest matching prefix tokens across turns.
+/// Cache predictions for one provider, model and tenant. Repeated prefix
+/// extensions retain only the new fingerprints, never copies of the transcript.
 #[derive(Clone, Debug, Default)]
 pub struct KvCacheSimulator {
-    cached_prefixes: Vec<([u8; 32], Vec<CacheUnit>)>,
+    prefixes: BTreeSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+    warmup: u64,
     pub total_input_tokens: u64,
     pub total_cached_hit_tokens: u64,
     pub turn_count: u64,
+}
+
+fn fingerprints(wire: &ProviderWireOutput) -> impl Iterator<Item = ([u8; 32], u64)> + '_ {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&wire.tool_schema_hash);
+    hash.update(&[wire.profile as u8]);
+    let mut tokens = 0u64;
+    wire.prefix_units
+        .iter()
+        .take_while(|u| !u.is_ephemeral_tail)
+        .map(move |unit| {
+            for field in [&unit.role, &unit.text] {
+                hash.update(&(field.len() as u64).to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+            tokens = tokens.saturating_add(unit.tokens);
+            (*hash.finalize().as_bytes(), tokens)
+        })
 }
 
 impl KvCacheSimulator {
@@ -620,40 +641,69 @@ impl KvCacheSimulator {
     }
 
     pub fn observe_turn(&mut self, wire: &ProviderWireOutput) -> u64 {
-        let mut best_hit = 0u64;
-        for (schema_hash, cached_units) in &self.cached_prefixes {
-            if *schema_hash != wire.tool_schema_hash {
-                continue;
-            }
-            let mut hit = 0u64;
-            for (cur, prev) in wire.prefix_units.iter().zip(cached_units.iter()) {
-                if cur.role == prev.role && cur.text == prev.text && !cur.is_ephemeral_tail {
-                    hit = hit.saturating_add(cur.tokens);
-                } else {
-                    break;
+        const MAX_PREFIXES: usize = 65_536;
+        let mut hit = 0;
+        for (digest, tokens) in fingerprints(wire) {
+            if self.prefixes.insert(digest) {
+                self.order.push_back(digest);
+                if self.order.len() > MAX_PREFIXES
+                    && let Some(old) = self.order.pop_front()
+                {
+                    self.prefixes.remove(&old);
                 }
-            }
-            if hit > best_hit {
-                best_hit = hit;
+            } else {
+                hit = tokens;
             }
         }
-
-        let turn_total: u64 = wire.prefix_units.iter().map(|u| u.tokens).sum();
-        self.total_input_tokens = self.total_input_tokens.saturating_add(turn_total);
-        self.total_cached_hit_tokens = self.total_cached_hit_tokens.saturating_add(best_hit);
-        self.turn_count += 1;
-
-        // Cache non-tail prefix units for subsequent turns.
-        let cacheable: Vec<CacheUnit> = wire
+        let total = wire
             .prefix_units
             .iter()
-            .filter(|u| !u.is_ephemeral_tail)
-            .cloned()
-            .collect();
-        self.cached_prefixes
-            .push((wire.tool_schema_hash, cacheable));
+            .fold(0u64, |s, u| s.saturating_add(u.tokens));
+        if self.turn_count == 0 {
+            self.warmup = total;
+        }
+        self.total_input_tokens = self.total_input_tokens.saturating_add(total);
+        self.total_cached_hit_tokens = self.total_cached_hit_tokens.saturating_add(hit);
+        self.turn_count = self.turn_count.saturating_add(1);
+        hit
+    }
 
-        best_hit
+    /// Choose between two host-approved views without priming either cache.
+    /// The first request pays for misses. Future requests are assumed to
+    /// reuse the stable prefix, with ephemeral units always paid at full price.
+    /// The host must account separately for framing, generation and any ML cost.
+    pub fn prefer_compact(
+        &self,
+        intact: &ProviderWireOutput,
+        compact: &ProviderWireOutput,
+        cached_price_bps: u16,
+        requests: u16,
+    ) -> bool {
+        if intact.profile != compact.profile || intact.tool_schema_hash != compact.tool_schema_hash
+        {
+            return false;
+        }
+        let cost = |view: &ProviderWireOutput| {
+            let mut hit = 0;
+            let mut stable = 0;
+            for (digest, tokens) in fingerprints(view) {
+                if self.prefixes.contains(&digest) {
+                    hit = tokens;
+                }
+                stable = tokens;
+            }
+            let total = view
+                .prefix_units
+                .iter()
+                .map(|u| u128::from(u.tokens))
+                .sum::<u128>();
+            let price = |cached: u64| {
+                (total - u128::from(cached)) * 10_000
+                    + u128::from(cached) * u128::from(cached_price_bps)
+            };
+            price(hit) + price(stable) * u128::from(requests.saturating_sub(1))
+        };
+        cost(compact) < cost(intact)
     }
 
     /// Cumulative prefix-cache hit ratio across turns (`cached_tokens / total_input_tokens`).
@@ -667,12 +717,7 @@ impl KvCacheSimulator {
 
     /// Hit ratio excluding turn 1 cold-start warmup (`total_cached / (total_input - turn1_tokens)`).
     pub fn steady_state_hit_ratio(&self) -> f64 {
-        let warmup: u64 = self
-            .cached_prefixes
-            .first()
-            .map(|(_, u)| u.iter().map(|x| x.tokens).sum())
-            .unwrap_or(0);
-        let denom = self.total_input_tokens.saturating_sub(warmup);
+        let denom = self.total_input_tokens.saturating_sub(self.warmup);
         if denom == 0 {
             0.0
         } else {

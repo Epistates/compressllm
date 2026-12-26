@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Pure synchronous Sans-I/O kernel for CompressLLM vNext"
+description = "Synchronous context compaction, source-linked session memory and bounded handoffs for LLM agents"
 
 [features]
 default = []
@@ -30,3 +30,34 @@ rand.workspace = true
 
 # No inherited lints: this crate is also built as a path dependency of workspaces that set their own.
 [lints]
+
+[[example]]
+name = "ordered_commits"
+required-features = ["bpe"]
+
+[[example]]
+name = "recovery"
+required-features = ["bpe"]
+
+[[example]]
+name = "review"
+test = true
+required-features = ["bpe"]
+
+[[example]]
+name = "alias_reads"
+test = true
+required-features = ["bpe"]
+
+[[example]]
+name = "turn_inventory"
+test = true
+required-features = ["bpe"]
+
+[[example]]
+name = "obligation_replay"
+test = true
+
+[[example]]
+name = "work_sync"
+test = true

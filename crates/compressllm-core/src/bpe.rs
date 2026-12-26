@@ -54,7 +54,9 @@ impl TokenEstimator for TiktokenEstimator {
         if text.is_empty() {
             return TokenEstimate::ZERO;
         }
-        let exact = self.bpe.encode_with_special_tokens(text).len() as u64;
+        // Message content is ordinary text. Sentinel-like substrings in source code
+        // or transcripts are not tokenizer control tokens.
+        let exact = self.bpe.encode_ordinary(text).len() as u64;
         TokenEstimate {
             estimated: exact,
             // The count is exact for this tokenizer, not for the model that receives the prompt.
@@ -80,6 +82,8 @@ mod tests {
         assert_eq!(o200k.id(), "tiktoken.o200k_base");
         assert_eq!(cl100k.id(), "tiktoken.cl100k_base");
 
+        assert!(o200k.estimate("<|endoftext|>").estimated > 1);
+        assert!(cl100k.estimate("<|endoftext|>").estimated > 1);
         assert_eq!(o200k.estimate(""), TokenEstimate::ZERO);
         assert_eq!(cl100k.estimate(""), TokenEstimate::ZERO);
 

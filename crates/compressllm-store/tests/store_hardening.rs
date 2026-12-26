@@ -222,60 +222,51 @@ async fn redaction_leaves_no_plaintext_or_wrapped_key_in_the_database_file() {
     assert_eq!(search_turns(&store, BranchId::MAIN, "survivor").await, [2]);
 }
 
-/// STORE-3: databases carry a schema version; newer ones are refused; old ones migrate.
-#[tokio::test]
-async fn schema_version_is_set_and_newer_databases_are_refused() {
+#[test]
+fn incompatible_databases_are_rejected_without_modification() {
+    use compressllm_store::sqlite::SCHEMA_VERSION;
+    let dir = TempDir::new().unwrap();
+    for version in [0, 1, 2, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+        let db = dir.path().join(format!("other-{version}.sqlite"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE atom_embeddings(value TEXT); INSERT INTO atom_embeddings VALUES ('keep');").unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        drop(conn);
+        let before = std::fs::read(&db).unwrap();
+        assert!(matches!(SqliteStore::open(&db,DurabilityMode::Normal),
+            Err(StoreError::UnsupportedSchema{found,..}) if found==version));
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+}
+
+#[test]
+fn schema_version_is_set_and_checked_on_reopen() {
+    use compressllm_store::sqlite::SCHEMA_VERSION;
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("ctx.sqlite");
     drop(SqliteStore::open(&db, DurabilityMode::Normal).unwrap());
-    let version: i64 = rusqlite::Connection::open(&db)
-        .unwrap()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, compressllm_store::sqlite::SCHEMA_VERSION);
-
-    // Reopening is fine and keeps the version.
-    drop(SqliteStore::open(&db, DurabilityMode::Normal).unwrap());
-
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(&format!(
-            "PRAGMA user_version = {};",
-            compressllm_store::sqlite::SCHEMA_VERSION + 1
-        ))
-        .unwrap();
-    match SqliteStore::open(&db, DurabilityMode::Normal) {
-        Err(StoreError::SchemaTooNew { found, supported }) => {
-            assert_eq!(found, compressllm_store::sqlite::SCHEMA_VERSION + 1);
-            assert_eq!(supported, compressllm_store::sqlite::SCHEMA_VERSION);
-        }
-        Err(other) => panic!("wrong error: {other}"),
-        Ok(_) => panic!("a newer schema must be refused"),
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+        conn.pragma_update(None, "user_version", version).unwrap();
+        assert!(matches!(SqliteStore::open(&db,DurabilityMode::Normal),
+            Err(StoreError::UnsupportedSchema{found,..}) if found==version));
     }
 }
 
 #[tokio::test]
-async fn unversioned_database_with_old_embedding_table_migrates_to_current() {
-    let dir = TempDir::new().unwrap();
-    let db = dir.path().join("old.sqlite");
-    {
-        let c = rusqlite::Connection::open(&db).unwrap();
-        c.execute_batch(
-            "CREATE TABLE atom_embeddings (
-                tenant_ns BLOB NOT NULL, branch_id INTEGER NOT NULL, blob_id BLOB NOT NULL,
-                atom_id INTEGER NOT NULL, turn_seq INTEGER NOT NULL, dims INTEGER NOT NULL,
-                vec_f32 BLOB NOT NULL,
-                PRIMARY KEY (tenant_ns, branch_id, blob_id, atom_id));",
-        )
-        .unwrap();
-    }
-    let store = SqliteStore::open(&db, DurabilityMode::Normal).unwrap();
+async fn embedding_identity_includes_turn_number() {
+    let store = SqliteStore::open_in_memory().unwrap();
     let t = tenant();
     let blob = store
-        .put_blob(&t, &BlobKind::TurnText, b"hello migrated world", 1)
+        .put_blob(&t, &BlobKind::TurnText, b"same text twice", 1)
         .await
         .unwrap();
-    let atoms = atoms_for(blob, "hello migrated world");
+    let atoms = atoms_for(blob, "same text twice");
     store
         .index_atoms(&t, BranchId::MAIN, 1, blob, &atoms)
         .await

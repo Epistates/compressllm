@@ -7,7 +7,7 @@ import json
 import os
 import platform
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 def _default_library_path() -> str:
@@ -92,6 +92,96 @@ class CompressLlmSession:
         finally:
             self._lib.ctx_string_free(raw_ptr)
 
+    def handoff(
+        self, turns: List[Dict[str, str]], max_tokens: int, previous: str = ""
+    ) -> Dict[str, Any]:
+        """Summarize supplied, scrubbed turns without reading or changing session history."""
+        return self.exec_command(
+            {"op": "handoff", "turns": turns, "max_tokens": max_tokens, "previous": previous}
+        )
+
+    def hybrid_handoff(
+        self,
+        turns: List[Dict[str, str]],
+        max_tokens: int,
+        complete: Callable[[str, str, int], Optional[str]],
+        *,
+        input_cap: int,
+        previous: str = "",
+    ) -> Dict[str, Any]:
+        """Call an authorized planner once if needed. Return None from complete to decline."""
+        cmd = {
+            "op": "handoff",
+            "turns": [dict(turn) for turn in turns],
+            "max_tokens": max_tokens,
+            "previous": previous,
+            "planner": {"input_cap": input_cap},
+        }
+        first = self.exec_command(cmd)
+        request = first.get("data", {}).get("request")
+        if not first["ok"] or request is None:
+            return first
+        text = complete(request["system"], request["prompt"], request["max_tokens"])
+        if text is None:
+            return self.handoff(cmd["turns"], max_tokens, previous)
+        cmd["planner"]["reply"] = {"id": request["id"], "text": text}
+        return self.exec_command(cmd)
+
+    def compile(
+        self, query: str, max_tokens: int, *, draft_link: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        """Optionally compare two indexed assistant drafts of the same document."""
+        cmd = {"op": "compile", "query": query, "max_tokens": max_tokens}
+        if draft_link is not None:
+            cmd["draft_link"] = draft_link
+        return self.exec_command(cmd)
+
+    def search_history(self, query: str, max_tokens: int) -> Dict[str, Any]:
+        return self.exec_command(
+            {"op": "search_history", "query": query, "max_tokens": max_tokens}
+        )
+
+    def recovery_offer(self, query: str, max_tokens: int) -> Dict[str, Any]:
+        """Send only the returned text to the reviewer. Keep tickets on the host."""
+        return self.exec_command(
+            {"op": "recovery_offer", "query": query, "max_tokens": max_tokens}
+        )
+
+    def recover_note(self, ticket: Dict[str, Any], key: str) -> Dict[str, Any]:
+        """Commit one host-approved source link."""
+        return self.exec_command(
+            {"op": "recover_note", "repair": {"ticket": ticket, "key": key}}
+        )
+
+    def workspace_revision(self, branch_id: int = 0) -> Dict[str, Any]:
+        """Capture before dispatch and keep the response data with this tool run."""
+        return self.exec_command({"op": "workspace_revision", "branch_id": branch_id})
+
+    def note_offer(self) -> Dict[str, Any]:
+        """Keep source and revision on the host. Share only passages and related keys."""
+        return self.exec_command({"op": "note_offer"})
+
+    def curate_inline(
+        self, offer: Dict[str, Any], links: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Accept only proposed links. The host supplies the original user-turn offer."""
+        return self.exec_command(
+            {
+                "op": "curate_inline",
+                "source": offer["source"],
+                "revision": offer["revision"],
+                "links": links,
+            }
+        )
+
+    def curate(self, offer: Dict[str, Any], edits: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return self.exec_command(
+            {"op": "curate", "source": offer["source"], "revision": offer["revision"], "edits": edits}
+        )
+
+    def note_index(self) -> Dict[str, Any]:
+        return self.exec_command({"op": "note_index"})
+
     def ingest_turn(
         self,
         role: str,
@@ -100,6 +190,7 @@ class CompressLlmSession:
         authority: Optional[str] = None,
         sensitivity: Optional[str] = None,
         entities: Optional[List[str]] = None,
+        verification: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cmd: Dict[str, Any] = {"op": "ingest_turn", "role": role, "content": content}
         if authority is not None:
@@ -108,6 +199,8 @@ class CompressLlmSession:
             cmd["sensitivity"] = sensitivity
         if entities is not None:
             cmd["entities"] = entities
+        if verification is not None:
+            cmd["verification"] = verification
         return self.exec_command(cmd)
 
     def pin_constraint(self, text: str, authority: str = "system") -> Dict[str, Any]:

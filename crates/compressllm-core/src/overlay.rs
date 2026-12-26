@@ -138,11 +138,8 @@ pub struct CausalOverlay {
     pub superseded_by: BTreeMap<PieceId, PieceId>,
     pub contradicted_by: BTreeMap<PieceId, PieceId>,
     pub derived_from: BTreeMap<PieceId, Vec<SourceSpan>>,
-    #[serde(default)]
     pub fact_ledger: BTreeMap<String, Vec<FactLedgerEntry>>,
-    #[serde(default)]
     pub entity_facts: BTreeMap<String, Vec<EntityFactEntry>>,
-    #[serde(default)]
     pub entity_observations: BTreeMap<String, Vec<EntityObservation>>,
 }
 

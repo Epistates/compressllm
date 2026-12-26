@@ -432,7 +432,7 @@ impl CanonicalDecode for ProvenanceConfidence {
 pub struct SpanMapping {
     pub local_range: Range<u32>,
     pub handle: HandleId,
-    pub sources: SmallVec<[SourceSpan; 2]>,
+    pub sources: SmallVec<SourceSpan, 2>,
     pub raw_total_tokens: u32,
     pub confidence: ProvenanceConfidence,
 }
@@ -659,7 +659,7 @@ mod tests {
         let in_map = SpanMap::new(vec![SpanMapping {
             local_range: 0..10,
             handle: HandleId::main(1),
-            sources: smallvec::smallvec![input_span],
+            sources: smallvec::SmallVec::from([input_span]),
             raw_total_tokens: 20,
             confidence: ProvenanceConfidence::ExactCitation,
         }])
@@ -677,7 +677,7 @@ mod tests {
         let out_map = SpanMap::new(vec![SpanMapping {
             local_range: 0..5,
             handle: HandleId::main(2),
-            sources: smallvec::smallvec![forged_span],
+            sources: smallvec::SmallVec::from([forged_span]),
             raw_total_tokens: 10,
             confidence: ProvenanceConfidence::ExactCitation,
         }])

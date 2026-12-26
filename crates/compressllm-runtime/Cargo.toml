@@ -8,10 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Async runtime driver, BYOC executor, provider KV-cache renderers, audit replay, scopes, and persona presets"
+description = "Async sessions, durable checkpoints and provider prompt rendering for CompressLLM"
 
 [features]
-default = ["connectllm", "bpe"]
+default = ["bpe"]
 bpe = ["compressllm-core/bpe"]
 connectllm = ["dep:connectllm", "compressllm-compactors/connectllm"]
 

@@ -6,7 +6,7 @@ use crate::error::KernelError;
 use crate::types::{BlobId, PieceId, RootHash};
 
 /// Canonical version identifier for persisted wire envelopes and Merkle hashes.
-pub const WIRE_VERSION_V1: u16 = 1;
+pub const WIRE_VERSION: u16 = 3;
 
 const DOMAIN_BLOB: &str = "ctx.v1 blob-id";
 const DOMAIN_PIECE: &str = "ctx.v1 piece-id";
@@ -45,7 +45,7 @@ impl std::fmt::Debug for TenantKey {
 
 fn keyed_domain_hash(tenant: &TenantKey, domain: &str, parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(&tenant.derive_key(domain));
-    hasher.update(&WIRE_VERSION_V1.to_le_bytes());
+    hasher.update(&WIRE_VERSION.to_le_bytes());
     for part in parts {
         let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
         hasher.update(&len.to_le_bytes());
@@ -94,9 +94,9 @@ impl CanonicalEncoder {
         Self { buf: Vec::new() }
     }
 
-    pub fn with_version_v1() -> Self {
+    pub fn with_version() -> Self {
         let mut enc = Self::new();
-        enc.write_u16(WIRE_VERSION_V1);
+        enc.write_u16(WIRE_VERSION);
         enc
     }
 
@@ -189,11 +189,11 @@ impl<'a> CanonicalDecoder<'a> {
         Self { buf, pos: 0 }
     }
 
-    pub fn read_version_v1(&mut self) -> Result<u16, KernelError> {
+    pub fn read_version(&mut self) -> Result<u16, KernelError> {
         let v = self.read_u16()?;
-        if v != WIRE_VERSION_V1 {
+        if v != WIRE_VERSION {
             return Err(KernelError::WireDecodeError(format!(
-                "unsupported wire version {v}, expected {WIRE_VERSION_V1}"
+                "unsupported wire version {v}, expected {WIRE_VERSION}"
             )));
         }
         Ok(v)
@@ -329,7 +329,7 @@ pub trait CanonicalEncode {
     fn encode_canonical(&self, enc: &mut CanonicalEncoder);
 
     fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         self.encode_canonical(&mut enc);
         enc.finish()
     }
@@ -341,7 +341,7 @@ pub trait CanonicalDecode: Sized {
 
     fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, KernelError> {
         let mut dec = CanonicalDecoder::new(bytes);
-        dec.read_version_v1()?;
+        dec.read_version()?;
         let val = Self::decode_canonical(&mut dec)?;
         dec.ensure_eof()?;
         Ok(val)
@@ -415,12 +415,12 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("alpha".to_string(), 10u64);
         map.insert("beta".to_string(), 20u64);
-        let mut enc = CanonicalEncoder::with_version_v1();
+        let mut enc = CanonicalEncoder::with_version();
         enc.write_btree_map(&map);
         let bytes = enc.finish();
 
         let mut dec = CanonicalDecoder::new(&bytes);
-        dec.read_version_v1().unwrap();
+        dec.read_version().unwrap();
         let decoded: BTreeMap<String, u64> = dec.read_btree_map().unwrap();
         dec.ensure_eof().unwrap();
         assert_eq!(map, decoded);

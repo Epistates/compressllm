@@ -25,7 +25,7 @@ pub struct TurnAuditRecord {
 }
 
 pub fn compute_assembled_hash(tenant: &TenantKey, assembled: &AssembledPrompt) -> [u8; 32] {
-    let mut enc = CanonicalEncoder::with_version_v1();
+    let mut enc = CanonicalEncoder::with_version();
     enc.write_fixed(&assembled.prefix_hash);
     enc.write_fixed(&assembled.tool_schema_hash);
     for section in [
