@@ -589,3 +589,37 @@ fn laminar_section_packer_enforces_exact_cl100k_budget() {
         assert!(packed.contains(heading), "missing {heading} under cl100k");
     }
 }
+
+#[test]
+fn budget_feedback_controller_converges_without_oscillation() {
+    use compressllm_core::packing::BudgetFeedbackController;
+
+    let mut ctrl = BudgetFeedbackController::new();
+    assert_eq!(ctrl.target_bps(), 8_500);
+    assert_eq!(ctrl.target_tokens(1024), 870);
+    assert_eq!(ctrl.completion_headroom(1024), 3072);
+    assert_eq!(ctrl.target_tokens(0), 0);
+    assert_eq!(ctrl.target_words(0), 0);
+
+    // Repeated 2× overshoot monotonically tightens target_bps and never drops below 3_500.
+    let mut prev = ctrl.target_bps();
+    for _ in 0..8 {
+        ctrl.observe(1024, 2048);
+        let cur = ctrl.target_bps();
+        assert!(cur <= prev, "expected monotonic tightening: {cur} > {prev}");
+        assert!(cur >= 3_500, "dropped below min_bps: {cur}");
+        prev = cur;
+    }
+    assert_eq!(ctrl.target_bps(), 3_500);
+
+    // Under-utilization (50% of budget) gently relaxes upward up to 9_500.
+    let mut prev = ctrl.target_bps();
+    for _ in 0..20 {
+        ctrl.observe(1024, 512);
+        let cur = ctrl.target_bps();
+        assert!(cur >= prev, "expected monotonic relaxation: {cur} < {prev}");
+        assert!(cur <= 9_500, "exceeded max_bps: {cur}");
+        prev = cur;
+    }
+    assert_eq!(ctrl.target_bps(), 9_500);
+}

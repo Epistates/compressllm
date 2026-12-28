@@ -1249,6 +1249,86 @@ pub fn pack_markdown_sections_with_weights(
     rendered
 }
 
+// ---------------------------------------------------------------------------
+// 6. Closed-Loop Budget Feedback Controller
+// ---------------------------------------------------------------------------
+
+/// Integer-arithmetic proportional controller that adapts an LLM writer's target word/token
+/// fraction based on observed output size relative to `budget_tokens`.
+///
+/// Tightens `target_bps` with 70/30 damped proportional updates after overshoots and gently
+/// relaxes upward when outputs stay well under budget (`< 70%`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetFeedbackController {
+    target_bps: u64,
+    min_bps: u64,
+    max_bps: u64,
+}
+
+impl Default for BudgetFeedbackController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BudgetFeedbackController {
+    /// Creates a controller starting at `85%` target utilization bounded to `[35%, 95%]`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            target_bps: 8_500,
+            min_bps: 3_500,
+            max_bps: 9_500,
+        }
+    }
+
+    /// Current target utilization in basis points (`[min_bps, max_bps]`).
+    #[must_use]
+    pub fn target_bps(&self) -> u64 {
+        self.target_bps
+    }
+
+    /// Target token count for `budget_tokens` under the current utilization ratio.
+    #[must_use]
+    pub fn target_tokens(&self, budget_tokens: u64) -> u64 {
+        if budget_tokens == 0 {
+            return 0;
+        }
+        (budget_tokens.saturating_mul(self.target_bps) / 10_000).max(1)
+    }
+
+    /// Approximate target word count (`~0.70` words/token) for prompt guidance.
+    #[must_use]
+    pub fn target_words(&self, budget_tokens: u64) -> u64 {
+        if budget_tokens == 0 {
+            return 0;
+        }
+        (self.target_tokens(budget_tokens).saturating_mul(70) / 100).max(1)
+    }
+
+    /// Generation completion headroom (`3× budget`, clamped to `[256, 65_536]`) so Pass 1 can
+    /// finish emitting all sections cleanly before condensation or laminar packing.
+    #[must_use]
+    pub fn completion_headroom(&self, budget_tokens: u64) -> u32 {
+        u32::try_from(budget_tokens.saturating_mul(3).clamp(256, 65_536)).unwrap_or(4096)
+    }
+
+    /// Updates `target_bps` from an observed output token count against `budget_tokens`.
+    pub fn observe(&mut self, budget_tokens: u64, observed_tokens: u64) {
+        if budget_tokens == 0 || observed_tokens == 0 {
+            return;
+        }
+        if observed_tokens > budget_tokens {
+            let ideal = (self.target_bps.saturating_mul(budget_tokens) / observed_tokens)
+                .clamp(self.min_bps, self.max_bps);
+            self.target_bps = ((self.target_bps.saturating_mul(3) + ideal.saturating_mul(7)) / 10)
+                .clamp(self.min_bps, self.max_bps);
+        } else if observed_tokens.saturating_mul(100) < budget_tokens.saturating_mul(70) {
+            self.target_bps = self.target_bps.saturating_add(500).min(self.max_bps);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
