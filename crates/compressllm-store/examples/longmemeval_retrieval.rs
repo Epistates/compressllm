@@ -1,0 +1,566 @@
+//! Zero-LLM offline LongMemEval-S retrieval benchmark exercising the v0.4 `SqliteStore` stack:
+//! - 4-reader WAL pool (`DurabilityMode::Normal`)
+//! - Graded FTS5 BM25 (AND -> OR fallback)
+//! - Bounded 2-hop thin-tree PPR entity graph (`ppr_related_turns`)
+//! - Pure-Rust multi-probe LSH `BranchVectorIndex` (`vector_query`) with 128-dim deterministic
+//!   feature-hash embeddings (word unigrams + bigrams + char 4-grams; no external model)
+//! - Reciprocal Rank Fusion (`fuse_rrf_lists`)
+//! - `EvidenceRanker::LONGMEMEVAL` re-ranking (candidate set vs full-scan parity reference)
+//!
+//! Uses the exact held-out split from `compressllm-core/examples/fit_ranker.rs`:
+//! 107 held-out questions (`52,964` turns) from `datasets/longmemeval_s_cleaned.json`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use compressllm_core::kernel::extract_salient_proper_nouns;
+use compressllm_core::ranking::{EvidenceQuery, EvidenceRanker};
+use compressllm_core::segment::LogicalAtom;
+use compressllm_core::{AtomId, BlobId, BranchId, SourceSpan, TenantKey};
+use compressllm_store::sqlite::fuse_rrf_lists;
+use compressllm_store::{
+    CtxQueryRequest, DurabilityMode, FtsIndex, QueryMatch, QueryMode, SqliteStore,
+};
+use serde::{Deserialize, Serialize};
+
+const EMBED_DIMS: usize = 128;
+const CANDIDATE_LIMIT: usize = 20;
+
+#[derive(Deserialize)]
+struct Case {
+    question_id: String,
+    question: String,
+    haystack_sessions: Vec<Vec<Turn>>,
+}
+
+#[derive(Deserialize)]
+struct Turn {
+    role: String,
+    content: String,
+    #[serde(default)]
+    has_answer: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ArmSummary {
+    arm: String,
+    cases: usize,
+    hit_at_5: usize,
+    hit_at_5_pct: f64,
+    complete_at_5: usize,
+    complete_at_5_pct: f64,
+    hit_at_10: usize,
+    hit_at_10_pct: f64,
+    mrr_at_5: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    mean_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BenchmarkReport {
+    dataset: String,
+    cases: usize,
+    total_turns: usize,
+    mean_turns_per_case: f64,
+    embed_dims: usize,
+    read_pool_size: usize,
+    durability: String,
+    index_elapsed_sec: f64,
+    arms: Vec<ArmSummary>,
+}
+
+struct ArmAccum {
+    name: &'static str,
+    hit5: usize,
+    complete5: usize,
+    hit10: usize,
+    rr5_sum: f64,
+    latencies_ms: Vec<f64>,
+}
+
+impl ArmAccum {
+    fn new(name: &'static str, cap: usize) -> Self {
+        Self {
+            name,
+            hit5: 0,
+            complete5: 0,
+            hit10: 0,
+            rr5_sum: 0.0,
+            latencies_ms: Vec::with_capacity(cap),
+        }
+    }
+
+    fn record(&mut self, ranked_turns: &[u64], relevant: &HashSet<u64>, latency_ms: f64) {
+        let mut seen = HashSet::new();
+        let mut dedup_turns = Vec::with_capacity(10);
+        for &t in ranked_turns {
+            if seen.insert(t) {
+                dedup_turns.push(t);
+                if dedup_turns.len() == 10 {
+                    break;
+                }
+            }
+        }
+        let top5 = &dedup_turns[..dedup_turns.len().min(5)];
+        let matched5 = top5.iter().filter(|t| relevant.contains(t)).count();
+        if matched5 > 0 {
+            self.hit5 += 1;
+        }
+        if !relevant.is_empty() && matched5 == relevant.len() {
+            self.complete5 += 1;
+        }
+        if dedup_turns.iter().any(|t| relevant.contains(t)) {
+            self.hit10 += 1;
+        }
+        if let Some(pos) = top5.iter().position(|t| relevant.contains(t)) {
+            self.rr5_sum += 1.0 / (pos as f64 + 1.0);
+        }
+        self.latencies_ms.push(latency_ms);
+    }
+
+    fn finish(mut self) -> ArmSummary {
+        let n = self.latencies_ms.len().max(1);
+        self.latencies_ms
+            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = percentile(&self.latencies_ms, 50.0);
+        let p95 = percentile(&self.latencies_ms, 95.0);
+        let mean = self.latencies_ms.iter().sum::<f64>() / n as f64;
+        ArmSummary {
+            arm: self.name.to_owned(),
+            cases: n,
+            hit_at_5: self.hit5,
+            hit_at_5_pct: round2(100.0 * self.hit5 as f64 / n as f64),
+            complete_at_5: self.complete5,
+            complete_at_5_pct: round2(100.0 * self.complete5 as f64 / n as f64),
+            hit_at_10: self.hit10,
+            hit_at_10_pct: round2(100.0 * self.hit10 as f64 / n as f64),
+            mrr_at_5: round4(self.rr5_sum / n as f64),
+            p50_ms: round3(p50),
+            p95_ms: round3(p95),
+            mean_ms: round3(mean),
+        }
+    }
+}
+
+fn percentile(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn held_out(id: &str) -> bool {
+    blake3::hash(id.trim_end_matches("_abs").as_bytes()).as_bytes()[0] < 51
+}
+
+fn is_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "what"
+            | "which"
+            | "where"
+            | "when"
+            | "who"
+            | "why"
+            | "how"
+            | "this"
+            | "that"
+            | "you"
+            | "did"
+            | "was"
+            | "are"
+            | "with"
+            | "from"
+            | "have"
+            | "had"
+            | "has"
+            | "not"
+            | "but"
+            | "can"
+            | "will"
+            | "your"
+            | "our"
+            | "they"
+            | "them"
+            | "their"
+            | "about"
+            | "into"
+            | "just"
+            | "very"
+            | "also"
+            | "would"
+            | "could"
+            | "should"
+            | "there"
+            | "here"
+            | "been"
+            | "were"
+            | "some"
+            | "more"
+            | "like"
+    )
+}
+
+fn add_hashed_feature(vec: &mut [f32; EMBED_DIMS], kind_tag: u8, feature: &[u8], weight: f32) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[kind_tag]);
+    hasher.update(feature);
+    let h = hasher.finalize();
+    let bytes = h.as_bytes();
+    let i0 = usize::from(bytes[0]) % EMBED_DIMS;
+    let s0 = if bytes[1] & 1 == 0 { 1.0 } else { -1.0 };
+    let i1 = usize::from(bytes[2]) % EMBED_DIMS;
+    let s1 = if bytes[3] & 1 == 0 { 1.0 } else { -1.0 };
+    vec[i0] += s0 * weight;
+    vec[i1] += s1 * weight;
+}
+
+/// Pure-Rust zero-LLM deterministic 128-dim signed feature-hash embedding.
+fn embed_text(text: &str) -> Vec<f32> {
+    let mut vec = [0.0f32; EMBED_DIMS];
+    let mut prev: Option<String> = None;
+    let mut tokens = 0usize;
+    for raw in text.split(|c: char| !c.is_alphanumeric()) {
+        if tokens >= 512 {
+            break;
+        }
+        if raw.len() < 2 || raw.len() > 64 {
+            continue;
+        }
+        let w = raw.to_ascii_lowercase();
+        if is_stopword(&w) {
+            continue;
+        }
+        tokens += 1;
+        add_hashed_feature(&mut vec, 1, w.as_bytes(), 2.0);
+        if let Some(ref p) = prev {
+            let mut bigram = Vec::with_capacity(p.len() + 1 + w.len());
+            bigram.extend_from_slice(p.as_bytes());
+            bigram.push(b'_');
+            bigram.extend_from_slice(w.as_bytes());
+            add_hashed_feature(&mut vec, 2, &bigram, 1.5);
+        }
+        let wb = w.as_bytes();
+        if wb.len() >= 4 {
+            for win in wb.windows(4).take(12) {
+                add_hashed_feature(&mut vec, 3, win, 0.5);
+            }
+        }
+        prev = Some(w);
+    }
+    let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut vec {
+            *x /= norm;
+        }
+    }
+    vec.to_vec()
+}
+
+fn turns_of(matches: &[QueryMatch]) -> Vec<u64> {
+    matches.iter().map(|m| m.turn_seq).collect()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut dataset_path = "datasets/longmemeval_s_cleaned.json".to_owned();
+    let mut json_mode = false;
+    let mut limit: Option<usize> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--limit" {
+            let val = args.next().ok_or("--limit requires a positive integer")?;
+            limit = Some(val.parse::<usize>()?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag: {arg}").into());
+        } else {
+            dataset_path = arg;
+        }
+    }
+
+    let raw = std::fs::read(&dataset_path)?;
+    let mut cases: Vec<Case> = serde_json::from_slice(&raw)?;
+    drop(raw);
+    cases.retain(|c| {
+        held_out(&c.question_id)
+            && !c.question_id.ends_with("_abs")
+            && c.haystack_sessions.iter().flatten().any(|t| t.has_answer)
+    });
+    if let Some(lim) = limit {
+        cases.truncate(lim);
+    }
+    if cases.is_empty() {
+        return Err("no held-out LongMemEval-S cases matched".into());
+    }
+
+    let total_turns: usize = cases
+        .iter()
+        .map(|c| c.haystack_sessions.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    if limit.is_none() {
+        assert_eq!(
+            cases.len(),
+            107,
+            "expected 107 held-out LongMemEval-S questions, got {}",
+            cases.len()
+        );
+        assert_eq!(
+            total_turns, 52_964,
+            "expected 52,964 turns across held-out cases, got {total_turns}"
+        );
+    }
+
+    let tmp = tempfile::NamedTempFile::new()?;
+    let store = SqliteStore::open(tmp.path(), DurabilityMode::Normal)?;
+    let read_pool_size = store.read_pool_size();
+    let tenant = TenantKey::from_bytes([0x77; 32]);
+
+    // Index all held-out cases into SqliteStore (one branch per question).
+    let index_start = Instant::now();
+    let mut case_turns: Vec<Vec<(u64, &Turn)>> = Vec::with_capacity(cases.len());
+    let mut case_relevant: Vec<HashSet<u64>> = Vec::with_capacity(cases.len());
+
+    for (ci, case) in cases.iter().enumerate() {
+        let branch = BranchId(ci as u64 + 1);
+        let mut flat = Vec::new();
+        let mut rel = HashSet::new();
+        let mut seq = 0u64;
+        for turn in case.haystack_sessions.iter().flatten() {
+            seq += 1;
+            if turn.has_answer {
+                rel.insert(seq);
+            }
+            flat.push((seq, turn));
+
+            if turn.content.is_empty() {
+                continue;
+            }
+            let blob_id = BlobId(*blake3::hash(format!("c{ci}:t{seq}").as_bytes()).as_bytes());
+            let byte_end = turn.content.len().max(1) as u64;
+            let atom = LogicalAtom {
+                atom_id: AtomId(seq),
+                span: SourceSpan::new(blob_id, 0..byte_end, 1..2, Some(AtomId(seq)))?,
+                text: turn.content.clone(),
+                label: Some(turn.role.clone()),
+            };
+            store
+                .index_atoms(&tenant, branch, seq, blob_id, &[atom])
+                .await?;
+            let emb = embed_text(&turn.content);
+            store
+                .index_atom_embeddings(&tenant, branch, seq, blob_id, &[(AtomId(seq), emb)])
+                .await?;
+        }
+        case_turns.push(flat);
+        case_relevant.push(rel);
+    }
+    let index_elapsed_sec = index_start.elapsed().as_secs_f64();
+
+    // Evaluate all 6 zero-LLM arms on the exact same held-out cases.
+    let mut arm_bm25 = ArmAccum::new("fts5_bm25", cases.len());
+    let mut arm_bm25_ppr = ArmAccum::new("bm25_plus_ppr", cases.len());
+    let mut arm_vec = ArmAccum::new("lsh_vector", cases.len());
+    let mut arm_hybrid = ArmAccum::new("hybrid_rrf", cases.len());
+    let mut arm_hybrid_ranker = ArmAccum::new("hybrid_plus_ranker", cases.len());
+    let mut arm_ref = ArmAccum::new("full_scan_ranker_ref", cases.len());
+
+    let ranker = EvidenceRanker::LONGMEMEVAL;
+
+    for (ci, case) in cases.iter().enumerate() {
+        let branch = BranchId(ci as u64 + 1);
+        let relevant = &case_relevant[ci];
+        let flat = &case_turns[ci];
+        let turn_by_seq: HashMap<u64, &Turn> = flat.iter().copied().collect();
+
+        // 1. FTS5 graded BM25 (AND -> OR fallback inside SqliteStore)
+        let t_bm25_start = Instant::now();
+        let bm25_res = store
+            .ctx_query(
+                &tenant,
+                &CtxQueryRequest {
+                    branch_id: branch,
+                    mode: QueryMode::Bm25 {
+                        text: case.question.clone(),
+                    },
+                    max_samples: CANDIDATE_LIMIT,
+                    page_token_limit: 512,
+                },
+            )
+            .await?;
+        let bm25_ms = t_bm25_start.elapsed().as_secs_f64() * 1000.0;
+        let bm25_samples = bm25_res.samples;
+        arm_bm25.record(&turns_of(&bm25_samples), relevant, bm25_ms);
+
+        // 2. BM25 + bounded 2-hop thin-tree PPR entity expansion
+        let t_ppr_start = Instant::now();
+        let seed_turns: Vec<u64> = bm25_samples.iter().take(5).map(|m| m.turn_seq).collect();
+        let seed_entities = extract_salient_proper_nouns(&case.question);
+        let ppr_samples = store
+            .ppr_related_turns(
+                &tenant,
+                branch,
+                &seed_turns,
+                &seed_entities,
+                Some(&case.question),
+                CANDIDATE_LIMIT,
+            )
+            .await?;
+        let bm25_ppr_fused = fuse_rrf_lists(&[&bm25_samples, &ppr_samples], CANDIDATE_LIMIT);
+        let ppr_ms = t_ppr_start.elapsed().as_secs_f64() * 1000.0;
+        arm_bm25_ppr.record(&turns_of(&bm25_ppr_fused), relevant, bm25_ms + ppr_ms);
+
+        // 3. Pure-Rust multi-probe LSH BranchVectorIndex (128-dim deterministic hash projection)
+        let t_vec_start = Instant::now();
+        let q_vec = embed_text(&case.question);
+        let vec_samples = store
+            .vector_query(
+                &tenant,
+                branch,
+                &q_vec,
+                Some(&case.question),
+                CANDIDATE_LIMIT,
+            )
+            .await?;
+        let vec_ms = t_vec_start.elapsed().as_secs_f64() * 1000.0;
+        arm_vec.record(&turns_of(&vec_samples), relevant, vec_ms);
+
+        // 4. Full 3-channel RRF fusion (BM25 + PPR + LSH vector)
+        let t_rrf_start = Instant::now();
+        let hybrid_fused = fuse_rrf_lists(
+            &[&bm25_samples, &ppr_samples, &vec_samples],
+            CANDIDATE_LIMIT,
+        );
+        let rrf_ms = t_rrf_start.elapsed().as_secs_f64() * 1000.0;
+        arm_hybrid.record(
+            &turns_of(&hybrid_fused),
+            relevant,
+            bm25_ms + ppr_ms + vec_ms + rrf_ms,
+        );
+
+        // 5. Sublinear candidate re-ranking: EvidenceRanker over union(hybrid_rrf top 20, bm25 top 20)
+        // using SqliteStore's query-centered excerpts rather than raw head-160-char prefixes.
+        let t_rerank_start = Instant::now();
+        let mut cand_excerpts: HashMap<u64, &str> = HashMap::new();
+        for m in hybrid_fused.iter().chain(bm25_samples.iter()) {
+            cand_excerpts
+                .entry(m.turn_seq)
+                .or_insert(m.excerpt.as_str());
+            if cand_excerpts.len() >= 30 {
+                break;
+            }
+        }
+        let eq = EvidenceQuery::new(&case.question);
+        let mut cand_scored: Vec<(i32, u64)> = cand_excerpts
+            .into_iter()
+            .filter_map(|(seq, excerpt)| {
+                let turn = turn_by_seq.get(&seq)?;
+                let f = eq.features(excerpt, turn.role == "user");
+                Some((ranker.score(f), seq))
+            })
+            .collect();
+        cand_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let rerank_turns: Vec<u64> = cand_scored.into_iter().map(|(_, s)| s).collect();
+        let rerank_ms = t_rerank_start.elapsed().as_secs_f64() * 1000.0;
+        arm_hybrid_ranker.record(
+            &rerank_turns,
+            relevant,
+            bm25_ms + ppr_ms + vec_ms + rrf_ms + rerank_ms,
+        );
+
+        // 6. Full-scan EvidenceRanker parity reference (matches fit_ranker.rs verbatim)
+        let t_ref_start = Instant::now();
+        let mut ref_scored: Vec<(i32, usize)> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, turn))| {
+                let f = eq.features(&turn.content, turn.role == "user");
+                (f[3] > 0).then_some((ranker.score(f), idx))
+            })
+            .collect();
+        ref_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let ref_turns: Vec<u64> = ref_scored
+            .into_iter()
+            .map(|(_, idx)| flat[idx].0)
+            .collect();
+        let ref_ms = t_ref_start.elapsed().as_secs_f64() * 1000.0;
+        arm_ref.record(&ref_turns, relevant, ref_ms);
+    }
+
+    let report = BenchmarkReport {
+        dataset: dataset_path,
+        cases: cases.len(),
+        total_turns,
+        mean_turns_per_case: round2(total_turns as f64 / cases.len() as f64),
+        embed_dims: EMBED_DIMS,
+        read_pool_size,
+        durability: "Normal".to_owned(),
+        index_elapsed_sec: round3(index_elapsed_sec),
+        arms: vec![
+            arm_bm25.finish(),
+            arm_bm25_ppr.finish(),
+            arm_vec.finish(),
+            arm_hybrid.finish(),
+            arm_hybrid_ranker.finish(),
+            arm_ref.finish(),
+        ],
+    };
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "LongMemEval-S offline retrieval (zero LLM): cases={}, turns={} (mean {:.1}/case), embed_dims={}, read_pool_size={}, durability={}, index={:.2}s",
+            report.cases,
+            report.total_turns,
+            report.mean_turns_per_case,
+            report.embed_dims,
+            report.read_pool_size,
+            report.durability,
+            report.index_elapsed_sec
+        );
+        println!();
+        println!("| Arm | hit@5 | complete@5 | hit@10 | MRR@5 | p50 ms | p95 ms | mean ms |");
+        println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for a in &report.arms {
+            println!(
+                "| `{}` | {}/{} ({:.2}%) | {}/{} ({:.2}%) | {}/{} ({:.2}%) | {:.4} | {:.3} | {:.3} | {:.3} |",
+                a.arm,
+                a.hit_at_5,
+                a.cases,
+                a.hit_at_5_pct,
+                a.complete_at_5,
+                a.cases,
+                a.complete_at_5_pct,
+                a.hit_at_10,
+                a.cases,
+                a.hit_at_10_pct,
+                a.mrr_at_5,
+                a.p50_ms,
+                a.p95_ms,
+                a.mean_ms
+            );
+        }
+    }
+
+    Ok(())
+}
