@@ -100,6 +100,22 @@ class CompressLlmSession:
             {"op": "handoff", "turns": turns, "max_tokens": max_tokens, "previous": previous}
         )
 
+    def pack_sections(
+        self,
+        text: str,
+        max_tokens: int,
+        weights: Optional[List[List[Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Pack a multi-section Markdown document into max_tokens via weighted water-filling."""
+        cmd: Dict[str, Any] = {
+            "op": "pack_sections",
+            "text": text,
+            "max_tokens": max_tokens,
+        }
+        if weights is not None:
+            cmd["weights"] = weights
+        return self.exec_command(cmd)
+
     def hybrid_handoff(
         self,
         turns: List[Dict[str, str]],

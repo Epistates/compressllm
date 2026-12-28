@@ -786,6 +786,405 @@ pub fn extract_structural_subjects(text: &str) -> BTreeSet<String> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// 5. Laminar Water-Filling Markdown Section Packer
+// ---------------------------------------------------------------------------
+
+struct MarkdownSection<'a> {
+    heading: Option<&'a str>,
+    body: Vec<&'a str>,
+    weight: u64,
+}
+
+fn split_markdown_sections<'a>(markdown: &'a str) -> Vec<(Option<&'a str>, Vec<&'a str>)> {
+    let lines: Vec<&'a str> = markdown.lines().collect();
+    let has_h2 = lines.iter().any(|l| l.starts_with("## "));
+    let marker = if has_h2 {
+        "## "
+    } else if lines.iter().any(|l| l.starts_with("### ")) {
+        "### "
+    } else {
+        return vec![(None, lines)];
+    };
+
+    let mut sections: Vec<(Option<&'a str>, Vec<&'a str>)> = Vec::new();
+    let mut cur_heading: Option<&'a str> = None;
+    let mut cur_body: Vec<&'a str> = Vec::new();
+
+    for line in lines {
+        if line.starts_with(marker) {
+            if cur_heading.is_some() || cur_body.iter().any(|l| !l.trim().is_empty()) {
+                sections.push((cur_heading, std::mem::take(&mut cur_body)));
+            } else {
+                cur_body.clear();
+            }
+            cur_heading = Some(line);
+        } else {
+            cur_body.push(line);
+        }
+    }
+    if cur_heading.is_some() || cur_body.iter().any(|l| !l.trim().is_empty()) {
+        sections.push((cur_heading, cur_body));
+    }
+    sections
+}
+
+fn dedupe_section_body<'a>(lines: Vec<&'a str>) -> Vec<&'a str> {
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    let mut out: Vec<&'a str> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed) {
+            out.push(line.trim_end());
+        }
+    }
+    out
+}
+
+fn integer_sqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Computes a domain-agnostic information-density weight for a section body.
+///
+/// Combines structural cue density (`structural_signal_score`, pipe-delimited records, and
+/// `key: value` pairs per token) with sublinear `sqrt(body_tokens)` scaling so verbose prose
+/// sections cannot crowd out compact factual sections.
+fn adaptive_section_weight(body: &[&str], body_tokens: u64) -> u64 {
+    let mut sig_sum = 0u64;
+    for line in body {
+        let sig = u64::from(structural_signal_score(line))
+            + u64::from(line.contains('|'))
+            + u64::from(line.contains(": "));
+        sig_sum = sig_sum.saturating_add(sig);
+    }
+    let density_bps = (sig_sum.saturating_mul(1000) / body_tokens.max(1)).min(500);
+    let concise_scale = integer_sqrt(body_tokens.max(1)).min(40);
+    ((10 + concise_scale) * (100 + density_bps) / 100).clamp(10, 200)
+}
+
+fn match_explicit_section_weight(heading: Option<&str>, weights: &[(&str, u32)]) -> Option<u64> {
+    let h = heading?;
+    let lower = h.to_ascii_lowercase();
+    for (needle, w) in weights {
+        if !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
+            return Some(u64::from((*w).max(1)));
+        }
+    }
+    None
+}
+
+fn render_sections(sections: &[(Option<&str>, Vec<&str>)]) -> String {
+    let mut blocks: Vec<String> = Vec::with_capacity(sections.len());
+    for (heading, body) in sections {
+        let mut lines: Vec<&str> = Vec::with_capacity(body.len() + usize::from(heading.is_some()));
+        if let Some(h) = heading {
+            lines.push(h);
+        }
+        lines.extend(body.iter().copied());
+        if !lines.is_empty() {
+            blocks.push(lines.join("\n"));
+        }
+    }
+    blocks.join("\n\n")
+}
+
+fn clip_str_to_tokens(s: &str, max_tokens: u64, estimator: &dyn TokenEstimator) -> String {
+    if max_tokens == 0 || s.is_empty() {
+        return String::new();
+    }
+    if estimator.estimate(s).estimated <= max_tokens {
+        return s.to_owned();
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let end = if mid == chars.len() {
+            s.len()
+        } else {
+            chars[mid].0
+        };
+        if estimator.estimate(&s[..end]).estimated <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = if lo == chars.len() {
+        s.len()
+    } else {
+        chars[lo].0
+    };
+    s[..end].trim_end().to_owned()
+}
+
+/// Packs a multi-section Markdown document into `max_tokens` using uniform-weight laminar
+/// water-filling across sections so early verbose sections cannot amputate later sections.
+#[must_use]
+pub fn pack_markdown_sections(
+    markdown: &str,
+    max_tokens: u64,
+    estimator: &dyn TokenEstimator,
+) -> String {
+    pack_markdown_sections_with_weights(markdown, max_tokens, estimator, &[])
+}
+
+/// Packs a multi-section Markdown document into `max_tokens` using weighted laminar water-filling.
+///
+/// Splits on `## ` headings (falling back to `### `, or a single section), deduplicates exact
+/// non-empty lines within each section, reserves heading token costs for every non-empty section,
+/// and redistributes surplus from compact sections to larger sections proportionally to `weights`
+/// (case-insensitive substring match against each heading; default weight `10`).
+///
+/// Guarantee: `estimator.estimate(&result).estimated <= max_tokens`.
+#[must_use]
+pub fn pack_markdown_sections_with_weights(
+    markdown: &str,
+    max_tokens: u64,
+    estimator: &dyn TokenEstimator,
+    weights: &[(&str, u32)],
+) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if estimator.estimate(markdown).estimated <= max_tokens {
+        return markdown.to_owned();
+    }
+
+    let raw_sections = split_markdown_sections(markdown);
+    let sections: Vec<MarkdownSection<'_>> = raw_sections
+        .into_iter()
+        .filter_map(|(h, b)| {
+            let body = dedupe_section_body(b);
+            if h.is_none() && body.is_empty() {
+                None
+            } else {
+                let body_cost = if body.is_empty() {
+                    0
+                } else {
+                    estimator.estimate(&body.join("\n")).estimated
+                };
+                let weight = match_explicit_section_weight(h, weights)
+                    .unwrap_or_else(|| adaptive_section_weight(&body, body_cost));
+                Some(MarkdownSection {
+                    heading: h,
+                    body,
+                    weight,
+                })
+            }
+        })
+        .collect();
+
+    if sections.is_empty() {
+        return String::new();
+    }
+
+    let dedup_pairs: Vec<(Option<&str>, Vec<&str>)> = sections
+        .iter()
+        .map(|s| (s.heading, s.body.clone()))
+        .collect();
+    let dedup_rendered = render_sections(&dedup_pairs);
+    if estimator.estimate(&dedup_rendered).estimated <= max_tokens {
+        return dedup_rendered;
+    }
+
+    let n = sections.len();
+    let header_costs: Vec<u64> = sections
+        .iter()
+        .map(|s| {
+            s.heading
+                .map(|h| estimator.estimate(h).estimated.saturating_add(1))
+                .unwrap_or(0)
+        })
+        .collect();
+    let body_costs: Vec<u64> = sections
+        .iter()
+        .map(|s| {
+            if s.body.is_empty() {
+                0
+            } else {
+                estimator.estimate(&s.body.join("\n")).estimated
+            }
+        })
+        .collect();
+
+    // Reserve header costs and inter-section blank-line separators.
+    let sep_cost = u64::try_from(n.saturating_sub(1)).unwrap_or(0);
+    let reserved = header_costs
+        .iter()
+        .copied()
+        .fold(sep_cost, u64::saturating_add);
+    let mut remaining = max_tokens.saturating_sub(reserved);
+
+    // Weighted water-filling over section bodies.
+    let mut alloc = vec![0u64; n];
+    let mut locked = vec![false; n];
+    for i in 0..n {
+        if body_costs[i] == 0 {
+            locked[i] = true;
+        }
+    }
+
+    loop {
+        let total_w: u128 = sections
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !locked[*i])
+            .map(|(_, s)| u128::from(s.weight))
+            .sum();
+        if total_w == 0 || remaining == 0 {
+            break;
+        }
+
+        let mut locked_any = false;
+        for i in 0..n {
+            if locked[i] {
+                continue;
+            }
+            let fair_share =
+                u64::try_from((u128::from(remaining) * u128::from(sections[i].weight)) / total_w)
+                    .unwrap_or(u64::MAX);
+            if body_costs[i] <= fair_share {
+                alloc[i] = body_costs[i];
+                remaining = remaining.saturating_sub(body_costs[i]);
+                locked[i] = true;
+                locked_any = true;
+            }
+        }
+        if !locked_any {
+            let unlocked: Vec<usize> = (0..n).filter(|&i| !locked[i]).collect();
+            let mut distributed = 0u64;
+            let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(unlocked.len());
+            for &i in &unlocked {
+                let num = u128::from(remaining) * u128::from(sections[i].weight);
+                let share = u64::try_from(num / total_w).unwrap_or(0);
+                let rem = num % total_w;
+                alloc[i] = share;
+                distributed = distributed.saturating_add(share);
+                remainders.push((rem, i));
+            }
+            let mut leftover = remaining.saturating_sub(distributed);
+            remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, i) in remainders {
+                if leftover == 0 {
+                    break;
+                }
+                if alloc[i] < body_costs[i] {
+                    alloc[i] = alloc[i].saturating_add(1);
+                    leftover -= 1;
+                }
+            }
+            break;
+        }
+    }
+
+    // Trim each section's body lines in order to fit its allocated body token budget.
+    let mut owned_clips: Vec<Option<String>> = vec![None; n];
+    let mut kept_bodies: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for (i, sec) in sections.iter().enumerate() {
+        let mut kept: Vec<usize> = Vec::new();
+        let mut used = 0u64;
+        for (li, line) in sec.body.iter().enumerate() {
+            let line_cost = estimator.estimate(line).estimated.saturating_add(u64::from(!kept.is_empty()));
+            if used.saturating_add(line_cost) <= alloc[i] {
+                kept.push(li);
+                used = used.saturating_add(line_cost);
+            } else {
+                break;
+            }
+        }
+        if kept.is_empty() && !sec.body.is_empty() && alloc[i] >= 4 {
+            let clipped = clip_str_to_tokens(sec.body[0], alloc[i], estimator);
+            if !clipped.is_empty() {
+                owned_clips[i] = Some(clipped);
+                kept.push(0);
+            }
+        }
+        kept_bodies.push(kept);
+    }
+
+    let build_rendered = |kept_bodies: &[Vec<usize>], owned_clips: &[Option<String>]| -> String {
+        let mut blocks: Vec<String> = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut lines: Vec<&str> = Vec::with_capacity(kept_bodies[i].len() + 1);
+            if let Some(h) = sections[i].heading {
+                lines.push(h);
+            }
+            if let Some(clip) = &owned_clips[i] {
+                if !kept_bodies[i].is_empty() {
+                    lines.push(clip.as_str());
+                }
+            } else {
+                for &li in &kept_bodies[i] {
+                    lines.push(sections[i].body[li]);
+                }
+            }
+            if !lines.is_empty() {
+                blocks.push(lines.join("\n"));
+            }
+        }
+        blocks.join("\n\n")
+    };
+
+    // Deterministic overshoot safety loop: drop the last line from whichever section currently
+    // uses the most body tokens (preferring sections with >1 line before touching 1-line sections).
+    let mut rendered = build_rendered(&kept_bodies, &owned_clips);
+    while estimator.estimate(&rendered).estimated > max_tokens {
+        let body_tok = |i: usize| -> u64 {
+            if kept_bodies[i].is_empty() {
+                return 0;
+            }
+            if let Some(clip) = &owned_clips[i] {
+                return estimator.estimate(clip).estimated;
+            }
+            let joined = kept_bodies[i]
+                .iter()
+                .map(|&li| sections[i].body[li])
+                .collect::<Vec<_>>()
+                .join("\n");
+            estimator.estimate(&joined).estimated
+        };
+
+        let pick_multi = (0..n)
+            .filter(|&i| kept_bodies[i].len() > 1)
+            .max_by_key(|&i| (body_tok(i), kept_bodies[i].len()));
+        let pick = pick_multi.or_else(|| {
+            (0..n)
+                .filter(|&i| !kept_bodies[i].is_empty())
+                .max_by_key(|&i| body_tok(i))
+        });
+
+        match pick {
+            Some(idx) => {
+                kept_bodies[idx].pop();
+                if kept_bodies[idx].is_empty() {
+                    owned_clips[idx] = None;
+                }
+                rendered = build_rendered(&kept_bodies, &owned_clips);
+            }
+            None => {
+                return clip_str_to_tokens(&rendered, max_tokens, estimator);
+            }
+        }
+    }
+
+    rendered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

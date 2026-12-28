@@ -418,3 +418,152 @@ fn causal_overlay_multivalued_attrs_are_configurable_and_domain_general() {
     let svc = overlay.entity_dossier("svc", 8).join("\n");
     assert!(svc.contains("zone-a") && svc.contains("zone-b"));
 }
+
+#[test]
+fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
+    use compressllm_core::packing::{pack_markdown_sections, pack_markdown_sections_with_weights};
+
+    let est = DefaultHeuristicEstimator;
+
+    // 1. Within-budget passthrough is verbatim.
+    let small = "## People\n- Alice | lead\n\n## Tasks\n- T-1: ship";
+    assert_eq!(pack_markdown_sections(small, 200, &est), small);
+    assert_eq!(pack_markdown_sections(small, 0, &est), "");
+
+    // 2. Four ~500-token sections packed to 1,000 tokens preserve all 4 headings & body content.
+    let make_section = |title: &str, prefix: &str, count: usize| -> String {
+        let mut s = format!("## {title}\n");
+        for i in 0..count {
+            s.push_str(&format!(
+                "- {prefix}-{i:02}: owner=Person{i} status=active detail=alpha_beta_gamma_delta_epsilon_zeta_eta\n"
+            ));
+        }
+        s
+    };
+    let doc = [
+        make_section("People & Entities", "PPL", 24),
+        make_section("Rules & Scope", "RUL", 24),
+        make_section("Decisions & Facts", "DEC", 24),
+        make_section("Tasks & Frontier", "TSK", 24),
+    ]
+    .join("\n");
+    assert!(est.estimate(&doc).estimated > 1500);
+
+    let packed = pack_markdown_sections(&doc, 1000, &est);
+    let used = est.estimate(&packed).estimated;
+    assert!(used <= 1000, "exceeded 1000 tokens: {used}");
+    for heading in [
+        "## People & Entities",
+        "## Rules & Scope",
+        "## Decisions & Facts",
+        "## Tasks & Frontier",
+    ] {
+        assert!(packed.contains(heading), "missing heading {heading} in:\n{packed}");
+    }
+    for prefix in ["PPL-00", "RUL-00", "DEC-00", "TSK-00"] {
+        assert!(packed.contains(prefix), "missing entry {prefix} in:\n{packed}");
+    }
+
+    // 3. Water-filling redistributes surplus from a tiny section to larger sections.
+    let unbalanced = format!(
+        "## Tiny\n- one\n\n{}",
+        make_section("Big", "BIG", 30)
+    );
+    let wb = pack_markdown_sections(&unbalanced, 400, &est);
+    assert!(est.estimate(&wb).estimated <= 400);
+    assert!(wb.contains("- one"));
+    let big_lines = wb.lines().filter(|l| l.starts_with("- BIG-")).count();
+    assert!(big_lines > 10, "expected surplus to fund >10 BIG lines, got {big_lines}");
+
+    // 4. Custom weights allocate proportionally more lines to higher-weighted sections.
+    let weighted_doc = [
+        make_section("Minor Notes", "MIN", 20),
+        make_section("Critical Decisions", "CRT", 20),
+    ]
+    .join("\n");
+    let weighted = pack_markdown_sections_with_weights(
+        &weighted_doc,
+        400,
+        &est,
+        &[("minor", 1), ("critical", 4)],
+    );
+    assert!(est.estimate(&weighted).estimated <= 400);
+    let min_lines = weighted.lines().filter(|l| l.starts_with("- MIN-")).count();
+    let crt_lines = weighted.lines().filter(|l| l.starts_with("- CRT-")).count();
+    assert!(
+        crt_lines > min_lines,
+        "expected critical ({crt_lines}) > minor ({min_lines}) under 4:1 weights"
+    );
+
+    // 5. Workload-adaptive weighting (no explicit weights): dense structured section beats filler prose.
+    let mut dense = String::from("## Section A\n");
+    let mut prose = String::from("## Section B\n");
+    for i in 0..20 {
+        dense.push_str(&format!(
+            "- ID-{i:02} | Alice | status=active | 2026-12-28 | src/auth.rs:42 exit=1\n"
+        ));
+        prose.push_str(&format!(
+            "- ({i}) The team discussed general ideas and thoughts about things over coffee.\n"
+        ));
+    }
+    let mixed = format!("{prose}\n{dense}");
+    let adaptive = pack_markdown_sections(&mixed, 300, &est);
+    assert!(est.estimate(&adaptive).estimated <= 300);
+    let dense_kept = adaptive.lines().filter(|l| l.starts_with("- ID-")).count();
+    let prose_kept = adaptive.lines().filter(|l| l.contains("discussed general ideas")).count();
+    assert!(
+        dense_kept > prose_kept,
+        "expected adaptive packer to favor dense structured lines ({dense_kept}) over prose ({prose_kept})"
+    );
+
+    // 6. Fallback to ### headings and exact dedup inside sections.
+    let dup = "### Alpha\n- duplicate entry alpha beta gamma\n- duplicate entry alpha beta gamma\n- keep alpha\n### Beta\n- beta entry";
+    let dup_budget = est.estimate(dup).estimated - 1;
+    let dup_packed = pack_markdown_sections(dup, dup_budget, &est);
+    assert!(est.estimate(&dup_packed).estimated <= dup_budget);
+    assert_eq!(dup_packed.matches("- duplicate entry alpha beta gamma").count(), 1);
+    assert!(dup_packed.contains("- keep alpha") && dup_packed.contains("- beta entry"));
+    let dup_tight = pack_markdown_sections(dup, 10, &est);
+    assert!(est.estimate(&dup_tight).estimated <= 10);
+}
+
+#[cfg(feature = "bpe")]
+#[test]
+fn laminar_section_packer_enforces_exact_cl100k_budget() {
+    use compressllm_core::TiktokenEstimator;
+    use compressllm_core::packing::pack_markdown_sections_with_weights;
+
+    let est = TiktokenEstimator::cl100k_base().unwrap();
+    let make_sec = |title: &str, pfx: &str| {
+        let mut s = format!("## {title}\n");
+        for i in 0..30 {
+            s.push_str(&format!(
+                "- {pfx}-{i}: Alice Chen | Principal SRE | Northwind Labs | deploy freeze until 2027-03-15\n"
+            ));
+        }
+        s
+    };
+    let doc = [
+        make_sec("People & Entities", "P"),
+        make_sec("Rules & Scope", "R"),
+        make_sec("Decisions & Facts", "D"),
+        make_sec("Tasks & Frontier", "T"),
+    ]
+    .join("\n");
+    let packed = pack_markdown_sections_with_weights(
+        &doc,
+        512,
+        &est,
+        &[("People", 20), ("Rules", 25), ("Decisions", 30), ("Tasks", 25)],
+    );
+    let tok = est.estimate(&packed).estimated;
+    assert!(tok <= 512, "cl100k overshoot: {tok}");
+    for heading in [
+        "## People & Entities",
+        "## Rules & Scope",
+        "## Decisions & Facts",
+        "## Tasks & Frontier",
+    ] {
+        assert!(packed.contains(heading), "missing {heading} under cl100k");
+    }
+}

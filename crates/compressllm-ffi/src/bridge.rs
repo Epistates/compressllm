@@ -80,6 +80,12 @@ pub enum BridgeCommand {
         max_tokens: u64,
         planner: Option<HandoffPlanner>,
     },
+    PackSections {
+        text: String,
+        max_tokens: u64,
+        #[serde(default)]
+        weights: Vec<(String, u32)>,
+    },
     IngestTurn {
         #[serde(default)]
         branch_id: Option<u64>,
@@ -472,6 +478,27 @@ impl SessionBridge {
                 );
                 let tokens = self.estimator.estimate(&text).estimated;
                 BridgeResponse::success(json!({"text":text, "estimated_tokens":tokens}), Vec::new())
+            }
+            BridgeCommand::PackSections {
+                text,
+                max_tokens,
+                weights,
+            } => {
+                let weight_refs: Vec<(&str, u32)> = weights
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let packed = compressllm_core::packing::pack_markdown_sections_with_weights(
+                    &text,
+                    max_tokens,
+                    self.estimator.as_ref(),
+                    &weight_refs,
+                );
+                let tokens = self.estimator.estimate(&packed).estimated;
+                BridgeResponse::success(
+                    json!({"text": packed, "estimated_tokens": tokens}),
+                    Vec::new(),
+                )
             }
             BridgeCommand::IngestTurn {
                 branch_id,
@@ -1223,6 +1250,45 @@ mod tests {
         command["planner"] = Value::Null;
         assert_eq!(stale["text"], call(command)["text"]);
         assert_eq!(call(json!({"op":"stats"})), before);
+    }
+
+    #[test]
+    fn pack_sections_preserves_all_headings_and_obeys_budget() {
+        let mut bridge =
+            SessionBridge::from_config_json(Some(&cfg(json!({"estimator":"heuristic"})))).unwrap();
+        let make = |title: &str, pfx: &str| {
+            let mut s = format!("## {title}\n");
+            for i in 0..20 {
+                s.push_str(&format!("- {pfx}-{i}: active rule detail alpha beta gamma delta\n"));
+            }
+            s
+        };
+        let doc = [
+            make("People", "P"),
+            make("Rules", "R"),
+            make("Decisions", "D"),
+            make("Tasks", "T"),
+        ]
+        .join("\n");
+        let resp: BridgeResponse = serde_json::from_str(
+            &bridge.execute_json(
+                &json!({
+                    "op": "pack_sections",
+                    "text": doc,
+                    "max_tokens": 160,
+                    "weights": [["People", 20], ["Rules", 25], ["Decisions", 30], ["Tasks", 25]]
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert!(resp.ok, "{:?}", resp.error);
+        let data = resp.data.unwrap();
+        let text = data["text"].as_str().unwrap();
+        assert!(data["estimated_tokens"].as_u64().unwrap() <= 160);
+        for heading in ["## People", "## Rules", "## Decisions", "## Tasks"] {
+            assert!(text.contains(heading), "missing {heading} in:\n{text}");
+        }
     }
 
     #[test]
