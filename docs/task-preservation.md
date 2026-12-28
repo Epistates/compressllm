@@ -77,6 +77,19 @@ for case_id in 6028 5414; do
 done
 ```
 
+### v0.4 (`81bb56b`) local Qwen4 pilot comparison
+
+Re-ran both pilot cases on December 28, 2026 against the same loaded `qwen/qwen4-35b-a3b` (`@4bit`, `context_length=100,306`) using the verified v0.4 bundle (`handoffs-45f780b340ca6830b724026f624d513a6b734f754fd897fe215fcae38648048a.json`, library SHA-256 prefix `ea13ee633dcb`), with zero errors and 24 calls per task:
+
+| Task | Revision | PRE (full history) | 1,024 cap | 4,096 cap | Total s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `psf__requests-6028` | v0.3.2 (`34f372`) | Fail · 9,824 in | Fail · 1,373 in | Fail · 2,489 in | 31.3 |
+| `psf__requests-6028` | v0.4 (`45f780`) | Fail · 9,824 in | Fail · 1,393 in | Fail · 2,489 in | 21.7 |
+| `psf__requests-5414` | v0.3.2 (`34f372`) | Pass · 7,760 in | Pass · 1,327 in | Pass · 2,876 in | 19.7 |
+| `psf__requests-5414` | v0.4 (`45f780`) | Pass · 7,760 in | Pass · 1,382 in | Pass · 2,876 in | 16.6 |
+
+Both revisions preserved the sole passing control (`psf__requests-5414`, `0/1` stable damage, 95% Wilson interval `0–79.3%`), and both failed `psf__requests-6028` across all three arms. As before, the 4,096-token handoffs were identical between v0.3.2 and v0.4 while `1,024`-token handoffs shifted slightly (`+20` / `+55` first-request input tokens).
+
 ## General E1 run on a disposable Linux worker
 
 **Execution runs untrusted repository code, package builds, tests and model-selected shell commands.** Keep this outside normal CI and off developer machines. Use an isolated, unprivileged worker with resource limits, no host mounts or long-lived credentials, and restricted egress. Route inference through a scoped proxy with a short-lived, budget-limited token. The harness also needs repository archives and package downloads. Treat all files in the worker, including logs and results, as untrusted.

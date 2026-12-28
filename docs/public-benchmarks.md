@@ -136,6 +136,33 @@ Measured locally on December 27, 2026 at commit `81bb56b` using Python 3.13.18 w
 | AptLLM `pins` / `continuity` | `challenges/{pins,continuity}/check.sh` | `pins`: 9/9 tests, retention 28.17%, overflows 46; `continuity`: 13/13, current 77.78%, standing 68.52% |
 | AptLLM `coding` / `recovery` | `challenges/{coding,recovery}/check.sh` | `coding`: 13/13, linked 52.31%, locations 97.22%; `recovery`: 11/11, available 58.33%, first 51.39% |
 
+### Local Qwen4 inference snapshot (`81bb56b`, December 28, 2026)
+
+Authorized local inference against LM Studio (`qwen/qwen4-35b-a3b@4bit`, `context_length=100,306`, `parallel=4`). **No fresh/reserved histories were spent and no public leaderboard rank is claimed.**
+
+#### Compact-Bench E1 local Qwen4 pilot (`psf__requests-6028`, `psf__requests-5414`)
+
+Using bundle `handoffs-45f780b340ca6830b724026f624d513a6b734f754fd897fe215fcae38648048a.json` (`errors: []`, 24 calls/task):
+- `psf__requests-6028`: PRE Fail (`9,824` first-in), `1,024` Fail (`1,393` in), `4,096` Fail (`2,489` in), `21.7s` (matches v0.3.2).
+- `psf__requests-5414` (snapshot already passes): PRE Pass (`7,760` in), `1,024` Pass (`1,382` in), `4,096` Pass (`2,876` in), `16.6s` (`0/1` stable damage, 95% Wilson `0–79.3%`, matches v0.3.2).
+
+Full comparison table in [task-preservation.md](task-preservation.md#v04-81bb56b-local-qwen4-pilot-comparison).
+
+#### CompactBench Practice 2.0.1 — reused dev histories `26–29` (1,024 `cl100k_base` tok, 5 cycles)
+
+Run via upstream `compactbench.runner.cycle.execute_cycle` and `compute_metrics` with `temperature=0`, `reasoning_effort="none"`, strictly archive-free (cycles 1–4 see only `previous_artifact` + new turns), and `0` budget violations across all arms:
+
+| Arm | Score | 95% CI | Non-continuity (7 fam.) | Trap | Stale | Hall. | Decay (C0 → C4) | Reader err | Mean tok | Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v04_rust_standalone` (0 LLM writer calls) | 12.33% | [9.63%, 15.17%] | 12.29% | 3.31% | 2.68% | 4.00% | +7.23 pp (17.78 → 12.33) | 3.98% | 1,016.0 | 9.7s |
+| `starter_template` (1 Qwen4 call/cycle) | 54.71% | [47.20%, 59.47%] | 60.54% | 8.29% | 8.72% | 12.00% | −0.28 pp (58.25 → 55.32) | 0.80% | 1,004.5 | 454.5s |
+| `v04_reasoning_trace_hybrid` (256-tok Rust anchors + 4-slot prompt, 1 Qwen4 call/cycle) | **58.10%** | [52.73%, 62.19%] | **64.08%** | **4.42%** | 10.07% | 20.00% | +21.11 pp (69.93 → 48.95) | **0.27%** | 1,016.0 | 587.5s |
+
+- `v04_reasoning_trace_hybrid` beat `starter_template` on all 4 reused histories (`+3.38 pp` overall, `+3.53 pp` excluding `task_continuity`), nearly halved `trap_rate` (`8.29% → 4.42%`), and reached **69.93%** at Cycle 0 (`+11.67 pp` vs `58.25%`).
+- Per-family delta (`hybrid − template`): `conditional_scope` `+20.03 pp` (69.23% vs 49.20%), `buried_constraint` `+13.39 pp` (65.72% vs 52.33%), `reference_resolution` `+7.50 pp` (47.50% vs 40.00%), `numeric_precision` `+4.50 pp` (78.57% vs 74.07%), `task_continuity` `+2.31 pp` (16.20% vs 13.89%), `provenance_authority` `0.00 pp` (82.50%), `decision_override` `−3.45 pp` (63.79% vs 67.24%), `entity_confusion` `−17.23 pp` (41.24% vs 58.47%).
+- Writer/reader tokens: `v04_rust_standalone` `0+0` / `115,156+2,857`; `starter_template` `330,204+24,001` / `103,273+3,235`; `v04_reasoning_trace_hybrid` `341,912+38,120` / `104,953+3,634`.
+- **Key failure mode observed:** `v04_reasoning_trace_hybrid` dropped from `69.93%` at Cycle 0 to `48.95%` at Cycle 4 (`+21.11 pp` decay) and regressed `−17.23 pp` on `entity_confusion` while saturating `1,016.0` tokens (`38.1k` vs `24.0k` writer completion tokens). Tighter `Falsified Attempts` / `FACT_SLOT:` budgeting and tail-truncation protection are needed before spending fresh histories.
+
 ## Next decision
 
 For a standalone candidate, first require a repeatable gain outside task continuity on already used Practice histories, with no increase in trap selections. Freeze the writer before spending fresh cases. For the harness, prioritize E1 task preservation and the cost of resuming work. The new transport only matters to that outcome if the host can identify the right work or recover it from unlabelled history. No official submission or held-out run was made in this pass.
