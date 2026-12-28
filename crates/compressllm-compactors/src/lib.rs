@@ -28,7 +28,8 @@ pub use checkpoint::{
     FallbackReason, FoldControllerReceipt, FoldEvidence, MAX_RECEIPT_RECORDS,
     REASONING_TRACE_REWRITE_PROMPT, REWRITE_PROMPT, ReceiptEntry, ReceiptKey, RewriteOutcome,
     RewriteVerdict, SelectionReason, Tier0Evidence, ToolEvent, ToolOutcomeKind, WorkNotes,
-    select_checkpoint_candidate, verify_rewrite, verify_rewrite_with_errors,
+    decode_receipt_work_key, encode_receipt_work_key, select_checkpoint_candidate, verify_rewrite,
+    verify_rewrite_with_errors,
 };
 pub use ecc_stages::{
     CheckTriangle, LocalTriangleEccStage, TriangleAuditPlan, sample_check_triangles,

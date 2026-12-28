@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use compressllm_core::{
-    AtomId, BlobId, BlobKind, Checkpoint, TokenEstimator, clip_chars,
+    AtomId, BlobId, BlobKind, Checkpoint, EntityId, HandleId, TokenEstimator, clip_chars,
     ecc::{
         DeterministicEcc, DroppedLiteral, EccVerdict, EntityFailureState, EntityOutcomeKind,
         PolarityMismatch,
     },
     evidence::Evidence,
     keep_ends,
+    kernel::{Verification, WorkItem, WorkKind, WorkStatus, WorkUpdate, WorkspaceRevision},
     segment::LogicalAtom,
 };
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,144 @@ with their exact error or denial reason so they are not retried blindly.\n\
 pub const FOLD_CONTROLLER_RECEIPT_VERSION: u32 = 1;
 /// Default bound on unresolved failure/denial records carried in a [`FoldControllerReceipt`].
 pub const MAX_RECEIPT_RECORDS: usize = 64;
+/// Prefix used when encoding [`ReceiptEntry`] records as Layer 1 `WorkUpdate` / `Verification` keys.
+const RECEIPT_WORK_KEY_PREFIX: &str = "receipt";
+/// Maximum byte length accepted by `compressllm_core::kernel::WorkUpdate::validate`.
+const MAX_WORK_KEY_LEN: usize = 96;
+
+fn sanitize_key_segment(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+            out.push(char::from(b));
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
+fn sanitize_key_path(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_key_segment(s, "seg"))
+        .collect();
+    if parts.is_empty() {
+        "unknown".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn outcome_tag(outcome: ToolOutcomeKind) -> &'static str {
+    match outcome {
+        ToolOutcomeKind::Success => "s",
+        ToolOutcomeKind::Failed => "f",
+        ToolOutcomeKind::Denied => "d",
+    }
+}
+
+fn parse_outcome_tag(tag: &str) -> Option<ToolOutcomeKind> {
+    match tag {
+        "s" => Some(ToolOutcomeKind::Success),
+        "f" => Some(ToolOutcomeKind::Failed),
+        "d" => Some(ToolOutcomeKind::Denied),
+        _ => None,
+    }
+}
+
+fn trunc_ascii_prefix(s: &str, max_len: usize) -> &str {
+    &s[..s.len().min(max_len)]
+}
+
+fn trunc_path_tail(path: &str, max_len: usize) -> String {
+    if path.len() <= max_len {
+        return path.to_owned();
+    }
+    let start = path.len() - max_len;
+    let tail = path[start..].trim_start_matches('/');
+    if tail.is_empty() {
+        "path".to_owned()
+    } else {
+        tail.to_owned()
+    }
+}
+
+/// Encodes `(outcome, scope, call_id, path)` into a deterministic Layer 1 `WorkUpdate` key.
+///
+/// Keys strictly satisfy `WorkUpdate::validate` (`len <= 96`, non-empty `/`-separated segments,
+/// bytes in `[A-Za-z0-9_.-]`). Normal keys round-trip losslessly via [`decode_receipt_work_key`];
+/// overlong keys are deterministically bounded with an 8-hex-char `blake3` digest to avoid
+/// collisions.
+#[must_use]
+pub fn encode_receipt_work_key(
+    outcome: ToolOutcomeKind,
+    scope: &str,
+    call_id: &str,
+    path: &str,
+) -> String {
+    let tag = outcome_tag(outcome);
+    let scope_seg = sanitize_key_segment(scope, "default");
+    let call_seg = sanitize_key_segment(call_id, "call");
+    let path_seg = sanitize_key_path(path);
+    let candidate = format!("{RECEIPT_WORK_KEY_PREFIX}/{tag}/{scope_seg}/{call_seg}/{path_seg}");
+    if candidate.len() <= MAX_WORK_KEY_LEN {
+        return candidate;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(scope.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(call_id.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(path.as_bytes());
+    let digest = hasher.finalize().to_hex();
+    let hash8 = &digest.as_str()[..8];
+
+    let scope_short = trunc_ascii_prefix(&scope_seg, 20);
+    let call_base = trunc_ascii_prefix(&call_seg, 11);
+    let call_short = format!("{call_base}-{hash8}");
+    // Prefix: "receipt/{tag}/{scope_short}/{call_short}/"
+    let fixed_len = RECEIPT_WORK_KEY_PREFIX.len()
+        + 1
+        + tag.len()
+        + 1
+        + scope_short.len()
+        + 1
+        + call_short.len()
+        + 1;
+    let remaining = MAX_WORK_KEY_LEN.saturating_sub(fixed_len).max(1);
+    let path_short = trunc_path_tail(&path_seg, remaining);
+    format!("{RECEIPT_WORK_KEY_PREFIX}/{tag}/{scope_short}/{call_short}/{path_short}")
+}
+
+/// Decodes a key produced by [`encode_receipt_work_key`] back into `(outcome, scope, call_id, path)`.
+#[must_use]
+pub fn decode_receipt_work_key(key: &str) -> Option<(ToolOutcomeKind, String, String, String)> {
+    let mut parts = key.splitn(5, '/');
+    let prefix = parts.next()?;
+    let tag = parts.next()?;
+    let scope = parts.next()?;
+    let call_id = parts.next()?;
+    let path = parts.next()?;
+    if prefix != RECEIPT_WORK_KEY_PREFIX
+        || scope.is_empty()
+        || call_id.is_empty()
+        || path.is_empty()
+    {
+        return None;
+    }
+    let outcome = parse_outcome_tag(tag)?;
+    Some((outcome, scope.to_owned(), call_id.to_owned(), path.to_owned()))
+}
 
 /// Host-recorded outcome of a tool call. Never inferred from model prose or stdout text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -158,6 +297,54 @@ impl ReceiptEntry {
             output_ref: self.output_ref.clone(),
         }
     }
+
+    /// Canonical Layer 1 `WorkUpdate` / `Verification` key for this entry.
+    #[must_use]
+    pub fn work_key(&self) -> String {
+        encode_receipt_work_key(self.outcome, &self.scope, &self.call_id, &self.path)
+    }
+
+    /// Checkout-scoped resource entity dependency avoiding cross-checkout and casual-mention
+    /// staleness collisions inside `SessionKernel`.
+    #[must_use]
+    pub fn scoped_resource_entity(&self) -> EntityId {
+        let scope = if self.scope.is_empty() {
+            "default"
+        } else {
+            self.scope.as_str()
+        };
+        let target = if self.path.is_empty() {
+            self.call_id.as_str()
+        } else {
+            self.path.as_str()
+        };
+        EntityId::Resource(format!("{scope}::{target}"))
+    }
+
+    /// Converts this entry into a host-bound Layer 1 [`Verification`] stamped with `revision`.
+    #[must_use]
+    pub fn to_verification(&self, revision: WorkspaceRevision) -> Verification {
+        Verification {
+            key: self.work_key(),
+            revision,
+            passed: matches!(self.outcome, ToolOutcomeKind::Success),
+            depends_on: vec![self.scoped_resource_entity()],
+        }
+    }
+
+    /// Converts this entry into a Layer 1 [`WorkUpdate`] bound to `source`.
+    #[must_use]
+    pub fn to_work_update(&self, source: HandleId) -> WorkUpdate {
+        WorkUpdate {
+            key: self.work_key(),
+            source,
+            kind: match self.outcome {
+                ToolOutcomeKind::Success => WorkKind::Resolved,
+                ToolOutcomeKind::Failed | ToolOutcomeKind::Denied => WorkKind::RejectedAttempt,
+            },
+            depends_on: vec![self.scoped_resource_entity()],
+        }
+    }
 }
 
 /// Serializable, versioned controller receipt carried outside editable checkpoint prose.
@@ -208,6 +395,96 @@ impl FoldControllerReceipt {
             .iter()
             .map(ReceiptEntry::to_entity_state)
             .collect()
+    }
+
+    /// Converts all unresolved receipt entries into host-bound Layer 1 [`Verification`] records.
+    #[must_use]
+    pub fn to_verifications(&self, revision: WorkspaceRevision) -> Vec<Verification> {
+        self.unresolved
+            .iter()
+            .map(|entry| entry.to_verification(revision))
+            .collect()
+    }
+
+    /// Converts all unresolved receipt entries into Layer 1 [`WorkUpdate`] records anchored to `source`.
+    #[must_use]
+    pub fn to_work_updates(&self, source: HandleId) -> Vec<WorkUpdate> {
+        self.unresolved
+            .iter()
+            .map(|entry| entry.to_work_update(source))
+            .collect()
+    }
+
+    /// Projects live unresolved failures and denials from `SessionKernel::work_items` into a
+    /// canonical Layer 0 [`FoldControllerReceipt`].
+    ///
+    /// Only `WorkStatus::Failed` items and `WorkStatus::Active` `WorkKind::RejectedAttempt` items
+    /// are included; `Passed`, `Resolved`, `Stale`, `Waiting`, `Due`, and non-failure active kinds
+    /// are skipped. Receipt-encoded keys round-trip their exact `(scope, path, call_id, outcome)`;
+    /// other kernel keys (for example `harness/tests`) are captured under `scope = "default"`.
+    #[must_use]
+    pub fn from_work_items<'a, I, F>(items: I, preview_for_handle: F) -> Self
+    where
+        I: IntoIterator<Item = WorkItem<'a>>,
+        F: Fn(HandleId) -> String,
+    {
+        let mut entries = Vec::new();
+        for item in items {
+            let include = item.status == WorkStatus::Failed
+                || (item.status == WorkStatus::Active
+                    && matches!(item.kind, WorkKind::RejectedAttempt));
+            if !include {
+                continue;
+            }
+            let handle_tag = format!("b{}-h{}", item.source.branch.0, item.source.seq);
+            let (outcome, scope, call_id, path) = match decode_receipt_work_key(item.key) {
+                Some((decoded_outcome, scope, call_id, path)) => {
+                    let outcome = if decoded_outcome == ToolOutcomeKind::Success {
+                        ToolOutcomeKind::Failed
+                    } else {
+                        decoded_outcome
+                    };
+                    (outcome, scope, call_id, path)
+                }
+                None => (
+                    ToolOutcomeKind::Failed,
+                    "default".to_owned(),
+                    handle_tag.clone(),
+                    item.key.to_owned(),
+                ),
+            };
+            entries.push(ReceiptEntry {
+                event_id: format!("work:{handle_tag}"),
+                scope,
+                path,
+                call_id,
+                tool_name: String::new(),
+                outcome,
+                preview: clip_chars(preview_for_handle(item.source).trim(), ERROR_LINE_CHARS),
+                output_ref: Some(format!("handle://{handle_tag}")),
+                visible_ranges: Vec::new(),
+            });
+        }
+        entries.sort_by(|a, b| {
+            a.scope
+                .cmp(&b.scope)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.call_id.cmp(&b.call_id))
+                .then_with(|| a.event_id.cmp(&b.event_id))
+        });
+
+        let mut overflow_dropped = 0usize;
+        if entries.len() > MAX_RECEIPT_RECORDS {
+            overflow_dropped = entries.len() - MAX_RECEIPT_RECORDS;
+            entries.drain(0..overflow_dropped);
+        }
+
+        Self {
+            schema_version: FOLD_CONTROLLER_RECEIPT_VERSION,
+            max_entries: MAX_RECEIPT_RECORDS,
+            unresolved: entries,
+            overflow_dropped,
+        }
     }
 }
 

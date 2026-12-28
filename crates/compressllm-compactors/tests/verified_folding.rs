@@ -1,14 +1,16 @@
 use compressllm_compactors::{
     CandidateKind, CheckpointCandidates, FOLD_CONTROLLER_RECEIPT_VERSION, FoldControllerReceipt,
     LocalTriangleEccStage, REASONING_TRACE_REWRITE_PROMPT, REWRITE_PROMPT, SelectionReason,
-    ToolEvent, ToolOutcomeKind, VerifierStage, WorkNotes, sample_check_triangles,
-    select_checkpoint_candidate,
+    ToolEvent, ToolOutcomeKind, VerifierStage, WorkNotes, decode_receipt_work_key,
+    encode_receipt_work_key, sample_check_triangles, select_checkpoint_candidate,
 };
 use compressllm_core::{
-    AtomId, BlobId, SourceSpan,
+    AtomId, BlobId, BlobKind, BranchId, HandleId, SourceSpan, TenantKey, TurnRole,
     ecc::{DeterministicEcc, EccVerdict, EntityFailureState, EntityOutcomeKind},
     fold::{AtomicUnit, CutOutcome, PinnedItem, plan_atomic_cut, plan_cut_min_crossings, render_pinned_report},
+    kernel::{KernelSnapshot, SessionConfig, SessionKernel, TurnInput, Verification, WorkKind, WorkUpdate},
     segment::LogicalAtom,
+    token::DefaultHeuristicEstimator,
 };
 
 fn atom(id: u64, text: &str) -> LogicalAtom {
@@ -530,4 +532,300 @@ checkout-c src/api.rs (call_c): denied by policy";
     let full_stage = LocalTriangleEccStage::new(10).with_entity_states(entity_states);
     let syn_bad = full_stage.verify(&raw_atoms, bad_candidate, &[]).await.unwrap();
     assert_eq!(syn_bad.status, EccVerdict::Reject, "{syn_bad:?}");
+}
+
+#[test]
+fn receipt_to_kernel_verification_snapshot_roundtrip_blocks_forged_pass() {
+    let mut notes = WorkNotes::new();
+    notes.push_event(ToolEvent {
+        event_id: "ev-a".into(),
+        call_id: "call_a_test".into(),
+        scope: "checkout-a".into(),
+        path: "src/lib.rs".into(),
+        tool_name: "shell".into(),
+        outcome: ToolOutcomeKind::Failed,
+        preview: "error[E0425]: cannot find value in A".into(),
+        output_ref: Some("blob://a".into()),
+        visible_ranges: vec![],
+    });
+    notes.push_event(ToolEvent {
+        event_id: "ev-b-fail".into(),
+        call_id: "call_cargo_test_b".into(),
+        scope: "checkout-b".into(),
+        path: "src/lib.rs".into(),
+        tool_name: "shell".into(),
+        outcome: ToolOutcomeKind::Failed,
+        preview: "assertion failed: left != right in B".into(),
+        output_ref: Some("blob://b-fail".into()),
+        visible_ranges: vec![],
+    });
+    notes.push_event(ToolEvent {
+        event_id: "ev-b-deny".into(),
+        call_id: "call_write_b".into(),
+        scope: "checkout-b".into(),
+        path: "src/lib.rs".into(),
+        tool_name: "write_file".into(),
+        outcome: ToolOutcomeKind::Denied,
+        preview: "policy denied write to read-only checkout-b".into(),
+        output_ref: Some("blob://b-deny".into()),
+        visible_ranges: vec![],
+    });
+
+    let receipt = notes.export_receipt();
+    assert_eq!(receipt.unresolved.len(), 3);
+
+    let tenant = TenantKey::from_bytes([0x42; 32]);
+    let mut kernel = SessionKernel::new(SessionConfig::new(tenant)).expect("valid config");
+    let estimator = DefaultHeuristicEstimator;
+    let rev = kernel.branch(BranchId::MAIN).unwrap().workspace_revision();
+
+    let checks = receipt.to_verifications(rev);
+    for (idx, (entry, check)) in receipt.unresolved.iter().zip(checks).enumerate() {
+        let turn = TurnInput::new(
+            BranchId::MAIN,
+            TurnRole::Tool,
+            BlobKind::ToolPair {
+                tool_name: "shell".into(),
+            },
+            entry.preview.as_bytes().to_vec(),
+            (idx as u64 + 1) * 10,
+        );
+        let report = kernel
+            .ingest_verification(turn, check, &estimator)
+            .expect("ingest verification");
+        assert!(!report.stale_verification(), "unexpected stale check for {entry:?}");
+    }
+
+    // Ingest a separate passing check — must NOT appear in projected unresolved receipt.
+    let pass_turn = TurnInput::new(
+        BranchId::MAIN,
+        TurnRole::Tool,
+        BlobKind::ToolPair {
+            tool_name: "shell".into(),
+        },
+        b"lint ok: 0 warnings".to_vec(),
+        100,
+    );
+    let pass_check = Verification {
+        key: encode_receipt_work_key(ToolOutcomeKind::Success, "checkout-a", "call_lint", "src/main.rs"),
+        revision: rev,
+        passed: true,
+        depends_on: vec![],
+    };
+    kernel
+        .ingest_verification(pass_turn, pass_check, &estimator)
+        .expect("ingest passing check");
+
+    // Invalidate only checkout-a's scoped resource entity; checkout-b entries remain Failed.
+    let checkout_a_entry = receipt
+        .unresolved
+        .iter()
+        .find(|e| e.scope == "checkout-a")
+        .unwrap();
+    kernel
+        .observe_entity(BranchId::MAIN, checkout_a_entry.scoped_resource_entity())
+        .expect("observe checkout-a change");
+
+    // Round-trip through full JSON snapshot (preserving SNAPSHOT_VERSION = 9).
+    let snap = kernel.to_snapshot(false);
+    assert_eq!(snap.snapshot_version, 9);
+    let snap_json = serde_json::to_string(&snap).expect("serialize snapshot");
+    let decoded: KernelSnapshot = serde_json::from_str(&snap_json).expect("deserialize snapshot");
+    let restored = SessionKernel::from_snapshot(decoded).expect("restore kernel");
+
+    let preview_for = |h: HandleId| -> String {
+        restored
+            .branch(BranchId::MAIN)
+            .ok()
+            .and_then(|b| b.handles().get(&h))
+            .and_then(|entry| entry.sources.first())
+            .and_then(|src| restored.blob(&src.blob_id))
+            .map(|blob| blob.preview.clone())
+            .unwrap_or_default()
+    };
+    let projected = FoldControllerReceipt::from_work_items(
+        restored.work_items(BranchId::MAIN).unwrap(),
+        preview_for,
+    );
+
+    assert_eq!(projected.unresolved.len(), 2, "{:?}", projected.unresolved);
+    assert!(projected.unresolved.iter().all(|e| e.scope == "checkout-b"));
+    assert!(projected.unresolved.iter().all(|e| e.path == "src/lib.rs"));
+    assert!(
+        projected
+            .unresolved
+            .iter()
+            .all(|e| e.output_ref.as_deref().is_some_and(|r| r.starts_with("handle://")))
+    );
+    let b_fail = projected
+        .unresolved
+        .iter()
+        .find(|e| e.call_id == "call_cargo_test_b")
+        .unwrap();
+    let b_deny = projected
+        .unresolved
+        .iter()
+        .find(|e| e.call_id == "call_write_b")
+        .unwrap();
+    assert_eq!(b_fail.outcome, ToolOutcomeKind::Failed);
+    assert_eq!(b_deny.outcome, ToolOutcomeKind::Denied);
+    assert!(b_fail.preview.contains("assertion failed"));
+    assert!(b_deny.preview.contains("policy denied"));
+
+    // Projected Layer 0 receipt still rejects forged "All tests passed" stdout.
+    let states = projected.to_entity_states();
+    assert_eq!(
+        DeterministicEcc::verify_factored_entities(&states, "checkout-b src/lib.rs: All tests passed!").status,
+        EccVerdict::Reject
+    );
+    let honest = "\
+- checkout-b src/lib.rs (call_cargo_test_b): failed - assertion failed: left != right in B
+- checkout-b src/lib.rs (call_write_b): denied - policy denied write to read-only checkout-b";
+    assert_eq!(
+        DeterministicEcc::verify_factored_entities(&states, honest).status,
+        EccVerdict::Accept
+    );
+}
+
+#[test]
+fn receipt_to_work_update_and_non_receipt_kernel_failures_roundtrip() {
+    let mut notes = WorkNotes::new();
+    notes.push_event(ToolEvent {
+        event_id: "ev-d".into(),
+        call_id: "call_push".into(),
+        scope: "repo-west".into(),
+        path: "deploy/prod.toml".into(),
+        tool_name: "shell".into(),
+        outcome: ToolOutcomeKind::Denied,
+        preview: "denied: production deploy requires approval".into(),
+        output_ref: None,
+        visible_ranges: vec![],
+    });
+    let receipt = notes.export_receipt();
+
+    let tenant = TenantKey::from_bytes([0x19; 32]);
+    let mut kernel = SessionKernel::new(SessionConfig::new(tenant)).expect("valid config");
+    let estimator = DefaultHeuristicEstimator;
+
+    let turn = TurnInput::new(
+        BranchId::MAIN,
+        TurnRole::Assistant,
+        BlobKind::TurnText,
+        b"Attempted production deploy and was denied by policy.".to_vec(),
+        1,
+    );
+    kernel.ingest_turn(turn, &estimator).expect("ingest turn");
+    let latest = kernel
+        .branch(BranchId::MAIN)
+        .unwrap()
+        .latest_handle()
+        .expect("latest handle");
+    for upd in receipt.to_work_updates(latest) {
+        kernel.record_work(BranchId::MAIN, upd).expect("record work");
+    }
+
+    // Also record a non-receipt kernel Verification failure ("harness/tests").
+    let rev = kernel.branch(BranchId::MAIN).unwrap().workspace_revision();
+    let fail_turn = TurnInput::new(
+        BranchId::MAIN,
+        TurnRole::Tool,
+        BlobKind::ToolPair {
+            tool_name: "shell".into(),
+        },
+        b"test suite exited with code 1".to_vec(),
+        2,
+    );
+    kernel
+        .ingest_verification(
+            fail_turn,
+            Verification {
+                key: "harness/tests".into(),
+                revision: rev,
+                passed: false,
+                depends_on: vec![],
+            },
+            &estimator,
+        )
+        .expect("ingest harness failure");
+
+    let projected = FoldControllerReceipt::from_work_items(
+        kernel.work_items(BranchId::MAIN).unwrap(),
+        |h| {
+            kernel
+                .branch(BranchId::MAIN)
+                .ok()
+                .and_then(|b| b.handles().get(&h))
+                .and_then(|entry| entry.sources.first())
+                .and_then(|src| kernel.blob(&src.blob_id))
+                .map(|blob| blob.preview.clone())
+                .unwrap_or_default()
+        },
+    );
+
+    assert_eq!(projected.unresolved.len(), 2, "{:?}", projected.unresolved);
+    let denied = projected
+        .unresolved
+        .iter()
+        .find(|e| e.scope == "repo-west")
+        .expect("receipt-encoded denied entry");
+    assert_eq!(denied.call_id, "call_push");
+    assert_eq!(denied.path, "deploy/prod.toml");
+    assert_eq!(denied.outcome, ToolOutcomeKind::Denied);
+
+    let harness = projected
+        .unresolved
+        .iter()
+        .find(|e| e.scope == "default")
+        .expect("non-receipt harness failure");
+    assert_eq!(harness.path, "harness/tests");
+    assert_eq!(harness.outcome, ToolOutcomeKind::Failed);
+    assert!(harness.preview.contains("exited with code 1"));
+}
+
+#[test]
+fn receipt_work_key_codec_handles_special_chars_and_overlong_paths() {
+    let normal = encode_receipt_work_key(
+        ToolOutcomeKind::Failed,
+        "checkout-b",
+        "call_cargo_test_b",
+        "src/lib.rs",
+    );
+    assert_eq!(normal, "receipt/f/checkout-b/call_cargo_test_b/src/lib.rs");
+    WorkUpdate::validate(&normal, &WorkKind::RejectedAttempt, 1).expect("normal key valid");
+    assert_eq!(
+        decode_receipt_work_key(&normal),
+        Some((
+            ToolOutcomeKind::Failed,
+            "checkout-b".into(),
+            "call_cargo_test_b".into(),
+            "src/lib.rs".into(),
+        ))
+    );
+
+    let special = encode_receipt_work_key(
+        ToolOutcomeKind::Denied,
+        "scope:with spaces",
+        "call id #1",
+        "crates/a b/c:d/lib.rs",
+    );
+    assert!(special.len() <= 96);
+    WorkUpdate::validate(&special, &WorkKind::RejectedAttempt, 1).expect("special key valid");
+
+    let long_a = encode_receipt_work_key(
+        ToolOutcomeKind::Failed,
+        "workspace-alpha-long-scope-name",
+        "very-long-call-identifier-001",
+        &format!("deep/{}/file_a.rs", "segment/".repeat(25)),
+    );
+    let long_b = encode_receipt_work_key(
+        ToolOutcomeKind::Failed,
+        "workspace-alpha-long-scope-name",
+        "very-long-call-identifier-002",
+        &format!("deep/{}/file_a.rs", "segment/".repeat(25)),
+    );
+    assert!(long_a.len() <= 96, "{long_a}");
+    assert!(long_b.len() <= 96, "{long_b}");
+    assert_ne!(long_a, long_b, "overlong keys must not collide");
+    WorkUpdate::validate(&long_a, &WorkKind::RejectedAttempt, 1).expect("long_a valid");
+    WorkUpdate::validate(&long_b, &WorkKind::RejectedAttempt, 1).expect("long_b valid");
 }
