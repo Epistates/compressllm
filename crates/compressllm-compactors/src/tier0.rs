@@ -191,16 +191,26 @@ impl Tier0Deterministic {
     }
 
     /// Zero-LLM extractive compaction preserving error polarity, exit codes, modified resources,
-    /// and explicit `[tag]` citations so `SpanAligner` binds cleanly with `ExactCitation`.
-    pub fn compact_job_deterministic(&self, job: &CompactionJob) -> CompactionDraft {
+    /// and explicit `[tag]` citations using the supplied [`TokenEstimator`].
+    pub fn compact_job_deterministic_with(
+        &self,
+        job: &CompactionJob,
+        estimator: &dyn TokenEstimator,
+    ) -> CompactionDraft {
         CompactionDraft {
             text: compressllm_core::evidence::summarize(
                 &job.tagged_atoms,
                 true,
                 job.budget_tokens,
-                &compressllm_core::DefaultHeuristicEstimator,
+                estimator,
             ),
             fact_slot_updates: Vec::new(),
         }
+    }
+
+    /// Zero-LLM extractive compaction preserving error polarity, exit codes, modified resources,
+    /// and explicit `[tag]` citations so `SpanAligner` binds cleanly with `ExactCitation`.
+    pub fn compact_job_deterministic(&self, job: &CompactionJob) -> CompactionDraft {
+        self.compact_job_deterministic_with(job, &compressllm_core::DefaultHeuristicEstimator)
     }
 }

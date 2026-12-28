@@ -23,6 +23,7 @@ pub mod handoff;
 pub mod kernel;
 pub mod message;
 pub mod overlay;
+pub mod packing;
 pub mod piece;
 pub mod ranking;
 pub mod segment;

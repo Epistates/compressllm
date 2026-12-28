@@ -3,7 +3,7 @@ use compressllm_core::{
     segment::LogicalAtom, segment::Segmenter,
 };
 
-use crate::segmenters::ast::enforce_mega_atom_bounds;
+use crate::segmenters::bounds::enforce_mega_atom_bounds;
 
 /// Segments structured JSON/YAML/CSV/Markdown-table blobs while preserving headers/key labels.
 #[derive(Clone, Debug, Default)]

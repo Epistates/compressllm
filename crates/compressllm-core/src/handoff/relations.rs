@@ -199,26 +199,52 @@ enum Field {
     Other,
 }
 
+impl Field {
+    fn as_str(self) -> &'static str {
+        match self {
+            Field::Owner => "owner",
+            Field::Status => "status",
+            Field::Value => "value",
+            Field::Rule => "rule",
+            Field::Options => "options",
+            Field::Other => "other",
+        }
+    }
+}
+
 /// Each edge points to an earlier node. A required source travels with its
 /// dependent. A revision retires superseded state under budget pressure.
 struct Node {
     rows: Range<usize>,
     field: Field,
+    subject_key: String,
     rank: u8,
     requires: SmallVec<usize, 1>,
     revises: Option<usize>,
 }
 
 impl Node {
-    fn single(i: usize, rank: u8) -> Self {
+    fn single(i: usize, rank: u8, subject_key: String) -> Self {
         Self {
             rows: i..i + 1,
             field: Field::Other,
+            subject_key,
             rank,
             requires: SmallVec::new(),
             revises: None,
         }
     }
+}
+
+fn infer_subject_key(text: &str, field: Field) -> String {
+    if let Some(s) = subject(text, field) {
+        return s;
+    }
+    let structural = crate::packing::extract_structural_subjects(text);
+    if let Some(first) = structural.into_iter().next() {
+        return first.to_ascii_lowercase();
+    }
+    "general".to_owned()
 }
 
 fn subject(text: &str, field: Field) -> Option<String> {
@@ -350,7 +376,11 @@ impl Graph {
             let r = &records[i];
             let id = nodes.len();
             let outcome = r.role == TurnRole::Tool && line_outcome(r.text).is_some();
-            let mut node = Node::single(i, r.priority(outcome));
+            let mut node = Node::single(
+                i,
+                r.priority(outcome),
+                infer_subject_key(body(r.text), Field::Other),
+            );
             let text = body(r.text);
             if let Some(end) = list_end(records, i) {
                 lists.add(id, topic(text));
@@ -381,6 +411,7 @@ impl Graph {
                     node.field = Field::Options;
                 } else {
                     claims.link(id, &mut node, text, records.get(i + 1));
+                    node.subject_key = infer_subject_key(text, node.field);
                 }
             }
             if r.role == TurnRole::User {
@@ -487,45 +518,72 @@ impl Graph {
     ) -> (Selection, u64) {
         let mut output = Selection::new(self.nodes.len());
         let mut used = 0;
-        let mut spent = BTreeMap::<Field, u64>::new();
         let (anchors, rest) = self
             .roots
             .split_at(self.roots.partition_point(|&i| self.nodes[i].rank >= 20));
+        let mut cat_counts = BTreeMap::<String, usize>::new();
+        let mut subj_counts = BTreeMap::<(String, String), usize>::new();
+        for &id in rest {
+            let node = &self.nodes[id];
+            if node.rank < 13 {
+                continue;
+            }
+            let cat = node.field.as_str().to_owned();
+            *cat_counts.entry(cat.clone()).or_default() += 1;
+            *subj_counts
+                .entry((cat, node.subject_key.clone()))
+                .or_default() += 1;
+        }
+        let fair_limit = budget.saturating_sub(reserve.max(budget / 16));
+        let mut laminar =
+            crate::packing::LaminarBudget::calibrated(fair_limit, &cat_counts, &subj_counts);
+
         for &id in anchors {
             let charge = self.try_commit(&[id], budget - used, cost, &mut output);
             used += charge;
-            *spent.entry(self.nodes[id].field).or_default() += charge;
+            let node = &self.nodes[id];
+            laminar.record_spend(node.field.as_str(), &node.subject_key, charge);
         }
         // Model proposals compete for space only after the protected sources.
         // Keep room for exact locators and a deterministic pass.
-        let limit = budget - reserve.max(budget / 8);
+        let limit = budget.saturating_sub(reserve.max(budget / 8));
         for group in &self.updates {
-            used += self.try_commit(group, limit.saturating_sub(used), cost, &mut output);
-        }
-        // Give each kind of state a share before allowing a burst of updates
-        // about one topic to consume the remaining space.
-        for fair in [true, false] {
-            for &id in rest {
-                let node = &self.nodes[id];
-                let limit = match node.rank {
-                    13.. => budget - reserve.max(budget / 16),
-                    _ if fair => continue,
-                    8.. => budget - reserve.max(budget / 3),
-                    _ => budget / 4,
-                };
-                let mut room = limit.saturating_sub(used);
-                if fair {
-                    let share = if node.field == Field::Options {
-                        budget / 3
-                    } else {
-                        budget / 5
-                    };
-                    room = room.min(share.saturating_sub(*spent.entry(node.field).or_default()));
-                }
-                let charge = self.try_commit(&[id], room, cost, &mut output);
-                used += charge;
-                *spent.entry(node.field).or_default() += charge;
+            let charge = self.try_commit(group, limit.saturating_sub(used), cost, &mut output);
+            used += charge;
+            if charge > 0
+                && let Some(&first_id) = group.first()
+            {
+                let node = &self.nodes[first_id];
+                laminar.record_spend(node.field.as_str(), &node.subject_key, charge);
             }
+        }
+        // Laminar-matroid fair pass: enforce nested global >= field >= subject caps
+        // calibrated from the active record distribution so one noisy topic cannot starve others.
+        for &id in rest {
+            let node = &self.nodes[id];
+            if node.rank < 13 {
+                continue;
+            }
+            let room = laminar
+                .available(node.field.as_str(), &node.subject_key)
+                .min(fair_limit.saturating_sub(used));
+            let charge = self.try_commit(&[id], room, cost, &mut output);
+            if charge > 0 {
+                used += charge;
+                laminar.record_spend(node.field.as_str(), &node.subject_key, charge);
+            }
+        }
+        // Work-conserving spillover pass: fill remaining headroom in priority order.
+        for &id in rest {
+            let node = &self.nodes[id];
+            let tier_limit = match node.rank {
+                13.. => fair_limit,
+                8.. => budget.saturating_sub(reserve.max(budget / 3)),
+                _ => budget / 4,
+            };
+            let room = tier_limit.saturating_sub(used);
+            let charge = self.try_commit(&[id], room, cost, &mut output);
+            used += charge;
         }
         (output, used)
     }
@@ -626,6 +684,7 @@ mod tests {
         .map(|text| Record {
             role: TurnRole::User,
             text,
+            repeat: None,
         });
         let graph = Graph::build(&records);
         assert!(graph.nodes[2].requires.is_empty());
@@ -643,6 +702,7 @@ mod tests {
         .map(|text| Record {
             role: TurnRole::User,
             text,
+            repeat: None,
         });
         let graph = Graph::build(&records);
         assert_eq!(graph.nodes[3].requires.as_slice(), &[2]);
@@ -665,6 +725,7 @@ mod tests {
         .map(|text| Record {
             role: TurnRole::User,
             text,
+            repeat: None,
         });
         let graph = Graph::build(&records);
         assert_eq!(graph.nodes[2].requires.as_slice(), &[1, 0]);

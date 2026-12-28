@@ -1,4 +1,6 @@
+#[cfg(feature = "ast")]
 pub mod ast;
+pub mod bounds;
 pub mod log;
 pub mod structured;
 
@@ -7,6 +9,7 @@ use compressllm_core::{
     segment::MAX_SEGMENTED_BLOB_BYTES, segment::Segmenter,
 };
 
+#[cfg(feature = "ast")]
 use self::ast::AstCodeSegmenter;
 use self::log::LogSegmenter;
 use self::structured::StructuredSegmenter;
@@ -14,6 +17,7 @@ use self::structured::StructuredSegmenter;
 /// Unified structure-aware `Segmenter` dispatching by `BlobKind` and source file extension.
 #[derive(Clone, Debug, Default)]
 pub struct CompositeSegmenter {
+    #[cfg(feature = "ast")]
     ast: AstCodeSegmenter,
     log: LogSegmenter,
     structured: StructuredSegmenter,
@@ -42,9 +46,15 @@ impl Segmenter for CompositeSegmenter {
                 .segment(blob_id, kind, bytes, page_token_limit, estimator);
         }
         match kind {
+            #[cfg(feature = "ast")]
             BlobKind::CodeSnapshot { uri, .. } => {
                 self.ast
                     .segment_code(blob_id, uri, bytes, page_token_limit, estimator)
+            }
+            #[cfg(not(feature = "ast"))]
+            BlobKind::CodeSnapshot { .. } => {
+                self.fallback
+                    .segment(blob_id, kind, bytes, page_token_limit, estimator)
             }
             BlobKind::LogOutput => {
                 self.log

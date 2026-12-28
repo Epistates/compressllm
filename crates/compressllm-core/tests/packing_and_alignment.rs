@@ -1,0 +1,420 @@
+use std::collections::BTreeMap;
+
+use compressllm_core::algebra::{ProvenanceConfidence, SensitivityTier, VersionVector};
+use compressllm_core::align::{SpanAligner, TaggedAtom};
+use compressllm_core::overlay::{CausalEdge, CausalOverlay};
+use compressllm_core::packing::{
+    LaminarBudget, MAX_FOLD_PERIOD, OverlapPackConfig, SpanFragment, detect_structural_signals,
+    fold_periodic_lines, fold_periodic_records, fold_periodic_text, pack_overlapping_spans,
+    pack_overlapping_spans_budgeted, structural_signal_score, suffix_prefix_overlap,
+};
+use compressllm_core::segment::LogicalAtom;
+use compressllm_core::types::{AtomId, BlobId, BlobKind, BranchId, HandleTable, SourceSpan};
+use compressllm_core::{
+    AuthorityTier, DefaultHeuristicEstimator, TokenEstimator, TurnRole, compact_handoff,
+};
+use smallvec::SmallVec;
+
+fn make_atom(idx: u32, text: &str) -> TaggedAtom {
+    let len = text.len() as u64;
+    TaggedAtom {
+        tag_index: idx,
+        authority: AuthorityTier::ToolOutput,
+        atom: LogicalAtom {
+            atom_id: AtomId(u64::from(idx)),
+            span: SourceSpan::new(
+                BlobId([idx as u8; 32]),
+                0..len,
+                1..2,
+                Some(AtomId(u64::from(idx))),
+            )
+            .unwrap(),
+            text: text.to_owned(),
+            label: None,
+        },
+        raw_tokens: 24,
+        kind: BlobKind::TurnText,
+        entities: SmallVec::new(),
+        deps: VersionVector::new(),
+    }
+}
+
+#[test]
+fn periodic_cycle_folding_handles_all_periods_1_through_8_and_preserves_boundaries() {
+    for period in 1..=MAX_FOLD_PERIOD {
+        let mut lines = vec!["HEADER: start build session".to_owned()];
+        let repeats = if period == 1 { 6 } else { 4 };
+        for _ in 0..repeats {
+            for offset in 0..period {
+                lines.push(format!("step_{period}_{offset}: retrying connection to node-1"));
+            }
+        }
+        // Trailing partial cycle when period >= 2 must be preserved verbatim.
+        if period >= 2 {
+            lines.push(format!("step_{period}_0: retrying connection to node-1"));
+        }
+        lines.push("FOOTER: final error=ECONNRESET exit=1".to_owned());
+
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let runs = fold_periodic_records(&refs, MAX_FOLD_PERIOD, |s| *s);
+        let folded_run = runs
+            .iter()
+            .find(|r| r.is_folded())
+            .unwrap_or_else(|| panic!("expected period-{period} cycle to fold"));
+        assert_eq!(folded_run.period, period);
+        assert_eq!(folded_run.repeats, repeats);
+
+        let rendered = fold_periodic_lines(&refs, MAX_FOLD_PERIOD);
+        assert_eq!(rendered.first().unwrap(), "HEADER: start build session");
+        assert_eq!(
+            rendered.last().unwrap(),
+            "FOOTER: final error=ECONNRESET exit=1"
+        );
+        assert!(
+            rendered.iter().any(|l| l.contains(&format!("[repeated ×{repeats}]"))),
+            "period {period} missing repetition marker: {rendered:?}"
+        );
+        assert!(
+            rendered.len() < lines.len(),
+            "period {period} did not shrink line count: {} vs {}",
+            rendered.len(),
+            lines.len()
+        );
+    }
+
+    // Least-period check: A A A A A A must report period 1, not 2 or 3.
+    let same = vec!["ping"; 6];
+    let runs = fold_periodic_records(&same, MAX_FOLD_PERIOD, |s| *s);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].period, 1);
+    assert_eq!(runs[0].repeats, 6);
+
+    // Convenience text wrapper preserves non-periodic text unchanged.
+    let text = "alpha\nbeta\ngamma";
+    assert_eq!(fold_periodic_text(text, MAX_FOLD_PERIOD), text);
+}
+
+#[test]
+fn compact_handoff_folds_periodic_retry_loops_preserving_endpoints() {
+    let est = DefaultHeuristicEstimator;
+    let mut turns: Vec<(TurnRole, &str)> = vec![(TurnRole::User, "Run integration checks.")];
+    for _ in 0..8 {
+        turns.push((TurnRole::Tool, "attempting reconnect to staging-db:5432"));
+        turns.push((TurnRole::Tool, "connection timed out after 500ms"));
+    }
+    turns.push((TurnRole::Tool, "test result: FAILED; exit=1"));
+
+    // Force packing below raw size so periodic folding kicks in.
+    let packed = compact_handoff("", turns, 120, &est);
+    assert!(est.estimate(&packed).estimated <= 120);
+    assert!(packed.contains("exit=1"), "missing final outcome:\n{packed}");
+    assert!(
+        packed.contains("repeated ×8") || packed.contains("attempting reconnect"),
+        "expected folded loop or preserved endpoint:\n{packed}"
+    );
+}
+
+#[test]
+fn overlap_graph_merges_losslessly_and_respects_order_and_budget() {
+    let est = DefaultHeuristicEstimator;
+
+    // 1. Ordered adjacent merging + containment dedup.
+    let frags = vec![
+        SpanFragment::new(0, "fn alpha() {\n    let x = 1;\n    let y = 2;").with_metadata("m0"),
+        SpanFragment::new(1, "let y = 2;\n    let z = x + y;\n    z").with_metadata("m1"),
+        SpanFragment::new(2, "let z = x + y;"), // fully contained duplicate
+        SpanFragment::new(3, "    let z = x + y;\n    z\n}").with_metadata("m3"),
+    ];
+    let originals: Vec<String> = frags.iter().map(|f| f.text.clone()).collect();
+    let cfg = OverlapPackConfig {
+        min_overlap_bytes: 8,
+        preserve_order: true,
+        separator: "\n---\n".to_owned(),
+    };
+    let merged = pack_overlapping_spans(frags, &cfg);
+    assert_eq!(merged.len(), 1);
+    for orig in &originals {
+        assert!(
+            merged[0].text.contains(orig.as_str()),
+            "missing literal substring {orig:?} in {:?}",
+            merged[0].text
+        );
+    }
+    assert_eq!(merged[0].metadata.as_deref(), Some("m0; m1; m3"));
+
+    // 2. Global Factor-2 SCS greedy merging out-of-order.
+    let unordered = vec![
+        SpanFragment::new(0, "gamma_delta_epsilon"),
+        SpanFragment::new(1, "alpha_beta_gamma_"),
+        SpanFragment::new(2, "_beta_gamma_delta"),
+    ];
+    let scs_cfg = OverlapPackConfig {
+        min_overlap_bytes: 4,
+        preserve_order: false,
+        separator: "\n".to_owned(),
+    };
+    let scs = pack_overlapping_spans(unordered.clone(), &scs_cfg);
+    assert_eq!(scs.len(), 1);
+    for u in &unordered {
+        assert!(scs[0].text.contains(&u.text), "missing {} in {}", u.text, scs[0].text);
+    }
+    assert_eq!(scs[0].text, "alpha_beta_gamma_delta_epsilon");
+
+    // 3. UTF-8 overlap boundary safety.
+    assert_eq!(suffix_prefix_overlap("エラー: 接続失敗", "接続失敗 (exit=1)"), "接続失敗".len());
+
+    // 4. Budgeted packing strictly stays within token limit.
+    let many = vec![
+        SpanFragment::new(0, "first_unique_block_payload_alpha_12345"),
+        SpanFragment::new(1, "second_unique_block_payload_beta_67890"),
+        SpanFragment::new(2, "third_unique_block_payload_gamma_abcde"),
+    ];
+    for budget in [0, 5, 16, 32, 128] {
+        let out = pack_overlapping_spans_budgeted(many.clone(), &cfg, budget, &est);
+        assert!(
+            est.estimate(&out).estimated <= budget,
+            "exceeded budget {budget}: {}",
+            est.estimate(&out).estimated
+        );
+    }
+}
+
+#[test]
+fn laminar_matroid_quotas_prevent_single_topic_flood_from_starving_others() {
+    let mut cat_counts = BTreeMap::new();
+    cat_counts.insert("status".to_owned(), 50);
+    cat_counts.insert("rule".to_owned(), 2);
+    cat_counts.insert("owner".to_owned(), 2);
+
+    let mut subj_counts = BTreeMap::new();
+    subj_counts.insert(("status".to_owned(), "NOISY-1".to_owned()), 48);
+    subj_counts.insert(("status".to_owned(), "QUIET-2".to_owned()), 2);
+    subj_counts.insert(("rule".to_owned(), "security".to_owned()), 2);
+    subj_counts.insert(("owner".to_owned(), "auth".to_owned()), 2);
+
+    let mut budget = LaminarBudget::calibrated(300, &cat_counts, &subj_counts);
+    // Each of 3 categories gets 100. Within status (2 subjects), NOISY-1 gets 50 and QUIET-2 gets 50.
+    assert_eq!(budget.category_cap("status"), 100);
+    assert_eq!(budget.subject_cap("status", "NOISY-1"), 50);
+    assert_eq!(budget.subject_cap("status", "QUIET-2"), 50);
+    assert!(budget.try_spend("status", "NOISY-1", 50));
+    assert!(!budget.try_spend("status", "NOISY-1", 1));
+    assert!(budget.try_spend("status", "QUIET-2", 50));
+    assert!(budget.try_spend("rule", "security", 100));
+    assert!(budget.try_spend("owner", "auth", 100));
+    assert_eq!(budget.global_remaining(), 0);
+
+    // End-to-end handoff: flood of 25 status updates on NOISY-1 must not displace a Rule or Owner.
+    let est = DefaultHeuristicEstimator;
+    let mut turns: Vec<(TurnRole, String)> = Vec::new();
+    turns.push((
+        TurnRole::User,
+        "Rule: never deploy without signing off security review.".to_owned(),
+    ));
+    turns.push((
+        TurnRole::User,
+        "AUTH-9 owner is Elena for token rotation.".to_owned(),
+    ));
+    for i in 1..=25 {
+        turns.push((
+            TurnRole::User,
+            format!("NOISY-1 is in progress step {i} awaiting mirror sync check."),
+        ));
+    }
+    turns.push((TurnRole::User, "QUIET-2 is blocked on schema migration.".to_owned()));
+    let refs: Vec<(TurnRole, &str)> = turns.iter().map(|(r, s)| (*r, s.as_str())).collect();
+    let packed = compact_handoff("", refs, 160, &est);
+    assert!(est.estimate(&packed).estimated <= 160);
+    assert!(
+        packed.contains("never deploy"),
+        "rule was starved by flood:\n{packed}"
+    );
+    assert!(
+        packed.contains("AUTH-9"),
+        "owner was starved by flood:\n{packed}"
+    );
+}
+
+#[test]
+fn non_english_structural_records_retain_priority_over_chatter() {
+    let cases = [
+        ("日本語で修正 src/auth/jwt.rs:42 を確認", true),
+        ("@@ -12,4 +12,6 @@\n+let retry = 3;", true),
+        ("测试失败 exit=101 请检查", true),
+        ("  --> src/kernel.rs:88:9", true),
+        ("部署日期 2026-12-28T14:30:00", true),
+        ("Fehler: TIMEOUT_MS=5000 überschritten", true),
+        ("이슈 PROJ-404 처리 완료", true),
+        ("validate_token() 呼び出し失敗", true),
+        ("承知いたしました", false),
+    ];
+    for (text, expect_structural) in cases {
+        let sig = detect_structural_signals(text);
+        let score = structural_signal_score(text);
+        if expect_structural {
+            assert!(sig.any() && score > 0, "missed structural signal in: {text}");
+        } else {
+            assert!(!sig.any() && score == 0, "false positive structural signal in: {text}");
+        }
+    }
+
+    // End-to-end handoff: non-English tool diagnostics beat plain filler lines under tight budget.
+    let est = DefaultHeuristicEstimator;
+    let mut turns = vec![(TurnRole::User, "障害の原因を確認してください。")];
+    for i in 0..15 {
+        turns.push((TurnRole::Tool, "確認中です少々お待ちください"));
+        if i == 7 {
+            turns.push((TurnRole::Tool, "失敗 src/gateway/retry.rs:118 RETRY_LIMIT=3 exit=2"));
+        }
+    }
+    let packed = compact_handoff("", turns, 80, &est);
+    assert!(est.estimate(&packed).estimated <= 80);
+    assert!(
+        packed.contains("src/gateway/retry.rs:118") || packed.contains("RETRY_LIMIT=3"),
+        "non-English structural line was dropped:\n{packed}"
+    );
+}
+
+#[test]
+fn multiscale_l1_aligner_catches_paraphrases_and_renames_without_false_narrow_spans() {
+    let atoms = vec![
+        make_atom(
+            1,
+            "pub fn validate_jwt_token(raw: &str, max_skew_secs: u64) -> Result<(), AuthError>",
+        ),
+        make_atom(
+            2,
+            "Adjusted retry backoff delay inside the HTTP network client for transient 503 errors",
+        ),
+        make_atom(3, "x *= 2; sleep_ms(x);"),
+    ];
+    let mut table = HandleTable::new();
+    let aligner = SpanAligner::default();
+
+    // 1. Code rename (camelCase/snake_case edit) should align to atom 1.
+    let aligned_rename = aligner
+        .align(
+            "Renamed validateJwtToken helper accepting maxSkewSecs and returning AuthError",
+            &atoms,
+            BranchId::MAIN,
+            &mut table,
+            SensitivityTier::Internal,
+            10,
+            1200,
+        )
+        .unwrap();
+    assert_eq!(
+        aligned_rename.span_map.entries[0].confidence,
+        ProvenanceConfidence::HighOverlapAligner
+    );
+    assert_eq!(
+        aligned_rename.span_map.entries[0].sources[0].blob_id,
+        BlobId([1u8; 32])
+    );
+
+    // 2. Paraphrased / slightly edited citation should align to atom 2.
+    let aligned_para = aligner
+        .align(
+            "Updated retry backoff delay logic in network HTTP client for 503 responses",
+            &atoms,
+            BranchId::MAIN,
+            &mut table,
+            SensitivityTier::Internal,
+            11,
+            1200,
+        )
+        .unwrap();
+    assert_eq!(
+        aligned_para.span_map.entries[0].confidence,
+        ProvenanceConfidence::HighOverlapAligner
+    );
+    assert_eq!(
+        aligned_para.span_map.entries[0].sources[0].blob_id,
+        BlobId([2u8; 32])
+    );
+
+    // 3. Unrelated abstract claim must still fall back honestly to EpochFallback.
+    let aligned_unrelated = aligner
+        .align(
+            "Migrated legacy billing ledger schema to partitioned tables",
+            &atoms,
+            BranchId::MAIN,
+            &mut table,
+            SensitivityTier::Internal,
+            12,
+            1200,
+        )
+        .unwrap();
+    assert_eq!(
+        aligned_unrelated.span_map.entries[0].confidence,
+        ProvenanceConfidence::EpochFallback
+    );
+    assert!(aligned_unrelated.has_epoch_fallback);
+
+    // Direct score check: matching rename beats unrelated atom decisively.
+    let s_match = aligner.similarity_bps(
+        "Renamed validateJwtToken returning AuthError",
+        &atoms[0].atom.text,
+    );
+    let s_miss = aligner.similarity_bps(
+        "Renamed validateJwtToken returning AuthError",
+        &atoms[2].atom.text,
+    );
+    assert!(s_match > aligner.overlap_threshold_bps);
+    assert!(s_miss < aligner.overlap_threshold_bps);
+}
+
+#[test]
+fn causal_overlay_multivalued_attrs_are_configurable_and_domain_general() {
+    let mut overlay = CausalOverlay::new();
+    let p1 = compressllm_core::PieceId([1u8; 32]);
+    let p2 = compressllm_core::PieceId([2u8; 32]);
+
+    // General engineering defaults accumulate instead of superseding.
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:api|dependency".into(),
+        value: "postgres".into(),
+        piece: p1,
+        turn_seq: 1,
+    });
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:api|dependency".into(),
+        value: "redis".into(),
+        piece: p2,
+        turn_seq: 2,
+    });
+    let dossier = overlay.entity_dossier("api", 8).join("\n");
+    assert!(dossier.contains("postgres") && dossier.contains("redis"));
+
+    // Custom attribute starts single-valued, becomes multivalued after registration.
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:svc|region".into(),
+        value: "us-east-1".into(),
+        piece: p1,
+        turn_seq: 3,
+    });
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:svc|region".into(),
+        value: "eu-west-1".into(),
+        piece: p2,
+        turn_seq: 4,
+    });
+    assert!(overlay.entity_dossier("svc", 8).join("\n").contains("[was: us-east-1]"));
+
+    overlay.register_multivalued_attr("replica_zone");
+    assert!(overlay.is_multivalued_attr("REPLICA_ZONE"));
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:svc|replica_zone".into(),
+        value: "zone-a".into(),
+        piece: p1,
+        turn_seq: 5,
+    });
+    overlay.record_edge(CausalEdge::FactUpdated {
+        slot: "entity:svc|replica_zone".into(),
+        value: "zone-b".into(),
+        piece: p2,
+        turn_seq: 6,
+    });
+    let svc = overlay.entity_dossier("svc", 8).join("\n");
+    assert!(svc.contains("zone-a") && svc.contains("zone-b"));
+}

@@ -6,7 +6,7 @@ use compressllm_core::{
 };
 use regex::Regex;
 
-use crate::segmenters::ast::enforce_mega_atom_bounds;
+use crate::segmenters::bounds::enforce_mega_atom_bounds;
 
 static ANSI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex"));

@@ -198,11 +198,9 @@ impl Evidence {
             }
             let idx = kept.partition_point(|l| l.at < line.at);
             kept.insert(idx, line);
-            let rendered = kept
-                .iter()
-                .map(|l| l.render())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let raw_lines: Vec<String> = kept.iter().map(|l| l.render()).collect();
+            let packed_lines = pack_evidence_lines(&kept, &raw_lines);
+            let rendered = packed_lines.join("\n");
             let limit = if rank < required {
                 budget
             } else {
@@ -216,6 +214,45 @@ impl Evidence {
         }
         best
     }
+}
+
+fn pack_evidence_lines(kept: &[&Line], rendered: &[String]) -> Vec<String> {
+    if rendered.len() <= 1 {
+        return rendered.to_vec();
+    }
+    // Only run overlap-graph merging across adjacent lines carrying the same citation tag
+    // so provenance tags `[n]` remain strictly bound to their originating excerpt.
+    let mut merged: Vec<String> = Vec::with_capacity(rendered.len());
+    let mut group_start = 0usize;
+    while group_start < rendered.len() {
+        let tag = kept[group_start].tag;
+        let mut group_end = group_start + 1;
+        while group_end < rendered.len() && kept[group_end].tag == tag {
+            group_end += 1;
+        }
+        let slice = &rendered[group_start..group_end];
+        if slice.len() == 1 {
+            merged.push(slice[0].clone());
+        } else {
+            let texts: Vec<&str> = kept[group_start..group_end]
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
+            let raw_owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
+            let overlaps_merged =
+                crate::packing::merge_overlapping_lines(&raw_owned, 12);
+            let refs: Vec<&str> = overlaps_merged.iter().map(String::as_str).collect();
+            let folded = crate::packing::fold_periodic_lines(&refs, crate::packing::MAX_FOLD_PERIOD);
+            for line in folded {
+                match tag {
+                    Some(n) => merged.push(format!("{line} [{n}]")),
+                    None => merged.push(line),
+                }
+            }
+        }
+        group_start = group_end;
+    }
+    merged
 }
 
 fn excerpt(line: &str) -> String {

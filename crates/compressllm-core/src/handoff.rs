@@ -38,11 +38,13 @@ fn prefix(role: TurnRole) -> &'static str {
 struct Record<'a> {
     role: TurnRole,
     text: &'a str,
+    repeat: Option<(usize, usize)>, // (period, repeats) when folded by periodic-cycle packing
 }
 
 impl Record<'_> {
     fn priority(&self, outcome: bool) -> u8 {
         let state = evidence::is_action(self.text) || STATE.is_match(self.text);
+        let structural = crate::packing::structural_signal_score(self.text);
         match self.role {
             TurnRole::System => 20,
             TurnRole::User if state => 8,
@@ -51,9 +53,18 @@ impl Record<'_> {
             TurnRole::Assistant if state => 5,
             _ if outcome || evidence::is_change(self.text) => 4,
             TurnRole::Tool if state => 3,
+            TurnRole::Assistant if structural > 0 => 3u8.saturating_add(structural.min(2)),
+            TurnRole::Tool if structural > 0 => structural.clamp(2, 4),
             TurnRole::Assistant if self.text.len() > 24 => 2,
             TurnRole::Assistant => 1,
             TurnRole::Tool => 0,
+        }
+    }
+
+    fn render_body(&self, out: &mut String) {
+        out.push_str(self.text);
+        if let Some((period, repeats)) = self.repeat {
+            out.push_str(&format!(" [repeated ×{repeats}, period={period}]"));
         }
     }
 }
@@ -111,10 +122,55 @@ impl<'a> History<'a> {
                 self.records.push(Record {
                     role,
                     text: rest[..end].trim_end(),
+                    repeat: None,
                 });
                 rest = rest[end..].trim_start();
             }
         }
+    }
+
+    /// Collapses consecutive repeating `(role, text)` cycles of period `1..=MAX_FOLD_PERIOD`
+    /// while preserving the first occurrence of every pattern line and annotating the final line
+    /// of the pattern with `[repeated ×k, period=p]`. System records are never folded.
+    fn fold_periodic(&mut self) {
+        let runs = crate::packing::fold_periodic_records_if(
+            &self.records,
+            crate::packing::MAX_FOLD_PERIOD,
+            |r| (r.role, r.text),
+            |r| r.role != TurnRole::System && r.repeat.is_none() && !r.text.contains("[repeated ×"),
+        );
+        if runs.iter().all(|run| !run.is_folded()) {
+            return;
+        }
+        let mut folded = Vec::with_capacity(self.records.len());
+        for run in runs {
+            if !run.is_folded() {
+                folded.push(std::mem::replace(
+                    &mut self.records[run.start],
+                    Record {
+                        role: TurnRole::Assistant,
+                        text: "",
+                        repeat: None,
+                    },
+                ));
+                continue;
+            }
+            for offset in 0..run.period {
+                let mut rec = std::mem::replace(
+                    &mut self.records[run.start + offset],
+                    Record {
+                        role: TurnRole::Assistant,
+                        text: "",
+                        repeat: None,
+                    },
+                );
+                if offset + 1 == run.period {
+                    rec.repeat = Some((run.period, run.repeats));
+                }
+                folded.push(rec);
+            }
+        }
+        self.records = folded;
     }
 
     fn render(&self, selected: &[usize], refs: &[&str]) -> String {
@@ -127,7 +183,7 @@ impl<'a> History<'a> {
                 out.push('\n');
             }
             out.push_str(prefix(r.role));
-            out.push_str(r.text);
+            r.render_body(&mut out);
         }
         if !refs.is_empty() {
             if !out.is_empty() {
@@ -160,7 +216,11 @@ impl<'a> History<'a> {
 
         let cost = |i: usize| {
             let r = &self.records[i];
-            tokens(&format!("{}{}\n", prefix(r.role), r.text))
+            let mut line = String::with_capacity(prefix(r.role).len() + r.text.len() + 24);
+            line.push_str(prefix(r.role));
+            r.render_body(&mut line);
+            line.push('\n');
+            tokens(&line)
         };
         let (mut selected, used) = graph.select(budget, index.reserve(budget, estimator), &cost);
         for &i in &selected.rows {
@@ -232,7 +292,7 @@ pub fn compact_handoff<'a>(
     if turns.peek().is_none() && estimator.estimate(previous).estimated <= max_tokens {
         return previous.to_owned();
     }
-    let history = History::new(previous, turns);
+    let mut history = History::new(previous, turns);
     let bytes: usize = history.records.iter().map(|r| r.text.len()).sum();
     if bytes as u64 <= max_tokens.saturating_mul(8) {
         let all = history.all();
@@ -240,6 +300,7 @@ pub fn compact_handoff<'a>(
             return all;
         }
     }
+    history.fold_periodic();
     history.pack(
         &relations::Graph::build(&history.records),
         max_tokens,

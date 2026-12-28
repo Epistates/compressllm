@@ -12,14 +12,24 @@ pub trait Clock: Send + Sync {
 }
 
 /// The operating system's real-time clock.
+///
+/// On `wasm32` targets this returns `0` because `std::time::SystemTime::now()` is unavailable
+/// without host bindings; prefer [`ManualClock`] or a host-injected [`Clock`] on `wasm32`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ns(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
     }
 }
 
@@ -114,7 +124,10 @@ mod tests {
 
     #[test]
     fn system_clock_is_after_2020_and_manual_clock_moves_only_when_told() {
+        #[cfg(not(target_arch = "wasm32"))]
         assert!(SystemClock.now_ns() > 1_577_836_800_000_000_000);
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(SystemClock.now_ns(), 0);
         let c = ManualClock::new(10);
         assert_eq!(c.now_ns(), 10);
         c.advance(5);
@@ -143,13 +156,16 @@ mod tests {
             1_000_000,
             "a clock that jumps ahead is followed"
         );
-        let sys = MonotonicClock::system();
-        let mut prev = sys.now_ns();
-        assert!(prev > 1_700_000_000_000_000_000, "real time");
-        for _ in 0..1_000 {
-            let n = sys.now_ns();
-            assert!(n > prev);
-            prev = n;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sys = MonotonicClock::system();
+            let mut prev = sys.now_ns();
+            assert!(prev > 1_700_000_000_000_000_000, "real time");
+            for _ in 0..1_000 {
+                let n = sys.now_ns();
+                assert!(n > prev);
+                prev = n;
+            }
         }
     }
 }

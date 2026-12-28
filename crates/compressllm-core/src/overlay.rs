@@ -86,52 +86,85 @@ pub struct EntityObservation {
     pub piece_id: PieceId,
 }
 
-fn is_multivalued_entity_attr(attr_lower: &str) -> bool {
-    matches!(
-        attr_lower,
-        "activity"
-            | "activities"
-            | "hobby"
-            | "hobbies"
-            | "interest"
-            | "interests"
-            | "event"
-            | "events"
-            | "plan"
-            | "plans"
-            | "friend"
-            | "friends"
-            | "skill"
-            | "skills"
-            | "project"
-            | "projects"
-            | "item"
-            | "items"
-            | "errand"
-            | "errands"
-            | "note"
-            | "notes"
-            | "fact"
-            | "facts"
-            | "clue"
-            | "clues"
-            | "book"
-            | "books"
-            | "pet"
-            | "pets"
-            | "goal"
-            | "goals"
-            | "visit"
-            | "visits"
-            | "class"
-            | "classes"
-            | "trip"
-            | "trips"
-    )
+/// Default set of multivalued entity attributes covering engineering, operations, and memory domains.
+pub fn default_multivalued_attrs() -> BTreeSet<String> {
+    [
+        "dependency",
+        "dependencies",
+        "blocker",
+        "blockers",
+        "test",
+        "tests",
+        "endpoint",
+        "endpoints",
+        "file",
+        "files",
+        "symbol",
+        "symbols",
+        "issue",
+        "issues",
+        "constraint",
+        "constraints",
+        "risk",
+        "risks",
+        "decision",
+        "decisions",
+        "commit",
+        "commits",
+        "error",
+        "errors",
+        "alert",
+        "alerts",
+        "service",
+        "services",
+        "owner",
+        "owners",
+        "activity",
+        "activities",
+        "hobby",
+        "hobbies",
+        "interest",
+        "interests",
+        "event",
+        "events",
+        "plan",
+        "plans",
+        "friend",
+        "friends",
+        "skill",
+        "skills",
+        "project",
+        "projects",
+        "item",
+        "items",
+        "errand",
+        "errands",
+        "note",
+        "notes",
+        "fact",
+        "facts",
+        "clue",
+        "clues",
+        "book",
+        "books",
+        "pet",
+        "pets",
+        "goal",
+        "goals",
+        "visit",
+        "visits",
+        "class",
+        "classes",
+        "trip",
+        "trips",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Lightweight adjacency store powering `<5ms` chronological entity timelines and lazy staleness.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausalOverlay {
     pub edges: Vec<CausalEdge>,
     pub entity_timeline_index: BTreeMap<EntityId, Vec<(u64, PieceId)>>,
@@ -141,11 +174,43 @@ pub struct CausalOverlay {
     pub fact_ledger: BTreeMap<String, Vec<FactLedgerEntry>>,
     pub entity_facts: BTreeMap<String, Vec<EntityFactEntry>>,
     pub entity_observations: BTreeMap<String, Vec<EntityObservation>>,
+    #[serde(default = "default_multivalued_attrs")]
+    pub multivalued_attrs: BTreeSet<String>,
+}
+
+impl Default for CausalOverlay {
+    fn default() -> Self {
+        Self {
+            edges: Vec::new(),
+            entity_timeline_index: BTreeMap::new(),
+            superseded_by: BTreeMap::new(),
+            contradicted_by: BTreeMap::new(),
+            derived_from: BTreeMap::new(),
+            fact_ledger: BTreeMap::new(),
+            entity_facts: BTreeMap::new(),
+            entity_observations: BTreeMap::new(),
+            multivalued_attrs: default_multivalued_attrs(),
+        }
+    }
 }
 
 impl CausalOverlay {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers an additional entity attribute key as multivalued (accumulating rather than superseding).
+    pub fn register_multivalued_attr(&mut self, attr: &str) {
+        let key = attr.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.multivalued_attrs.insert(key);
+        }
+    }
+
+    /// Returns whether `attr` accumulates multiple active values instead of superseding prior ones.
+    pub fn is_multivalued_attr(&self, attr: &str) -> bool {
+        self.multivalued_attrs
+            .contains(&attr.trim().to_ascii_lowercase())
     }
 
     pub fn from_edges(edges: Vec<CausalEdge>) -> Self {
@@ -215,7 +280,7 @@ impl CausalOverlay {
                                 && prev.superseded_by.is_none()
                         });
                         if !is_dup {
-                            if !is_multivalued_entity_attr(&attr_key) {
+                            if !self.multivalued_attrs.contains(&attr_key) {
                                 for prev in list.iter_mut() {
                                     if prev.attribute == attr_key && prev.superseded_by.is_none() {
                                         prev.superseded_by = Some(*piece);
@@ -441,6 +506,8 @@ impl CausalOverlay {
     }
 
     pub fn merge(&mut self, other: &CausalOverlay) {
+        self.multivalued_attrs
+            .extend(other.multivalued_attrs.iter().cloned());
         for edge in &other.edges {
             if !self.edges.contains(edge) {
                 self.record_edge(edge.clone());
