@@ -26,6 +26,7 @@ pub mod overlay;
 pub mod packing;
 pub mod piece;
 pub mod ranking;
+pub mod scheduler;
 pub mod segment;
 pub mod sum_tree;
 pub mod token;
@@ -53,8 +54,9 @@ pub use kernel::{
     NoteOffer, NoteRef, NoteUpdate, ObservationField, OverflowObservation, PriorEvidence,
     RecallPage, Recovery, RecoveryOffer, RecoveryTicket, RuleSelector, SessionConfig,
     SessionKernel, StoredBlob, ToolObservation, TurnInput, Verification, ViewOptions, WorkItem,
-    WorkKind, WorkStatus, WorkUpdate, WorkspaceDelta, WorkspaceRevision,
+    WorkKind, WorkStatus, WorkUpdate, WorkspaceDelta, WorkspaceRevision, PrefixPolicy,
 };
+pub use scheduler::{PrefixCacheScheduler, RollDecision};
 pub use token::{
     DefaultHeuristicEstimator, EstimatorChoice, MAX_MULTIPLIER_BPS, MIN_MULTIPLIER_BPS,
     ProviderUsage, TokenBudget, TokenCalibrator, TokenCalibrators, TokenEstimate, TokenEstimator,

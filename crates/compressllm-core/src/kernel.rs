@@ -56,6 +56,23 @@ fn scale_bps(value: u64, bps: u64) -> u64 {
 
 const SNAPSHOT_VERSION: u16 = 9;
 
+/// Controls whether prompt assembly may rewrite older tier blocks or shrink their budgets between
+/// compaction rolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PrefixPolicy {
+    /// Legacy view assembly behavior (default in `SessionConfig::new`).
+    #[default]
+    LegacyView,
+    /// Strictly append-only prefix stability:
+    /// - Never mutates `L3`/`L2`/`L1`/`L0` block text for staleness, obsolescence, or conflict
+    ///   (only `[REDACTED]` for DLP redactions replaces bytes).
+    /// - Places dynamic `state` from `plan.select` and recall expansions strictly inside
+    ///   `ephemeral_post_turn_tail` after `history_l0`.
+    /// - Partitions `effective_limit` (after `system_l_pin`) into fixed deterministic tier budgets.
+    StrictAppendOnly,
+}
+
 /// Configuration policy knobs governing compaction, KV-caching, DLP egress, and circuit breaking.
 ///
 /// Build one with [`SessionConfig::new`] and set fields; new knobs may be added without a break.
@@ -87,6 +104,8 @@ pub struct SessionConfig {
     pub retention: RetentionPolicy,
     pub cache_profile: ProviderCacheProfile,
     pub tool_schema_hash: [u8; 32],
+    #[serde(default)]
+    pub prefix_policy: PrefixPolicy,
 }
 
 impl SessionConfig {
@@ -116,7 +135,26 @@ impl SessionConfig {
             retention: RetentionPolicy::Ephemeral,
             cache_profile: ProviderCacheProfile::Anthropic,
             tool_schema_hash: [0u8; 32],
+            prefix_policy: PrefixPolicy::LegacyView,
         }
+    }
+
+    /// Sets the prefix-cache stability policy for prompt assembly.
+    #[must_use]
+    pub fn with_prefix_policy(mut self, policy: PrefixPolicy) -> Self {
+        self.prefix_policy = policy;
+        self
+    }
+
+    /// Convenience builder toggling [`PrefixPolicy::StrictAppendOnly`].
+    #[must_use]
+    pub fn with_strict_prefix_cache(mut self, enabled: bool) -> Self {
+        self.prefix_policy = if enabled {
+            PrefixPolicy::StrictAppendOnly
+        } else {
+            PrefixPolicy::LegacyView
+        };
+        self
     }
 
     /// Sets the session tag.
@@ -3529,6 +3567,30 @@ impl SessionKernel {
         Ok(masked_count)
     }
 
+    /// Returns `true` when `pieces` still have enough tree-reconstruction capacity to permit
+    /// another lossy LLM rewrite without violating the fidelity resistance floor.
+    ///
+    /// Once cumulative resistance exceeds the hard floor (or any compacted piece has reached
+    /// `generation >= 2`), further compaction must remain extractive (`generation = 0`) and
+    /// handle-preserving.
+    pub fn can_lossy_compact(&self, pieces: &[Piece]) -> bool {
+        const MAX_CUMULATIVE_RESISTANCE_MILLI: u64 = 8_000;
+        let mut total_resistance: u64 = 0;
+        for piece in pieces {
+            if let Piece::Compacted(cp) = piece {
+                if cp.generation >= 2 {
+                    return false;
+                }
+                total_resistance =
+                    total_resistance.saturating_add(cp.cumulative_resistance_milli());
+                if total_resistance > MAX_CUMULATIVE_RESISTANCE_MILLI {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Consolidates `L1 -> L2` (strictly append-only, `generation <= 2`) and demotes oldest `L2 -> L3` (`generation == 0` extractive).
     fn cascade_l1_l2_l3(
         &mut self,
@@ -3604,7 +3666,7 @@ impl SessionKernel {
             if text.is_empty() {
                 text = format!("Episode turns {turn_start}..{turn_end}");
             }
-            let generation = if max_in_gen == 0 {
+            let generation = if max_in_gen == 0 || !self.can_lossy_compact(slice) {
                 0
             } else {
                 max_in_gen.saturating_add(1).min(2)

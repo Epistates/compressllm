@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::algebra::TrustMask;
 use crate::error::KernelError;
-use crate::kernel::{BranchState, Projection, SessionKernel};
+use crate::kernel::{BranchState, PrefixPolicy, Projection, SessionKernel};
 use crate::piece::Piece;
 use crate::segment::floor_char_boundary;
 use crate::sum_tree::SumTree;
@@ -224,7 +224,8 @@ impl SessionKernel {
             last.cache_breakpoint = true;
         }
 
-        let fit_tree = |tree: &SumTree, remaining: &mut u64| {
+        let strict = self.config().prefix_policy == PrefixPolicy::StrictAppendOnly;
+        let fit_tree = |tree: &SumTree, remaining: &mut u64, stale_banners: &mut Vec<String>| {
             let visible = tree.iter_rev().filter(|piece| match piece {
                 Piece::Verbatim(v) if v.span.verification => {
                     v.handle.is_some_and(|h| plan.live_checks.contains(&h))
@@ -248,6 +249,17 @@ impl SessionKernel {
                     _ => false,
                 };
                 let conflict = overlay.contradicted_by.contains_key(&piece.id());
+                let stale_compacted = match piece {
+                    Piece::Compacted(cp) => {
+                        cp.deps
+                            .0
+                            .iter()
+                            .any(|(entity, v)| branch.clock().get(entity) > *v)
+                            || overlay.superseded_by.contains_key(&cp.id)
+                            || plan.has_outdated_in(cp.turn_range.clone())
+                    }
+                    _ => false,
+                };
                 let (role, source_turn, source_handle) = match piece {
                     Piece::Verbatim(v) => (
                         if v.role == TurnRole::System {
@@ -255,38 +267,75 @@ impl SessionKernel {
                         } else {
                             v.role
                         },
-                        (!revoked && !obsolete && !conflict).then_some(v.turn_seq),
-                        v.handle.filter(|_| !revoked && !obsolete),
+                        if strict {
+                            (!revoked).then_some(v.turn_seq)
+                        } else {
+                            (!revoked && !obsolete && !conflict).then_some(v.turn_seq)
+                        },
+                        if strict {
+                            v.handle.filter(|_| !revoked)
+                        } else {
+                            v.handle.filter(|_| !revoked && !obsolete)
+                        },
                     ),
                     Piece::Compacted(_) => (TurnRole::Assistant, None, None),
                     Piece::PinnedConstraint(_) => (TurnRole::User, None, None),
+                };
+                let text = if revoked {
+                    "[REDACTED]".to_owned()
+                } else if strict {
+                    if obsolete {
+                        let ref_label = match piece {
+                            Piece::Verbatim(v) => v
+                                .handle
+                                .map(|h| h.to_string())
+                                .unwrap_or_else(|| format!("turn {}", v.turn_seq)),
+                            _ => format!("turns {:?}", piece.turn_range()),
+                        };
+                        stale_banners.push(format!("[Stale: {ref_label} superseded or stale]"));
+                    } else if conflict {
+                        let ref_label = match piece {
+                            Piece::Verbatim(v) => v
+                                .handle
+                                .map(|h| h.to_string())
+                                .unwrap_or_else(|| format!("turn {}", v.turn_seq)),
+                            _ => format!(
+                                "{} turns {}..{}",
+                                piece.level().as_str(),
+                                piece.turn_range().start,
+                                piece.turn_range().end
+                            ),
+                        };
+                        stale_banners.push(format!(
+                            "[Conflict: {ref_label} contradicted by newer evidence]"
+                        ));
+                    } else if stale_compacted {
+                        let tr = piece.turn_range();
+                        stale_banners.push(format!(
+                            "[Recheck: {} turns {}..{} predates current state]",
+                            piece.level().as_str(),
+                            tr.start,
+                            tr.end
+                        ));
+                    }
+                    piece.render_text()
+                } else if obsolete {
+                    "[Historical observation superseded or stale]".into()
+                } else if conflict {
+                    format!("[Conflicting evidence] {}", piece.render_text())
+                } else if stale_compacted {
+                    format!(
+                        "[Historical summary, recheck current state] {}",
+                        piece.render_text()
+                    )
+                } else {
+                    piece.render_text()
                 };
                 let block = RenderedBlock {
                     role,
                     source_turn,
                     source_handle,
-                    text: if revoked {
-                        "[REDACTED]".to_owned()
-                    } else if obsolete {
-                        "[Historical observation superseded or stale]".into()
-                    } else if conflict {
-                        format!("[Conflicting evidence] {}", piece.render_text())
-                    } else if let Piece::Compacted(cp) = piece
-                        && (cp
-                            .deps
-                            .0
-                            .iter()
-                            .any(|(entity, v)| branch.clock().get(entity) > *v)
-                            || overlay.superseded_by.contains_key(&cp.id)
-                            || plan.has_outdated_in(cp.turn_range.clone()))
-                    {
-                        format!(
-                            "[Historical summary, recheck current state] {}",
-                            piece.render_text()
-                        )
-                    } else {
-                        piece.render_text()
-                    },
+                    text,
                     trust_mask: piece.trust_mask(),
                     level: piece.level(),
                     calibrated_tokens: 0,
@@ -297,58 +346,189 @@ impl SessionKernel {
             });
             fit_blocks_from_tail(newest_first, remaining, estimator, calibrator, Some(plan))
         };
-        let mut history_l0 = fit_tree(branch.l0(), &mut remaining_budget);
-        let (state, coverage) = plan.select(
-            &mut history_l0,
-            &mut remaining_budget,
-            estimator,
-            calibrator,
-        );
-        let mut history_l1 = fit_tree(branch.l1(), &mut remaining_budget);
-        history_l1.extend(state);
-        let mut history_l2 = fit_tree(branch.l2(), &mut remaining_budget);
-        let history_l3 = fit_tree(branch.l3(), &mut remaining_budget);
-        for blocks in [&mut history_l0, &mut history_l1, &mut history_l2] {
-            if let Some(last) = blocks.last_mut() {
-                last.cache_breakpoint = true;
-            }
-        }
-        let tail = branch
-            .active_tail()
-            .iter()
-            .rev()
-            .filter(|e| !e.text.trim().is_empty())
-            .map(|e| RenderedBlock {
-                role: TurnRole::User,
-                text: e.text.clone(),
-                trust_mask: TrustMask::from_tier(crate::algebra::AuthorityTier::Assistant),
-                level: LsmLevel::L0,
-                calibrated_tokens: 0,
-                guard_tokens: 0,
-                cache_breakpoint: false,
-                source_turn: None,
-                source_handle: None,
-            });
-        let ephemeral_post_turn_tail = fit_blocks_from_tail(
-            tail.map(|block| (block, false)),
-            &mut remaining_budget,
-            estimator,
-            calibrator,
-            None,
-        );
-        // Recall can only use space left after the entire ordinary view.
-        if let Some(read) = read {
-            read.expand(
-                self,
-                branch,
-                plan,
-                &mut history_l1,
-                &mut remaining_budget,
-                estimator,
-            )?;
-        }
+
+        let (history_l3, history_l2, history_l1, history_l0, ephemeral_post_turn_tail, coverage) =
+            if strict {
+                let budgets = partition_strict_budgets(remaining_budget, self.config());
+                let mut l3_rem = budgets.l3_cap;
+                let mut l2_rem = budgets.l2_cap;
+                let mut l1_rem = budgets.l1_cap;
+                let mut l0_rem = budgets.l0_cap;
+                let mut tail_rem = budgets.tail_cap;
+                let mut stale_banners: Vec<String> = Vec::new();
+
+                let history_l3 = fit_tree(branch.l3(), &mut l3_rem, &mut stale_banners);
+                let mut history_l2 = fit_tree(branch.l2(), &mut l2_rem, &mut stale_banners);
+                let mut history_l1 = fit_tree(branch.l1(), &mut l1_rem, &mut stale_banners);
+                let mut history_l0 = fit_tree(branch.l0(), &mut l0_rem, &mut stale_banners);
+
+                // Run plan.select against a scratch copy of history_l0 so it can deduplicate
+                // already-visible L0 items without ever draining blocks from the front of L0.
+                let mut l0_scratch = history_l0.clone();
+                let mut select_rem = tail_rem;
+                let (state_candidates, coverage) =
+                    plan.select(&mut l0_scratch, &mut select_rem, estimator, calibrator);
+
+                for blocks in [&mut history_l0, &mut history_l1, &mut history_l2] {
+                    if let Some(last) = blocks.last_mut() {
+                        last.cache_breakpoint = true;
+                    }
+                }
+
+                // Build ephemeral_post_turn_tail strictly within tail_cap:
+                // 1) dynamic state from plan.select (with room for recall expansions),
+                // 2) compact staleness/invalidation/conflict banners (never mutating prefix blocks),
+                // 3) active_tail entries.
+                let mut tail_blocks: Vec<RenderedBlock> = Vec::new();
+                for mut blk in state_candidates {
+                    if blk.guard_tokens <= tail_rem {
+                        tail_rem -= blk.guard_tokens;
+                        blk.cache_breakpoint = false;
+                        tail_blocks.push(blk);
+                    }
+                }
+                let state_len = tail_blocks.len();
+
+                // Reverse so banners emitted during newest-first tree walks read chronologically.
+                stale_banners.reverse();
+                for text in stale_banners {
+                    let (toks, guard) = counts(&text, estimator, calibrator);
+                    if guard <= tail_rem {
+                        tail_rem -= guard;
+                        tail_blocks.push(RenderedBlock {
+                            role: TurnRole::User,
+                            text,
+                            trust_mask: TrustMask::from_tier(
+                                crate::algebra::AuthorityTier::Assistant,
+                            ),
+                            level: LsmLevel::L0,
+                            calibrated_tokens: toks,
+                            guard_tokens: guard,
+                            cache_breakpoint: false,
+                            source_turn: None,
+                            source_handle: None,
+                        });
+                    }
+                }
+
+                let active_tail_iter = branch
+                    .active_tail()
+                    .iter()
+                    .rev()
+                    .filter(|e| !e.text.trim().is_empty())
+                    .map(|e| {
+                        (
+                            RenderedBlock {
+                                role: TurnRole::User,
+                                text: e.text.clone(),
+                                trust_mask: TrustMask::from_tier(
+                                    crate::algebra::AuthorityTier::Assistant,
+                                ),
+                                level: LsmLevel::L0,
+                                calibrated_tokens: 0,
+                                guard_tokens: 0,
+                                cache_breakpoint: false,
+                                source_turn: None,
+                                source_handle: None,
+                            },
+                            false,
+                        )
+                    });
+                tail_blocks.extend(fit_blocks_from_tail(
+                    active_tail_iter,
+                    &mut tail_rem,
+                    estimator,
+                    calibrator,
+                    None,
+                ));
+
+                // Recall expansions operate strictly inside ephemeral_post_turn_tail (never L1).
+                if let Some(read) = read {
+                    read.expand(
+                        self,
+                        branch,
+                        plan,
+                        &mut tail_blocks[..state_len],
+                        &mut tail_rem,
+                        estimator,
+                    )?;
+                }
+
+                (
+                    history_l3,
+                    history_l2,
+                    history_l1,
+                    history_l0,
+                    tail_blocks,
+                    coverage,
+                )
+            } else {
+                let mut unused_banners = Vec::new();
+                let mut history_l0 =
+                    fit_tree(branch.l0(), &mut remaining_budget, &mut unused_banners);
+                let (state, coverage) = plan.select(
+                    &mut history_l0,
+                    &mut remaining_budget,
+                    estimator,
+                    calibrator,
+                );
+                let mut history_l1 =
+                    fit_tree(branch.l1(), &mut remaining_budget, &mut unused_banners);
+                history_l1.extend(state);
+                let mut history_l2 =
+                    fit_tree(branch.l2(), &mut remaining_budget, &mut unused_banners);
+                let history_l3 = fit_tree(branch.l3(), &mut remaining_budget, &mut unused_banners);
+                for blocks in [&mut history_l0, &mut history_l1, &mut history_l2] {
+                    if let Some(last) = blocks.last_mut() {
+                        last.cache_breakpoint = true;
+                    }
+                }
+                let tail = branch
+                    .active_tail()
+                    .iter()
+                    .rev()
+                    .filter(|e| !e.text.trim().is_empty())
+                    .map(|e| RenderedBlock {
+                        role: TurnRole::User,
+                        text: e.text.clone(),
+                        trust_mask: TrustMask::from_tier(crate::algebra::AuthorityTier::Assistant),
+                        level: LsmLevel::L0,
+                        calibrated_tokens: 0,
+                        guard_tokens: 0,
+                        cache_breakpoint: false,
+                        source_turn: None,
+                        source_handle: None,
+                    });
+                let ephemeral_post_turn_tail = fit_blocks_from_tail(
+                    tail.map(|block| (block, false)),
+                    &mut remaining_budget,
+                    estimator,
+                    calibrator,
+                    None,
+                );
+                // Recall can only use space left after the entire ordinary view.
+                if let Some(read) = read {
+                    read.expand(
+                        self,
+                        branch,
+                        plan,
+                        &mut history_l1,
+                        &mut remaining_budget,
+                        estimator,
+                    )?;
+                }
+                (
+                    history_l3,
+                    history_l2,
+                    history_l1,
+                    history_l0,
+                    ephemeral_post_turn_tail,
+                    coverage,
+                )
+            };
         let sum_tokens =
             |v: &[RenderedBlock]| -> u64 { v.iter().map(|b| b.calibrated_tokens).sum() };
+        let sum_guard = |v: &[RenderedBlock]| -> u64 { v.iter().map(|b| b.guard_tokens).sum() };
 
         let prefix_hash = compute_prefix_hash(
             self.tenant(),
@@ -366,7 +546,16 @@ impl SessionKernel {
             + sum_tokens(&history_l1)
             + sum_tokens(&history_l0)
             + sum_tokens(&ephemeral_post_turn_tail);
-        let total_guard_tokens = effective_limit - remaining_budget;
+        let total_guard_tokens = if strict {
+            sum_guard(&system_l_pin)
+                + sum_guard(&history_l3)
+                + sum_guard(&history_l2)
+                + sum_guard(&history_l1)
+                + sum_guard(&history_l0)
+                + sum_guard(&ephemeral_post_turn_tail)
+        } else {
+            effective_limit - remaining_budget
+        };
 
         let l_pin_hash = hex::encode(&prefix_hash[..8]);
         let cache_key_material = format!("{}:{l_pin_hash}", self.config().session_tag);
@@ -388,6 +577,43 @@ impl SessionKernel {
                 cache_key_material,
             },
         })
+    }
+}
+
+struct TierBudgets {
+    l3_cap: u64,
+    l2_cap: u64,
+    l1_cap: u64,
+    l0_cap: u64,
+    tail_cap: u64,
+}
+
+/// Fixed deterministic tier budget partition derived solely from `after_pin` and `SessionConfig`.
+/// Appending new turns to `L0` never shrinks `L3`/`L2`/`L1`/`tail` budgets between compaction rolls.
+fn partition_strict_budgets(after_pin: u64, cfg: &crate::kernel::SessionConfig) -> TierBudgets {
+    let l0_bps = cfg.l0_soft_watermark_bps.clamp(3_000, 7_000);
+    let tail_bps = 1_500u64;
+    let remaining_bps = 10_000u64.saturating_sub(l0_bps + tail_bps);
+    let w1 = (cfg.max_l1_blocks as u64).max(1);
+    let w2 = (cfg.max_l2_episodes as u64).max(1);
+    let w3 = 2u64;
+    let wsum = w1 + w2 + w3;
+    let l1_bps = remaining_bps * w1 / wsum;
+    let l2_bps = remaining_bps * w2 / wsum;
+    let l3_bps = remaining_bps.saturating_sub(l1_bps + l2_bps);
+
+    let l3_cap = after_pin.saturating_mul(l3_bps) / 10_000;
+    let l2_cap = after_pin.saturating_mul(l2_bps) / 10_000;
+    let l1_cap = after_pin.saturating_mul(l1_bps) / 10_000;
+    let tail_cap = after_pin.saturating_mul(tail_bps) / 10_000;
+    let l0_cap = after_pin.saturating_sub(l3_cap + l2_cap + l1_cap + tail_cap);
+
+    TierBudgets {
+        l3_cap,
+        l2_cap,
+        l1_cap,
+        l0_cap,
+        tail_cap,
     }
 }
 

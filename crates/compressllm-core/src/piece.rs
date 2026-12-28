@@ -4,7 +4,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::algebra::{AuthorityTier, EntityId, SensitivityTier, SpanMap, TrustMask, VersionVector};
+use crate::algebra::{
+    AuthorityTier, EntityId, ProvenanceConfidence, SensitivityTier, SpanMap, TrustMask,
+    VersionVector,
+};
 use crate::error::KernelError;
 use crate::types::{BlobKind, ConstraintId, HandleId, LsmLevel, PieceId, SourceSpan, TurnRole};
 use crate::wire::{
@@ -219,6 +222,70 @@ impl CompactedPiece {
             ecc_parity,
             is_tier0_emergency,
         })
+    }
+
+    /// Per-generation multiplicative fidelity factor in basis points (`7_500` = 0.75).
+    pub const PER_GEN_FIDELITY_BPS: u32 = 7_500;
+
+    /// Effective reconstruction fidelity in basis points (`0..=10_000`).
+    ///
+    /// Starts at `10_000` for `generation == 0` extractive/verbatim pieces, multiplies by
+    /// [`Self::PER_GEN_FIDELITY_BPS`] per LLM rewrite generation, and applies a penalty
+    /// proportional to the fraction of `ProvenanceConfidence::EpochFallback` entries in
+    /// `span_map`.
+    pub fn effective_fidelity_bps(&self) -> u32 {
+        let mut fidelity: u64 = 10_000;
+        for _ in 0..self.generation {
+            fidelity = fidelity.saturating_mul(u64::from(Self::PER_GEN_FIDELITY_BPS)) / 10_000;
+        }
+        let total = self.span_map.entries.len();
+        if total > 0 {
+            let fallback_count = self
+                .span_map
+                .entries
+                .iter()
+                .filter(|e| e.confidence == ProvenanceConfidence::EpochFallback)
+                .count();
+            if fallback_count > 0 {
+                // Up to a 50% penalty when 100% of entries fall back to epoch alignment.
+                let fallback_bps = (fallback_count as u64).saturating_mul(10_000) / (total as u64);
+                let penalty_mult_bps = 10_000u64.saturating_sub(fallback_bps / 2);
+                fidelity = fidelity.saturating_mul(penalty_mult_bps) / 10_000;
+            }
+        }
+        u32::try_from(fidelity.min(10_000)).unwrap_or(10_000)
+    }
+
+    /// Cumulative tree-reconstruction resistance in integer millis (`sum_{d=1..=gen} λ^{-2d}`),
+    /// where `λ = PER_GEN_FIDELITY_BPS / 10_000`. Returns `0` for verbatim / gen-0 extractive.
+    pub fn cumulative_resistance_milli(&self) -> u64 {
+        if self.generation == 0 {
+            return 0;
+        }
+        fn gcd(mut a: u128, mut b: u128) -> u128 {
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            a
+        }
+        let base_num = 10_000u128 * 10_000u128;
+        let base_den = u128::from(Self::PER_GEN_FIDELITY_BPS) * u128::from(Self::PER_GEN_FIDELITY_BPS);
+        let g = gcd(base_num, base_den);
+        let step_num = base_num / g;
+        let step_den = base_den / g;
+
+        let mut total_milli: u128 = 0;
+        let mut num: u128 = 1;
+        let mut den: u128 = 1;
+        for _ in 1..=self.generation {
+            num = num.saturating_mul(step_num);
+            den = den.saturating_mul(step_den);
+            let term = num.saturating_mul(1_000) / den.max(1);
+            total_milli = total_milli.saturating_add(term);
+        }
+        u64::try_from(total_milli).unwrap_or(u64::MAX)
     }
 }
 

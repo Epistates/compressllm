@@ -1,7 +1,7 @@
 use compressllm_compactors::ScrubMode;
 use compressllm_core::{
-    EstimatorChoice, KernelError, ProviderCacheProfile, RetentionPolicy, SensitivityTier,
-    SessionConfig, TenantKey, TokenBudget,
+    EstimatorChoice, KernelError, PrefixPolicy, ProviderCacheProfile, RetentionPolicy,
+    SensitivityTier, SessionConfig, TenantKey, TokenBudget,
 };
 use compressllm_store::DurabilityMode;
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,7 @@ impl RuntimeConfig {
                         cfg.verifier_stage_max_sensitivity = SensitivityTier::Internal;
                         cfg.cache_profile = ProviderCacheProfile::Anthropic;
                         cfg.tool_schema_hash = tool_schema_hash(mode);
+                        cfg.prefix_policy = PrefixPolicy::StrictAppendOnly;
                         cfg
                     },
                     RuntimePolicy {
@@ -262,6 +263,7 @@ impl RuntimeConfig {
                         cfg.l0_tool_mask_after_turns = Some(4);
                         cfg.cache_profile = ProviderCacheProfile::VllmRadix;
                         cfg.tool_schema_hash = tool_schema_hash(mode);
+                        cfg.prefix_policy = PrefixPolicy::StrictAppendOnly;
                         cfg
                     },
                     RuntimePolicy {
@@ -288,6 +290,7 @@ impl RuntimeConfig {
                         cfg.retention = RetentionPolicy::TtlSecs(30 * 86_400);
                         cfg.cache_profile = ProviderCacheProfile::Anthropic;
                         cfg.tool_schema_hash = tool_schema_hash(mode);
+                        cfg.prefix_policy = PrefixPolicy::StrictAppendOnly;
                         cfg
                     },
                     RuntimePolicy {

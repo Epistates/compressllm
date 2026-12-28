@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use compressllm_core::{
     AssembledPrompt, KernelError, LsmLevel, ProviderCacheProfile, TurnRole,
-    assembler::DefaultProviderRenderer, assembler::ProviderPayload, assembler::ProviderRenderer,
+    assembler::DefaultProviderRenderer,
+    assembler::ProviderPayload,
+    assembler::ProviderRenderer,
     assembler::RenderedBlock,
+    message::{ContentShape, Extra, Message, Part, Role, message_to_responses},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -395,7 +398,21 @@ impl OpenAiRenderer {
                         }
                     }
                 }
-                None => messages.push(json!({ "role": r, "content": blk.text })),
+                None => match blk.role {
+                    TurnRole::Tool => {
+                        let call_id = blk
+                            .source_handle
+                            .map(|h| h.to_string())
+                            .or_else(|| blk.source_turn.map(|t| format!("turn_{t}")))
+                            .unwrap_or_else(|| "tool".into());
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": blk.text,
+                        }));
+                    }
+                    _ => messages.push(json!({ "role": r, "content": blk.text })),
+                },
             }
             units.push(CacheUnit {
                 role: r.into(),
@@ -463,11 +480,29 @@ impl GeminiRenderer {
         &self,
         assembled: &AssembledPrompt,
     ) -> Result<ProviderWireOutput, KernelError> {
+        self.render_wire_with(assembled, &[], &NativeHistory::default())
+    }
+
+    /// [`Self::render_wire`], emitting `tools` as `functionDeclarations` when non-empty,
+    /// substituting `native` messages for the verbatim turns they cover, coalescing consecutive
+    /// same-role `contents` entries while preserving `parts`, and emitting `cachedContent` reuse
+    /// metadata.
+    pub fn render_wire_with(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+        native: &NativeHistory,
+    ) -> Result<ProviderWireOutput, KernelError> {
         let _ = self.render(assembled)?;
         let mut sys_parts = Vec::new();
         let mut units = Vec::new();
 
         for blk in &assembled.system_l_pin {
+            if !blk.trust_mask.is_high_integrity() || blk.level != LsmLevel::LPin {
+                return Err(KernelError::ChannelIsolationViolation(
+                    "Gemini systemInstruction attempted to include non-L-Pin block".into(),
+                ));
+            }
             sys_parts.push(json!({ "text": blk.text }));
             units.push(CacheUnit {
                 role: "system".into(),
@@ -477,7 +512,31 @@ impl GeminiRenderer {
             });
         }
 
-        let mut contents = Vec::new();
+        let mut contents: Vec<Value> = Vec::new();
+        let mut native_emitted: BTreeSet<usize> = BTreeSet::new();
+        let push_content = |contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>| {
+            if let Some(last) = contents.last_mut().and_then(Value::as_object_mut)
+                && last.len() == 2
+                && last.get("role").and_then(Value::as_str) == Some(role)
+                && let Some(existing) = last.get_mut("parts").and_then(Value::as_array_mut)
+            {
+                existing.append(&mut parts);
+                return;
+            }
+            contents.push(json!({ "role": role, "parts": parts }));
+        };
+        let push_native = |contents: &mut Vec<Value>, item: &Value| {
+            if let Some(obj) = item.as_object()
+                && obj.len() == 2
+                && let (Some(role), Some(Value::Array(parts))) =
+                    (obj.get("role").and_then(Value::as_str), obj.get("parts"))
+            {
+                push_content(contents, role, parts.clone());
+            } else {
+                contents.push(item.clone());
+            }
+        };
+
         for blk in assembled
             .history_l3
             .iter()
@@ -489,7 +548,21 @@ impl GeminiRenderer {
                 TurnRole::Assistant => "model",
                 _ => "user",
             };
-            contents.push(json!({ "role": r, "parts": [{ "text": blk.text }] }));
+            match blk.source_turn.and_then(|t| native.index_of(t)) {
+                Some(n) => {
+                    if native_emitted.insert(n) {
+                        match &native.entries[n] {
+                            Value::Array(items) => {
+                                for item in items {
+                                    push_native(&mut contents, item);
+                                }
+                            }
+                            one => push_native(&mut contents, one),
+                        }
+                    }
+                }
+                None => push_content(&mut contents, r, vec![json!({ "text": blk.text })]),
+            }
             units.push(CacheUnit {
                 role: r.into(),
                 text: blk.text.clone(),
@@ -498,7 +571,7 @@ impl GeminiRenderer {
             });
         }
         for t in &assembled.ephemeral_post_turn_tail {
-            contents.push(json!({ "role": "user", "parts": [{ "text": t.text }] }));
+            push_content(&mut contents, "user", vec![json!({ "text": t.text })]);
             units.push(CacheUnit {
                 role: "tail".into(),
                 text: t.text.clone(),
@@ -507,15 +580,204 @@ impl GeminiRenderer {
             });
         }
 
-        let wire = json!({
+        let cached_content_prefix_hash = hex::encode(assembled.prefix_hash);
+        let mut wire = json!({
             "model": self.model,
             "generationConfig": { "maxOutputTokens": self.max_output_tokens },
             "systemInstruction": { "parts": sys_parts },
             "contents": contents,
+            "cacheMetadata": {
+                "cached_content_prefix_hash": cached_content_prefix_hash,
+                "prompt_cache_key": assembled.cache_key_material,
+                "tool_schema_hash": hex::encode(assembled.tool_schema_hash),
+            },
         });
+        if !tools.is_empty() {
+            let declarations: Vec<Value> = tools
+                .iter()
+                .map(to_gemini_function_declaration)
+                .collect();
+            wire["tools"] = json!([{ "functionDeclarations": declarations }]);
+        }
 
         Ok(ProviderWireOutput {
             profile: ProviderCacheProfile::Gemini,
+            payload: wire,
+            prefix_units: units,
+            total_tokens: assembled.total_calibrated_tokens,
+            prompt_cache_key: assembled.cache_key_material.clone(),
+            tool_schema_hash: assembled.tool_schema_hash,
+        })
+    }
+}
+
+fn to_gemini_function_declaration(tool: &Value) -> Value {
+    let source = if let Some(inner) = tool.get("function").and_then(Value::as_object) {
+        inner
+    } else if let Some(obj) = tool.as_object() {
+        obj
+    } else {
+        return tool.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in source {
+        if k == "input_schema" && !source.contains_key("parameters") {
+            out.insert("parameters".into(), v.clone());
+        } else {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Renderer targeting the OpenAI Responses API (`/v1/responses`), bridging
+/// [`compressllm_core::message::message_to_responses`].
+#[derive(Clone, Debug)]
+pub struct OpenAiResponsesRenderer {
+    pub model: String,
+    pub max_output_tokens: u32,
+}
+
+impl Default for OpenAiResponsesRenderer {
+    fn default() -> Self {
+        Self {
+            model: "gpt-4.1".into(),
+            max_output_tokens: 4096,
+        }
+    }
+}
+
+impl ProviderRenderer for OpenAiResponsesRenderer {
+    fn render(&self, assembled: &AssembledPrompt) -> Result<ProviderPayload, KernelError> {
+        DefaultProviderRenderer {
+            profile: ProviderCacheProfile::OpenAi,
+        }
+        .render(assembled)
+    }
+}
+
+impl OpenAiResponsesRenderer {
+    pub fn render_wire(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+    ) -> Result<ProviderWireOutput, KernelError> {
+        self.render_wire_with(assembled, tools, &NativeHistory::default())
+    }
+
+    pub fn render_wire_with(
+        &self,
+        assembled: &AssembledPrompt,
+        tools: &[Value],
+        native: &NativeHistory,
+    ) -> Result<ProviderWireOutput, KernelError> {
+        let _ = self.render(assembled)?;
+        let mut units = Vec::new();
+        let mut sys_lines = Vec::with_capacity(assembled.system_l_pin.len());
+        for blk in &assembled.system_l_pin {
+            if !blk.trust_mask.is_high_integrity() || blk.level != LsmLevel::LPin {
+                return Err(KernelError::ChannelIsolationViolation(
+                    "OpenAI Responses instructions attempted to include non-L-Pin block".into(),
+                ));
+            }
+            sys_lines.push(blk.text.as_str());
+            units.push(CacheUnit {
+                role: "system".into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        let mut input: Vec<Value> = Vec::new();
+        let mut native_emitted: BTreeSet<usize> = BTreeSet::new();
+
+        for blk in assembled
+            .history_l3
+            .iter()
+            .chain(assembled.history_l2.iter())
+            .chain(assembled.history_l1.iter())
+            .chain(assembled.history_l0.iter())
+        {
+            let r = role_str(blk.role);
+            match blk.source_turn.and_then(|t| native.index_of(t)) {
+                Some(n) => {
+                    if native_emitted.insert(n) {
+                        match &native.entries[n] {
+                            Value::Array(items) => input.extend(items.iter().cloned()),
+                            one => input.push(one.clone()),
+                        }
+                    }
+                }
+                None => {
+                    let msg = match blk.role {
+                        TurnRole::Assistant => Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::text(blk.text.clone())],
+                            shape: ContentShape::Array,
+                            extra: Extra::new(),
+                        },
+                        TurnRole::Tool => {
+                            let call_id = blk
+                                .source_handle
+                                .map(|h| h.to_string())
+                                .or_else(|| blk.source_turn.map(|t| format!("turn_{t}")))
+                                .unwrap_or_else(|| "tool".into());
+                            Message {
+                                role: Role::Tool,
+                                parts: vec![Part::ToolResult {
+                                    tool_use_id: call_id,
+                                    content: vec![Part::text(blk.text.clone())],
+                                    shape: ContentShape::String,
+                                    is_error: None,
+                                    cache_control: None,
+                                    extra: Extra::new(),
+                                }],
+                                shape: ContentShape::Array,
+                                extra: Extra::new(),
+                            }
+                        }
+                        TurnRole::User | TurnRole::System => {
+                            Message::text(Role::User, blk.text.clone())
+                        }
+                    };
+                    input.extend(message_to_responses(&msg));
+                }
+            }
+            units.push(CacheUnit {
+                role: r.into(),
+                text: blk.text.clone(),
+                tokens: blk.calibrated_tokens,
+                is_ephemeral_tail: false,
+            });
+        }
+
+        for t in &assembled.ephemeral_post_turn_tail {
+            input.extend(message_to_responses(&Message::text(
+                Role::User,
+                t.text.clone(),
+            )));
+            units.push(CacheUnit {
+                role: "tail".into(),
+                text: t.text.clone(),
+                tokens: t.calibrated_tokens,
+                is_ephemeral_tail: true,
+            });
+        }
+
+        let mut wire = json!({
+            "model": self.model,
+            "max_output_tokens": self.max_output_tokens,
+            "prompt_cache_key": assembled.cache_key_material,
+            "tools": tools,
+            "input": input,
+        });
+        if !sys_lines.is_empty() {
+            wire["instructions"] = json!(sys_lines.join("\n"));
+        }
+
+        Ok(ProviderWireOutput {
+            profile: ProviderCacheProfile::OpenAi,
             payload: wire,
             prefix_units: units,
             total_tokens: assembled.total_calibrated_tokens,
@@ -566,12 +828,14 @@ pub fn render_for_profile_with(
         ProviderCacheProfile::OpenAi => {
             OpenAiRenderer::default().render_wire_with(assembled, tools, native)
         }
+        ProviderCacheProfile::Gemini => {
+            GeminiRenderer::default().render_wire_with(assembled, tools, native)
+        }
         ProviderCacheProfile::VllmRadix => {
             let mut out = OpenAiRenderer::default().render_wire_with(assembled, tools, native)?;
             out.profile = ProviderCacheProfile::VllmRadix;
             Ok(out)
         }
-        // Gemini, and any profile added later, renders text only.
         other => render_for_profile(other, assembled, tools),
     }
 }
@@ -586,7 +850,11 @@ pub fn render_for_profile(
             AnthropicRenderer::default().render_wire(assembled, tools)
         }
         ProviderCacheProfile::OpenAi => OpenAiRenderer::default().render_wire(assembled, tools),
-        ProviderCacheProfile::Gemini => GeminiRenderer::default().render_wire(assembled),
+        ProviderCacheProfile::Gemini => GeminiRenderer::default().render_wire_with(
+            assembled,
+            tools,
+            &NativeHistory::default(),
+        ),
         ProviderCacheProfile::VllmRadix => {
             VllmRadixRenderer::default().render_wire(assembled, tools)
         }
@@ -601,7 +869,7 @@ fn role_str(role: TurnRole) -> &'static str {
         TurnRole::System => "system",
         TurnRole::User => "user",
         TurnRole::Assistant => "assistant",
-        TurnRole::Tool => "user",
+        TurnRole::Tool => "tool",
     }
 }
 
