@@ -125,6 +125,27 @@ Measured locally on December 27, 2026 at commit `81bb56b` using Python 3.13.18 w
   - `complete@5`: `[0, 25, 34]` (matches v0.3.2 `34/107`)
   - `weights_v1`: `[1622, -115, 1035, 1700, 2106, -3182]`
 
+### LongMemEval-S offline retrieval (`SqliteStore` v0.4 stack, zero LLM)
+
+Measured on the exact same `107` held-out questions (`52,964` turns, mean `495.0`/case) using `SqliteStore::open` (`DurabilityMode::Normal`, `read_pool_size=4`, `SCHEMA_VERSION=4`), zero-LLM 128-dim deterministic feature-hash embeddings (word unigrams + bigrams + char 4-grams), and release mode (`--offline --locked`). Eliminating the $O(N^2)$ `(? IS NULL OR ...)` full-tenant scans in `purge_blob_fts_in_tx` dropped full-corpus indexing time from `>180s` (timed out) to **`20.06s`** across all `52,964` turns.
+
+| Arm | hit@5 | complete@5 | hit@10 | MRR@5 | p50 ms | p95 ms | mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fts5_bm25` | **92/107 (85.98%)** | **71/107 (66.36%)** | **100/107 (93.46%)** | **0.6561** | 12.170 | 23.564 | 12.987 |
+| `bm25_plus_ppr` (unweighted 1:1 RRF) | 51/107 (47.66%) | 31/107 (28.97%) | 83/107 (77.57%) | 0.1618 | 17.954 | 32.647 | 19.408 |
+| `lsh_vector` (128-d feature hash, multi-probe LSH) | 46/107 (42.99%) | 23/107 (21.50%) | 55/107 (51.40%) | 0.3335 | 2.330 | 2.922 | 2.401 |
+| `hybrid_rrf` (unweighted 1:1:1 RRF) | 64/107 (59.81%) | 34/107 (31.78%) | 85/107 (79.44%) | 0.3986 | 20.285 | 35.357 | 21.824 |
+| `hybrid_plus_ranker` (excerpts + `EvidenceRanker`) | 81/107 (75.70%) | 53/107 (49.53%) | 92/107 (85.98%) | 0.5526 | 20.365 | 35.461 | 21.904 |
+| `full_scan_ranker_ref` (`fit_ranker` parity ref) | 69/107 (64.49%) | 34/107 (31.78%) | 72/107 (67.29%) | 0.5033 | 0.985 | 1.223 | 1.000 |
+
+- **`full_scan_ranker_ref` reproduced `fit_ranker` verbatim** (`69/107` hit@5, `34/107` complete@5), confirming exact split parity.
+- **`fts5_bm25` outperformed `full_scan_ranker_ref` by `+21.49 pp` hit@5 (`92/107`) and more than doubled `complete@5` (`71/107` vs `34/107`), reaching `100/107` (`93.46%`) hit@10** at `12.17 ms` median latency with zero LLM calls or external embeddings.
+- **Actionable fusion finding:** equal-weight RRF fusion with unlearned 128-dim hashed vectors or 2-hop PPR diluted `fts5_bm25`'s top-5 precision (`85.98% → 47.66% / 59.81%`). Re-ranking `SqliteStore` query-centered excerpts with `EvidenceRanker::LONGMEMEVAL` (`hybrid_plus_ranker`) recovered to `81/107` (`75.70%`) / `53/107` (`49.53%`). Weighted RRF (keeping `fts5_bm25` primary) and neural-embedding evaluation for `lsh_vector` are flagged as follow-ups; these are retrieval metrics, not 500-question QA accuracy.
+
+```sh
+cargo run --release --offline --locked -p compressllm-store --example longmemeval_retrieval -- datasets/longmemeval_s_cleaned.json
+```
+
 ### Offline `v04_comparator` (`--features bpe -- --json`, 115 ms) and AptLLM challenges
 
 | Suite | Arm / Check | Result |
