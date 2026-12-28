@@ -10,7 +10,7 @@
 //! Uses the exact held-out split from `compressllm-core/examples/fit_ranker.rs`:
 //! 107 held-out questions (`52,964` turns) from `datasets/longmemeval_s_cleaned.json`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use compressllm_core::kernel::extract_salient_proper_nouns;
@@ -29,7 +29,11 @@ const CANDIDATE_LIMIT: usize = 20;
 #[derive(Deserialize)]
 struct Case {
     question_id: String,
+    question_type: String,
     question: String,
+    question_date: String,
+    answer: serde_json::Value,
+    haystack_dates: Vec<String>,
     haystack_sessions: Vec<Vec<Turn>>,
 }
 
@@ -39,6 +43,63 @@ struct Turn {
     content: String,
     #[serde(default)]
     has_answer: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ExportedTurn {
+    session_idx: usize,
+    session_date: String,
+    role: String,
+    content: String,
+    has_answer: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RankedTurnExport {
+    turn_seq: u64,
+    excerpt: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ExportedCase {
+    question_id: String,
+    question_type: String,
+    question: String,
+    question_date: String,
+    answer: String,
+    total_turns: usize,
+    total_haystack_chars: usize,
+    bm25_ms: f64,
+    bm25_hit5: bool,
+    bm25_rank_turns: Vec<RankedTurnExport>,
+    ranker_ms: f64,
+    ranker_hit5: bool,
+    ranker_rank_turns: Vec<u64>,
+    oracle_turns: Vec<u64>,
+    tail_turns: Vec<u64>,
+    hydrated_turn_atoms: usize,
+    turns: BTreeMap<u64, ExportedTurn>,
+}
+
+fn value_to_answer_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn same_session_partner(
+    seq: u64,
+    meta_by_seq: &HashMap<u64, (usize, &str, &Turn)>,
+) -> Option<u64> {
+    let &(s_idx, _, turn) = meta_by_seq.get(&seq)?;
+    let candidate = if turn.role == "assistant" {
+        seq.checked_sub(1)?
+    } else {
+        seq.checked_add(1)?
+    };
+    let &(c_idx, _, _) = meta_by_seq.get(&candidate)?;
+    (c_idx == s_idx).then_some(candidate)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -283,6 +344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dataset_path = "datasets/longmemeval_s_cleaned.json".to_owned();
     let mut json_mode = false;
     let mut limit: Option<usize> = None;
+    let mut export_contexts: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -291,6 +353,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--limit" {
             let val = args.next().ok_or("--limit requires a positive integer")?;
             limit = Some(val.parse::<usize>()?);
+        } else if arg == "--export-contexts" {
+            let val = args
+                .next()
+                .ok_or("--export-contexts requires an output file path")?;
+            export_contexts = Some(val);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag: {arg}").into());
         } else {
@@ -337,7 +404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Index all held-out cases into SqliteStore (one branch per question).
     let index_start = Instant::now();
-    let mut case_turns: Vec<Vec<(u64, &Turn)>> = Vec::with_capacity(cases.len());
+    let mut case_turns: Vec<Vec<(u64, usize, &str, &Turn)>> = Vec::with_capacity(cases.len());
     let mut case_relevant: Vec<HashSet<u64>> = Vec::with_capacity(cases.len());
 
     for (ci, case) in cases.iter().enumerate() {
@@ -345,31 +412,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut flat = Vec::new();
         let mut rel = HashSet::new();
         let mut seq = 0u64;
-        for turn in case.haystack_sessions.iter().flatten() {
-            seq += 1;
-            if turn.has_answer {
-                rel.insert(seq);
-            }
-            flat.push((seq, turn));
+        for (si, session) in case.haystack_sessions.iter().enumerate() {
+            let session_date = case
+                .haystack_dates
+                .get(si)
+                .map(String::as_str)
+                .unwrap_or("");
+            for turn in session {
+                seq += 1;
+                if turn.has_answer {
+                    rel.insert(seq);
+                }
+                flat.push((seq, si, session_date, turn));
 
-            if turn.content.is_empty() {
-                continue;
+                if turn.content.is_empty() {
+                    continue;
+                }
+                let blob_id =
+                    BlobId(*blake3::hash(format!("c{ci}:t{seq}").as_bytes()).as_bytes());
+                let byte_end = turn.content.len().max(1) as u64;
+                let atom = LogicalAtom {
+                    atom_id: AtomId(seq),
+                    span: SourceSpan::new(blob_id, 0..byte_end, 1..2, Some(AtomId(seq)))?,
+                    text: turn.content.clone(),
+                    label: Some(turn.role.clone()),
+                };
+                store
+                    .index_atoms(&tenant, branch, seq, blob_id, &[atom])
+                    .await?;
+                let emb = embed_text(&turn.content);
+                store
+                    .index_atom_embeddings(&tenant, branch, seq, blob_id, &[(AtomId(seq), emb)])
+                    .await?;
             }
-            let blob_id = BlobId(*blake3::hash(format!("c{ci}:t{seq}").as_bytes()).as_bytes());
-            let byte_end = turn.content.len().max(1) as u64;
-            let atom = LogicalAtom {
-                atom_id: AtomId(seq),
-                span: SourceSpan::new(blob_id, 0..byte_end, 1..2, Some(AtomId(seq)))?,
-                text: turn.content.clone(),
-                label: Some(turn.role.clone()),
-            };
-            store
-                .index_atoms(&tenant, branch, seq, blob_id, &[atom])
-                .await?;
-            let emb = embed_text(&turn.content);
-            store
-                .index_atom_embeddings(&tenant, branch, seq, blob_id, &[(AtomId(seq), emb)])
-                .await?;
         }
         case_turns.push(flat);
         case_relevant.push(rel);
@@ -383,6 +458,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arm_hybrid = ArmAccum::new("hybrid_rrf", cases.len());
     let mut arm_hybrid_ranker = ArmAccum::new("hybrid_plus_ranker", cases.len());
     let mut arm_ref = ArmAccum::new("full_scan_ranker_ref", cases.len());
+    let mut exported_cases: Vec<ExportedCase> = Vec::new();
+    if export_contexts.is_some() {
+        exported_cases.reserve(cases.len());
+    }
 
     let ranker = EvidenceRanker::LONGMEMEVAL;
 
@@ -390,7 +469,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let branch = BranchId(ci as u64 + 1);
         let relevant = &case_relevant[ci];
         let flat = &case_turns[ci];
-        let turn_by_seq: HashMap<u64, &Turn> = flat.iter().copied().collect();
+        let turn_by_seq: HashMap<u64, &Turn> = flat.iter().map(|&(s, _, _, t)| (s, t)).collect();
 
         // 1. FTS5 graded BM25 (AND -> OR fallback inside SqliteStore)
         let t_bm25_start = Instant::now();
@@ -492,7 +571,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ref_scored: Vec<(i32, usize)> = flat
             .iter()
             .enumerate()
-            .filter_map(|(idx, (_, turn))| {
+            .filter_map(|(idx, (_, _, _, turn))| {
                 let f = eq.features(&turn.content, turn.role == "user");
                 (f[3] > 0).then_some((ranker.score(f), idx))
             })
@@ -504,6 +583,106 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         let ref_ms = t_ref_start.elapsed().as_secs_f64() * 1000.0;
         arm_ref.record(&ref_turns, relevant, ref_ms);
+
+        if export_contexts.is_some() {
+            let meta_by_seq: HashMap<u64, (usize, &str, &Turn)> = flat
+                .iter()
+                .map(|&(s, si, sd, t)| (s, (si, sd, t)))
+                .collect();
+
+            let mut bm25_hydrate_seqs = BTreeSet::new();
+            for m in bm25_samples.iter().take(CANDIDATE_LIMIT) {
+                bm25_hydrate_seqs.insert(m.turn_seq);
+                if let Some(p) = same_session_partner(m.turn_seq, &meta_by_seq) {
+                    bm25_hydrate_seqs.insert(p);
+                }
+            }
+            let hydrate_vec: Vec<u64> = bm25_hydrate_seqs.iter().copied().collect();
+            let hydrated_atoms = store
+                .get_turn_atoms(&tenant, branch, &hydrate_vec)
+                .await?;
+
+            let bm25_rank_turns: Vec<RankedTurnExport> = bm25_samples
+                .iter()
+                .take(CANDIDATE_LIMIT)
+                .map(|m| RankedTurnExport {
+                    turn_seq: m.turn_seq,
+                    excerpt: m.excerpt.clone(),
+                })
+                .collect();
+            let ranker_rank_turns: Vec<u64> =
+                ref_turns.iter().copied().take(CANDIDATE_LIMIT).collect();
+            let mut oracle_turns: Vec<u64> = relevant.iter().copied().collect();
+            oracle_turns.sort_unstable();
+            let tail_start = flat.len().saturating_sub(24);
+            let tail_turns: Vec<u64> = flat[tail_start..].iter().map(|&(s, _, _, _)| s).collect();
+
+            let mut keep_seqs = bm25_hydrate_seqs;
+            for &s in ranker_rank_turns
+                .iter()
+                .chain(oracle_turns.iter())
+                .chain(tail_turns.iter())
+            {
+                keep_seqs.insert(s);
+                if let Some(p) = same_session_partner(s, &meta_by_seq) {
+                    keep_seqs.insert(p);
+                }
+            }
+
+            let mut turns_map = BTreeMap::new();
+            for s in keep_seqs {
+                if let Some(&(si, sd, t)) = meta_by_seq.get(&s) {
+                    turns_map.insert(
+                        s,
+                        ExportedTurn {
+                            session_idx: si,
+                            session_date: sd.to_owned(),
+                            role: t.role.clone(),
+                            content: t.content.clone(),
+                            has_answer: t.has_answer,
+                        },
+                    );
+                }
+            }
+
+            let total_haystack_chars: usize =
+                flat.iter().map(|&(_, _, _, t)| t.content.len()).sum();
+            let bm25_hit5 = bm25_samples
+                .iter()
+                .take(5)
+                .any(|m| relevant.contains(&m.turn_seq));
+            let ranker_hit5 = ref_turns.iter().take(5).any(|s| relevant.contains(s));
+
+            exported_cases.push(ExportedCase {
+                question_id: case.question_id.clone(),
+                question_type: case.question_type.clone(),
+                question: case.question.clone(),
+                question_date: case.question_date.clone(),
+                answer: value_to_answer_string(&case.answer),
+                total_turns: flat.len(),
+                total_haystack_chars,
+                bm25_ms: round3(bm25_ms),
+                bm25_hit5,
+                bm25_rank_turns,
+                ranker_ms: round3(ref_ms),
+                ranker_hit5,
+                ranker_rank_turns,
+                oracle_turns,
+                tail_turns,
+                hydrated_turn_atoms: hydrated_atoms.len(),
+                turns: turns_map,
+            });
+        }
+    }
+
+    if let Some(out_path) = export_contexts.as_deref() {
+        let bytes = serde_json::to_vec(&exported_cases)?;
+        std::fs::write(out_path, &bytes)?;
+        eprintln!(
+            "Exported {} cases ({:.2} MB) to {out_path}",
+            exported_cases.len(),
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        );
     }
 
     let report = BenchmarkReport {
