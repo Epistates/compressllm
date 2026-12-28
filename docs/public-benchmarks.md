@@ -92,6 +92,50 @@ cargo run --offline --locked --release -p compressllm-core --example fit_ranker 
 
 The [field survival audit](field-trace.md) replays three different writers on Practice 26–29. Repacking recovered 25 of 27 dropped evidence sets at 1,024 tokens. The larger group of 192 misses already lacked reviewed evidence before final packing. Reader performance on the new layout is unknown.
 
+## v0.4 offline benchmark snapshot (`81bb56b`)
+
+Measured locally on December 27, 2026 at commit `81bb56b` using Python 3.13.18 with `tiktoken==0.14.0`, release FFI (`--locked --offline`), and **zero live LLM inference** (no reserved/held-out histories spent, no public leaderboard rank claimed).
+
+### Compact-Bench E2 (146 public coding sessions, `cl100k_base`, 250k-char cap)
+
+| Arm | 1,024 tokens (recall / mean tok) | 4,096 tokens (recall / mean tok) |
+| --- | ---: | ---: |
+| Recent suffix | 6.04% / 1,024.0 | 14.28% / 4,090.5 |
+| Graph handoff (`81bb56b`) | 35.82% / 1,023.0 | 46.72% / 4,090.8 |
+| Graph handoff (v0.3.2 baseline) | 35.83% / 1,023 | 46.75% / 4,091 |
+| Identifier index (benchmark patterns) | 39.77% / 734.1 | 44.58% / 1,003.9 |
+| Union diagnostic (no combined cap) | 46.29% | 53.51% |
+
+- `handoff_1024 - index_1024`: **−3.95 pp** (95% paired bootstrap `[-6.00, -1.87]`, 5,000 draws, seed 1729).
+- `handoff_4096 - index_4096`: **+2.15 pp** (`[-0.35, +4.67]`).
+- Capped transcript recall: 51.05% (40,155.7 mean tokens); raw unbudgeted index: 79.11% (1,157.4 mean tokens).
+- vs v0.3.2: −0.01 pp at 1,024 tokens and −0.03 pp at 4,096 tokens; zero budget overflows.
+
+### Compact-Bench E1 offline export (35 frozen pairs, zero inference)
+
+- Two independent `scripts.preservation` runs produced **byte-identical** JSON output (`handoffs-45f780b340ca6830b724026f624d513a6b734f754fd897fe215fcae38648048a.json`, library SHA-256 prefix `ea13ee633dcb`).
+- `scripts.e1_continue` verified: `35` tasks, `33` eligible, `70` handoffs, `0` continuations run, `repair_score: null`.
+- Mean `cl100k_base` handoff tokens: **1,023.14** (max 1,024) at the 1,024 cap; **2,015.29** (max 3,686) at the 4,096 cap (vs v0.3.2 `1,023.23` and `2,015.29`).
+- Compared to the earlier local bundle (`84ec015db2f6`), `35/35` handoffs changed at the 1,024 cap and `0/35` at the 4,096 cap.
+
+### LongMemEval-S offline retrieval (`fit_ranker`)
+
+- `train=363`, `held_out=107`, `candidates=52,964` (`[tail, overlap, learned]`):
+  - `hit@5`: `[1, 59, 69]` (matches v0.3.2 `69/107`)
+  - `complete@5`: `[0, 25, 34]` (matches v0.3.2 `34/107`)
+  - `weights_v1`: `[1622, -115, 1035, 1700, 2106, -3182]`
+
+### Offline `v04_comparator` (`--features bpe -- --json`, 115 ms) and AptLLM challenges
+
+| Suite | Arm / Check | Result |
+| --- | --- | --- |
+| `A_governance_decay` | `l_pin_protected` vs `unprotected_turns` | Survival 100.0% (20/20), eviction attacks 0.0% (0/40) vs 55.0% survival (2/20 intact cycles) |
+| `B_prefix_stability` | `strict_append_only_v04` vs `legacy_view_baseline` | Hit ratio 76.07% (+15.13 pp vs 60.94%), query-stable 13/13 (vs 7/13), stale-stable 5/5 (vs 0/5) |
+| `C_periodic_literal_recall` | `compact_handoff_cl100k` vs `recent_suffix_cl100k` | 75.0% (9/12, 1,016/1,024 tok) vs 0.0% (0/12, 1,005/1,024 tok) |
+| `D_multi_scope_attribution` | `branch_journal_isolation` / `v04_primitives_check` | 6/6 checks (0 cross-scope contaminations, 82,216 B snapshot) / 4/4 checks (`min_crossings_cut=2`, `thrash_rolls=0`) |
+| AptLLM `pins` / `continuity` | `challenges/{pins,continuity}/check.sh` | `pins`: 9/9 tests, retention 28.17%, overflows 46; `continuity`: 13/13, current 77.78%, standing 68.52% |
+| AptLLM `coding` / `recovery` | `challenges/{coding,recovery}/check.sh` | `coding`: 13/13, linked 52.31%, locations 97.22%; `recovery`: 11/11, available 58.33%, first 51.39% |
+
 ## Next decision
 
 For a standalone candidate, first require a repeatable gain outside task continuity on already used Practice histories, with no increase in trap selections. Freeze the writer before spending fresh cases. For the harness, prioritize E1 task preservation and the cost of resuming work. The new transport only matters to that outcome if the host can identify the right work or recover it from unlabelled history. No official submission or held-out run was made in this pass.
