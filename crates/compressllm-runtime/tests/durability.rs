@@ -833,7 +833,7 @@ async fn linked_evidence_survives_log_replay_then_cold_eviction_and_snapshot_res
         .await
         .unwrap();
     let block = compiled
-        .history_l1
+        .ephemeral_post_turn_tail
         .iter()
         .find(|x| x.source_handle == Some(evidence))
         .unwrap();
@@ -1147,10 +1147,10 @@ async fn a_cold_assistant_excerpt_expands_after_sqlite_restart_without_becoming_
         .compile_with_recall(b, &budget, options)
         .await
         .unwrap();
-    assert_ne!(original.prefix_hash, expanded.prefix_hash);
+    assert_eq!(original.prefix_hash, expanded.prefix_hash);
     assert!(
         expanded
-            .history_l1
+            .ephemeral_post_turn_tail
             .iter()
             .any(|block| block.source_handle == Some(handle) && block.text.contains(&draft))
     );

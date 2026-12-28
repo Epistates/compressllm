@@ -3113,7 +3113,12 @@ mod tests {
                 .assemble_for_provider(main, Some(query))
                 .await
                 .unwrap();
-            assert!(view.assembled.ephemeral_post_turn_tail.is_empty());
+            assert!(
+                view.assembled
+                    .ephemeral_post_turn_tail
+                    .iter()
+                    .all(|b| !b.text.contains("violetprobe") && !b.text.contains("[hint:"))
+            );
         }
     }
 

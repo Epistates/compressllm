@@ -1036,7 +1036,12 @@ async fn a_restart_preserves_verification_invalidation_and_the_source() {
         )
         .await
         .unwrap();
-    assert!(view.history_l1.iter().any(|b| b.text.contains("stale")));
+    assert!(
+        view.ephemeral_post_turn_tail
+            .iter()
+            .any(|b| b.text.contains("stale"))
+    );
+    assert!(view.history_l1.iter().all(|b| !b.text.contains("stale")));
     let kernel = s.kernel.lock().await;
     assert_eq!(
         kernel.work_items(main).unwrap()[0].status,

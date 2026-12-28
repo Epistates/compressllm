@@ -442,14 +442,25 @@ impl SessionKernel {
                     None,
                 ));
 
-                // Recall expansions operate strictly inside ephemeral_post_turn_tail (never L1).
+                // Recall expansions operate strictly inside ephemeral_post_turn_tail (never L1)
+                // and may spend unused slack after the fixed L3/L2/L1/L0 reservations without
+                // ever shrinking or altering any prefix tier.
                 if let Some(read) = read {
+                    let used = history_l3
+                        .iter()
+                        .chain(&history_l2)
+                        .chain(&history_l1)
+                        .chain(&history_l0)
+                        .chain(&tail_blocks)
+                        .map(|b| b.guard_tokens)
+                        .sum::<u64>();
+                    let mut recall_rem = remaining_budget.saturating_sub(used);
                     read.expand(
                         self,
                         branch,
                         plan,
                         &mut tail_blocks[..state_len],
-                        &mut tail_rem,
+                        &mut recall_rem,
                         estimator,
                     )?;
                 }
