@@ -160,26 +160,29 @@ Run via upstream `compactbench.runner.cycle.execute_cycle` and `compute_metrics`
 | `v04_laminar_reasoning_trace` (ablation, `112971f`: `1.4×` cap + head-trim) | 46.46% | [39.83%, 56.30%] | 44.73% | **2.21%** | 9.40% | **0.00%** | +13.00 pp (60.14 → 39.30) | 0.53% | 963.8 | 564.6s |
 | `v04_laminar_v2` (ablation, pre-rebalance: `4×` cap + steep digit/currency boost) | 44.04% | [32.52%, 54.44%] | 43.88% | 7.73% | **5.37%** | 4.00% | +13.24 pp (54.65 → 38.47) | 1.59% | 967.3 | 636.3s |
 | `v04_closed_loop_condense` (`479130c`, 2.0 writer calls/cycle: `BudgetFeedbackController` + Pass-2 condense + balanced safety net) | 44.77% | [39.45%, 49.21%] | 47.20% | 3.87% | 13.42% | 8.00% | +8.28 pp (50.69 → 40.94) | 0.80% | 963.8 | 499.8s |
+| `v04_hybrid_controlled` (1 call/cycle: entity-aware two-tier packer, 3-section register, `target_bps=6500`) | 43.35% | [40.91%, 45.02%] | 39.62% | 6.63% | **2.68%** | 24.00% | +27.17 pp (61.39 → 31.94) | 1.06% | 966.5 | 693.1s |
+| `v04_balanced_4sec` (1 call/cycle: exact-token refill packer, balanced 4-section register, `target_bps=7500`) | 47.32% | [44.23%, 50.14%] | 44.87% | 4.42% | 6.71% | **0.00%** | +20.95 pp (61.58 → 41.58) | 1.06% | **1,018.6** | 585.7s |
 
 - `v04_reasoning_trace_hybrid` beat `starter_template` on all 4 reused histories (`+3.38 pp` overall, `+3.53 pp` excluding `task_continuity`), nearly halved `trap_rate` (`8.29% → 4.42%`), and reached **69.93%** at Cycle 0 (`+11.67 pp` vs `58.25%`).
-- Per-family scores across the 5 LLM arms:
+- Per-family scores across the 7 LLM arms:
 
-| Family | `starter_template` | `hybrid` | `laminar_v1` | `laminar_v2` | `closed_loop` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `buried_constraint` | 52.33% | **65.72%** | 43.06% | 42.86% | 58.52% |
-| `conditional_scope` | 49.20% | 69.23% | **74.52%** | 42.44% | 30.58% |
-| `decision_override` | **67.24%** | 63.79% | 60.34% | 39.66% | 60.34% |
-| `entity_confusion` | **58.47%** | 41.24% | 40.68% | 26.27% | 8.47% |
-| `numeric_precision` | 74.07% | 78.57% | 12.00% | **88.46%** | 80.00% |
-| `provenance_authority` | **82.50%** | **82.50%** | 75.00% | 25.00% | 67.50% |
-| `reference_resolution` | 40.00% | **47.50%** | 7.50% | 42.50% | 25.00% |
-| `task_continuity` | 13.89% | 16.20% | **58.56%** | 45.14% | 27.78% |
+| Family | `starter_template` | `hybrid` | `laminar_v1` | `laminar_v2` | `closed_loop` | `hybrid_ctrl` | `balanced_4sec` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `buried_constraint` | 52.33% | **65.72%** | 43.06% | 42.86% | 58.52% | 45.74% | 39.1% |
+| `conditional_scope` | 49.20% | 69.23% | **74.52%** | 42.44% | 30.58% | 70.67% | 73.1% |
+| `decision_override` | **67.24%** | 63.79% | 60.34% | 39.66% | 60.34% | 17.24% | 39.7% |
+| `entity_confusion` | 58.47% | 41.24% | 40.68% | 26.27% | 8.47% | 60.45% | **63.3%** |
+| `numeric_precision` | 74.07% | 78.57% | 12.00% | **88.46%** | 80.00% | 35.71% | 24.0% |
+| `provenance_authority` | **82.50%** | **82.50%** | 75.00% | 25.00% | 67.50% | 27.50% | 57.5% |
+| `reference_resolution` | 40.00% | **47.50%** | 7.50% | 42.50% | 25.00% | 20.00% | 17.5% |
+| `task_continuity` | 13.89% | 16.20% | 58.56% | 45.14% | 27.78% | **69.44%** | 64.5% |
 
-- Writer/reader tokens: `v04_rust_standalone` `0+0` / `115,156+2,857`; `starter_template` `330,204+24,001` / `103,273+3,235`; `v04_reasoning_trace_hybrid` `341,912+38,120` / `104,953+3,634`; `v04_laminar_reasoning_trace` `338,374+27,809` / `99,361+3,503`; `v04_laminar_v2` `339,310+30,458` / `101,698+3,644`; `v04_closed_loop_condense` `371,691+56,882` / `100,990+3,729` (20/20 Pass-2 calls triggered, 17/20 strictly shorter).
+- Writer/reader tokens: `v04_rust_standalone` `0+0` / `115,156+2,857`; `starter_template` `330,204+24,001` / `103,273+3,235`; `v04_reasoning_trace_hybrid` `341,912+38,120` / `104,953+3,634`; `v04_laminar_reasoning_trace` `338,374+27,809` / `99,361+3,503`; `v04_laminar_v2` `339,310+30,458` / `101,698+3,644`; `v04_closed_loop_condense` `371,691+56,882` / `100,990+3,729` (20/20 Pass-2 calls triggered, 17/20 strictly shorter); `v04_hybrid_controlled` `338,817+27,127` / `101,023+4,108`; `v04_balanced_4sec` `334,250+27,702` / `103,159+3,472`.
 - **Ablation takeaways:**
-  - `v04_laminar_reasoning_trace` (`1.4×` completion cap + head-only section trim) hit `finish_reason=length` on 13/20 cycles yet unlocked `task_continuity` **58.56%** (`+44.68 pp` vs template), `conditional_scope` **74.52%** (`+25.32 pp`), `trap_rate` **2.21%**, and `hallucination_rate` **0.00%**. Case `734dec` (only case finishing under `1,433` on 4/5 cycles) scored **65.65%**.
-  - `v04_laminar_v2` eliminated `length` truncations (20/20 `finish=stop`) and rocketed `numeric_precision` from `12.00%` to **88.46%** (`100%/100%/80%/90%`) and `stale_rate` down to **5.37%**, but because Qwen4 still emitted `3,955–7,798` chars (`1,242–2,395` tokens) against a `1,024`-token cap, the steep digit/currency boost (`+3/+3/*4`) pruned non-numeric `provenance_authority` (`75.00% → 25.00%`), `decision_override` (`60.34% → 39.66%`), and `entity_confusion` (`40.68% → 26.27%`).
-  - `v04_closed_loop_condense` verified **`BudgetFeedbackController` convergence**: Pass 1 dropped from `1,659–2,251` tokens at C0 to `1,083–1,263` tokens at C4 (`trim` fell from `694–957` to `50–134` tokens), cutting multi-cycle decay from `+21.11 pp` (`hybrid`) to **`+8.28 pp`** (`drift_resistance: 79.04%`), while rebalanced `line_signal` (`4..=6`) restored `provenance_authority` (`25.0% → 67.5%`), `decision_override` (`39.7% → 60.3%`), and `buried_constraint` (`42.9% → 58.5%`) and held `numeric_precision` at **80.00%**. However, Pass-2 semantic condensation alone barely shrank drafts (`~3–7%`), and `entity_confusion` collapsed to **8.47%** (`−50.00 pp` vs template) because `## People & Orgs` rows (`Name | role | org | component`) lack digits/KV cues and received the lowest adaptive weight in `packing.rs`. Recognizing proper-noun/entity-binding rows (or preserving the hybrid 4-slot schema under `BudgetFeedbackController`) is the next targeted improvement.
+  - `v04_laminar_reasoning_trace` (`1.4×` cap + head-trim) hit `finish_reason=length` on 13/20 cycles yet hit `conditional_scope` **74.52%**, `task_continuity` **58.56%**, `trap_rate` **2.21%**, and `hallucination_rate` **0.00%** (case `734dec` scored **65.65%**).
+  - `v04_laminar_v2` eliminated `length` truncations and rocketed `numeric_precision` to **88.46%**, while steep digit boosting pruned non-numeric `provenance_authority` (`25.0%`), `decision_override` (`39.7%`), and `entity_confusion` (`26.3%`).
+  - `v04_closed_loop_condense` verified **`BudgetFeedbackController` convergence** (`1,659–2,251` → `1,083–1,263` tokens, cutting decay to **+8.28 pp** / drift resistance **79.04%**), while Pass-2 semantic condensation barely shrank drafts (`~3–7%`).
+  - `v04_hybrid_controlled` and `v04_balanced_4sec` verified the **entity-aware two-tier packer** and **exact-token greedy refill** (`1,018.6 / 1,024` tokens, **99.47% budget utilization**, zero violations, **0.00% hallucinations**), driving **`entity_confusion` to 63.3%**, **`conditional_scope` to 73.1%**, **`task_continuity` to 69.44%**, and **`stale_rate` to 2.68%** — while proving that combining multiple fact families inside one shared section (`## 2` in 3-sec or `## Decisions, Facts & Quotes` in 4-sec) causes head/tail slicing to starve the crowded section. On `26–29`, the simple mean of best single-run family scores across this series is **69.5%**, confirming headroom inside `1,024` tokens if the writer keeps raw output concise enough to avoid post-hoc section slicing altogether (making `v04_reasoning_trace_hybrid` at **58.10%** the best single overall arm so far).
 
 ## Next decision
 
