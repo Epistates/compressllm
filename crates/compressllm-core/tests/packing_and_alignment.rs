@@ -516,7 +516,29 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
         "expected adaptive packer to favor dense structured lines ({dense_kept}) over prose ({prose_kept})"
     );
 
-    // 6. Fallback to ### headings and exact dedup inside sections.
+    // 6. Density-ranked within-section selection preserves bottom numeric/date/currency facts
+    //    instead of blindly chopping the section tail.
+    let mut tail_facts = String::from("## Notes\n");
+    for i in 0..10 {
+        tail_facts.push_str(&format!(
+            "- General background commentary ({i}) about meeting tone and casual discussion points.\n"
+        ));
+    }
+    tail_facts.push_str("- Legal: Alice approved EU-only rule\n");
+    tail_facts.push_str("- Bob | staff engineer | Northwind\n");
+    tail_facts.push_str("- Pentest date: 2027-04-12\n");
+    tail_facts.push_str("- SMS vendor: TelcoB $4,200 (option #2)\n");
+    let ranked = pack_markdown_sections(&tail_facts, 90, &est);
+    assert!(est.estimate(&ranked).estimated <= 90);
+    assert!(
+        ranked.contains("2027-04-12")
+            && ranked.contains("$4,200")
+            && ranked.contains("EU-only rule")
+            && ranked.contains("Northwind"),
+        "expected both compact non-numeric authority/entity and numeric facts to survive:\n{ranked}"
+    );
+
+    // 7. Fallback to ### headings and exact dedup inside sections.
     let dup = "### Alpha\n- duplicate entry alpha beta gamma\n- duplicate entry alpha beta gamma\n- keep alpha\n### Beta\n- beta entry";
     let dup_budget = est.estimate(dup).estimated - 1;
     let dup_packed = pack_markdown_sections(dup, dup_budget, &est);
