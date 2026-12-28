@@ -303,6 +303,24 @@ pub trait FtsIndex: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn list_blob_atoms(
+        &self,
+        _tenant: &TenantKey,
+        _branch_id: BranchId,
+        _blob_id: BlobId,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_branch_atoms_for_map(
+        &self,
+        _tenant: &TenantKey,
+        _branch_id: BranchId,
+        _max_atoms: usize,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        Ok(Vec::new())
+    }
+
     async fn index_atom_embeddings(
         &self,
         _tenant: &TenantKey,

@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -10,23 +11,36 @@ use compressllm_core::{
     TenantKey, segment::LogicalAtom, wire::CanonicalEncode, wire::WIRE_VERSION, wire::hash_blob,
 };
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto::{
     BlobDek, conversation_key_hash, decrypt_blob, decrypt_tenant_bytes, encrypt_blob,
     encrypt_tenant_bytes, tenant_namespace, unwrap_dek, wrap_dek,
 };
 use crate::error::StoreError;
+use crate::graph::{
+    DEFAULT_MAX_PPR_EDGES, SparsifyConfig, compute_bipartite_ppr, sparsify_entity_graph,
+};
 use crate::memory::score_atom_match;
 use crate::traits::{
     BlobStore, BranchHeadRecord, ConversationRecord, ConversationStore, CtxQueryRequest,
     CtxQueryResult, DurabilityMode, FtsIndex, GcStats, QueryMatch, QueryMode, RefStore, StateStats,
     StoredNode,
 };
+use crate::vec_index::{BranchVectorIndex, VectorEntryKey};
 
 /// Only this schema may be opened. Initialize empty databases atomically.
 pub const SCHEMA_VERSION: i64 = 4;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CLLM") as i64;
+const READ_POOL_SIZE: usize = 4;
+
+type VecIndexKey = ([u8; 32], BranchId, usize);
+
+#[derive(Default)]
+struct VecIndexCache {
+    epoch: u64,
+    indexes: HashMap<VecIndexKey, BranchVectorIndex>,
+}
 
 /// Embedded single-file SQLite + FTS5 persistent backend with per-blob `XChaCha20Poly1305` crypto-shredding.
 ///
@@ -40,6 +54,9 @@ const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CLLM") as i64;
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    read_pool: Arc<Vec<Arc<Mutex<Connection>>>>,
+    read_rr: Arc<AtomicUsize>,
+    vec_cache: Arc<RwLock<VecIndexCache>>,
 }
 
 fn initialize_schema(conn: &mut Connection) -> Result<(), StoreError> {
@@ -190,13 +207,28 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), StoreError> {
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>, durability: DurabilityMode) -> Result<Self, StoreError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
-        Self::init_conn(conn, durability, true)
+        let mut store = Self::init_conn(conn, durability, true)?;
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            rconn.pragma_update(None, "query_only", "ON")?;
+            rconn.pragma_update(None, "busy_timeout", 5000)?;
+            readers.push(Arc::new(Mutex::new(rconn)));
+        }
+        store.read_pool = Arc::new(readers);
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(conn, DurabilityMode::Normal, false)
+    }
+
+    /// Number of dedicated read-only WAL connections in this store's pool (`0` for in-memory).
+    pub fn read_pool_size(&self) -> usize {
+        self.read_pool.len()
     }
 
     fn init_conn(
@@ -220,6 +252,9 @@ impl SqliteStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(Vec::new()),
+            read_rr: Arc::new(AtomicUsize::new(0)),
+            vec_cache: Arc::new(RwLock::new(VecIndexCache::default())),
         })
     }
 
@@ -237,6 +272,47 @@ impl SqliteStore {
         })
         .await
         .map_err(|e| StoreError::Concurrency(format!("blocking task join error: {e}")))?
+    }
+
+    async fn run_read_blocking<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = if self.read_pool.is_empty() {
+            Arc::clone(&self.conn)
+        } else {
+            let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+            Arc::clone(&self.read_pool[idx])
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StoreError::Concurrency("sqlite read mutex poisoned".into()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| StoreError::Concurrency(format!("blocking task join error: {e}")))?
+    }
+
+    fn invalidate_blob_in_vec_cache(&self, ns: &[u8; 32], blob_id: &BlobId) {
+        if let Ok(mut guard) = self.vec_cache.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            for ((row_ns, _, _), idx) in guard.indexes.iter_mut() {
+                if row_ns == ns {
+                    idx.remove_blob(blob_id);
+                }
+            }
+        }
+    }
+
+    fn invalidate_branch_in_vec_cache(&self, ns: &[u8; 32], branch_id: BranchId) {
+        if let Ok(mut guard) = self.vec_cache.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard
+                .indexes
+                .retain(|(row_ns, row_bid, _), _| !(row_ns == ns && *row_bid == branch_id));
+        }
     }
 }
 
@@ -303,7 +379,7 @@ impl BlobStore for SqliteStore {
     async fn get_blob(&self, tenant: &TenantKey, id: BlobId) -> Result<Bytes, StoreError> {
         let tenant_clone = tenant.clone();
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let row: Option<(Vec<u8>, i64, Option<String>)> = conn
                 .query_row(
                     "SELECT payload_enc, is_redacted, redaction_json FROM blobs WHERE tenant_ns = ?1 AND blob_id = ?2",
@@ -360,7 +436,7 @@ impl BlobStore for SqliteStore {
 
     async fn is_redacted(&self, tenant: &TenantKey, id: BlobId) -> Result<bool, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let flag: Option<i64> = conn
                 .query_row(
                     "SELECT is_redacted FROM blobs WHERE tenant_ns = ?1 AND blob_id = ?2",
@@ -405,7 +481,9 @@ impl BlobStore for SqliteStore {
             scrub_deleted_content(conn)?;
             Ok(())
         })
-        .await
+        .await?;
+        self.invalidate_blob_in_vec_cache(&ns, &id);
+        Ok(())
     }
 
     async fn put_node(&self, tenant: &TenantKey, node: &StoredNode) -> Result<(), StoreError> {
@@ -450,7 +528,7 @@ impl BlobStore for SqliteStore {
         node_hash: [u8; 32],
     ) -> Result<Option<StoredNode>, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
                 .query_row(
                     "SELECT canonical_bytes, child_hashes, blob_refs FROM tree_nodes WHERE tenant_ns = ?1 AND node_hash = ?2",
@@ -482,7 +560,7 @@ impl RefStore for SqliteStore {
     ) -> Result<Option<BranchHeadRecord>, StoreError> {
         let ns = tenant_namespace(tenant);
         let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let row: Option<(Vec<u8>, String, Option<i64>)> = conn
                 .query_row(
                     "SELECT root_hash, retention_json, expires_at_ns FROM branch_heads WHERE tenant_ns = ?1 AND branch_id = ?2",
@@ -578,7 +656,7 @@ impl RefStore for SqliteStore {
         tenant: &TenantKey,
     ) -> Result<Vec<BranchHeadRecord>, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT branch_id, root_hash, retention_json, expires_at_ns FROM branch_heads WHERE tenant_ns = ?1 ORDER BY branch_id ASC",
             )?;
@@ -613,9 +691,10 @@ impl RefStore for SqliteStore {
         grace_ns: u64,
     ) -> Result<GcStats, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut protected_legal_hold_roots = 0usize;
+        let result = self
+            .run_blocking(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut protected_legal_hold_roots = 0usize;
             let mut expired_branches = Vec::new();
             let mut purged_index_rows = 0usize;
             let mut queue = VecDeque::new();
@@ -649,7 +728,7 @@ impl RefStore for SqliteStore {
                 }
             }
 
-            for bid in expired_branches {
+            for bid in &expired_branches {
                 tx.execute(
                     "DELETE FROM branch_heads WHERE tenant_ns = ?1 AND branch_id = ?2",
                     params![ns.as_slice(), bid],
@@ -659,7 +738,7 @@ impl RefStore for SqliteStore {
                     "DELETE FROM event_log WHERE tenant_ns = ?1 AND stream_id = ?2",
                     params![ns.as_slice(), bid],
                 )?;
-                purged_index_rows += purge_branch_rows_in_tx(&tx, &ns, bid)?;
+                purged_index_rows += purge_branch_rows_in_tx(&tx, &ns, *bid)?;
             }
 
             let mut live_nodes: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -701,7 +780,7 @@ impl RefStore for SqliteStore {
                     }
                 }
             }
-            let mut swept_blobs = 0usize;
+            let mut swept_blobs = Vec::new();
             for bid in all_blobs {
                 if !live_blobs.contains(&bid) {
                     purge_blob_fts_in_tx(&tx, &ns, &bid, None)?;
@@ -713,7 +792,7 @@ impl RefStore for SqliteStore {
                         "DELETE FROM blobs WHERE tenant_ns = ?1 AND blob_id = ?2",
                         params![ns.as_slice(), bid.0.as_slice()],
                     )?;
-                    swept_blobs += 1;
+                    swept_blobs.push(bid);
                 }
             }
 
@@ -742,16 +821,40 @@ impl RefStore for SqliteStore {
             }
 
             tx.commit()?;
-            if swept_blobs > 0 || swept_nodes > 0 || purged_index_rows > 0 {
+            if !swept_blobs.is_empty() || swept_nodes > 0 || purged_index_rows > 0 {
                 scrub_deleted_content(conn)?;
             }
-            Ok(GcStats {
+            Ok((
+                GcStats {
+                    swept_blobs: swept_blobs.len(),
+                    swept_nodes,
+                    protected_legal_hold_roots,
+                },
+                expired_branches,
                 swept_blobs,
-                swept_nodes,
-                protected_legal_hold_roots,
-            })
+            ))
         })
-        .await
+        .await;
+        let (stats, expired_branches, swept_blobs) = result?;
+        if (!expired_branches.is_empty() || !swept_blobs.is_empty())
+            && let Ok(mut guard) = self.vec_cache.write()
+        {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            for bid in expired_branches {
+                let branch = BranchId(bid as u64);
+                guard
+                    .indexes
+                    .retain(|(row_ns, row_bid, _), _| !(row_ns == &ns && *row_bid == branch));
+            }
+            for blob_id in &swept_blobs {
+                for ((row_ns, _, _), idx) in guard.indexes.iter_mut() {
+                    if row_ns == &ns {
+                        idx.remove_blob(blob_id);
+                    }
+                }
+            }
+        }
+        Ok(stats)
     }
 
     async fn append_log(
@@ -786,7 +889,7 @@ impl RefStore for SqliteStore {
         let ns = tenant_namespace(tenant);
         let stream_i64 = i64::try_from(stream.0).unwrap_or(i64::MAX);
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT seq, record_enc FROM event_log
                  WHERE tenant_ns = ?1 AND stream_id = ?2 AND seq > ?3 ORDER BY seq ASC",
@@ -821,7 +924,7 @@ impl RefStore for SqliteStore {
 
     async fn state_stats(&self, tenant: &TenantKey) -> Result<StateStats, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let (nodes, node_bytes): (i64, i64) = conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(canonical_bytes)), 0) FROM tree_nodes WHERE tenant_ns = ?1",
                 params![ns.as_slice()],
@@ -872,7 +975,7 @@ impl RefStore for SqliteStore {
         let tenant_clone = tenant.clone();
         let key_owned = key.to_owned();
         let enc_opt = self
-            .run_blocking(move |conn| {
+            .run_read_blocking(move |conn| {
                 conn.query_row(
                     "SELECT payload_enc FROM state_kv WHERE tenant_ns = ?1 AND state_key = ?2",
                     params![ns.as_slice(), key_owned],
@@ -926,7 +1029,7 @@ impl ConversationStore for SqliteStore {
         let ns = tenant_namespace(tenant);
         let key_hash = conversation_key_hash(tenant, key);
         let row = self
-            .run_blocking(move |conn| {
+            .run_read_blocking(move |conn| {
                 conn.query_row(
                     "SELECT branch_id, last_used_ns, state_enc FROM conversations
                      WHERE tenant_ns = ?1 AND key_hash = ?2",
@@ -970,7 +1073,7 @@ impl ConversationStore for SqliteStore {
 
     async fn count_conversations(&self, tenant: &TenantKey) -> Result<usize, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let n: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM conversations WHERE tenant_ns = ?1",
                 params![ns.as_slice()],
@@ -983,7 +1086,7 @@ impl ConversationStore for SqliteStore {
 
     async fn conversation_branches(&self, tenant: &TenantKey) -> Result<Vec<BranchId>, StoreError> {
         let ns = tenant_namespace(tenant);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT branch_id FROM conversations WHERE tenant_ns = ?1
                  ORDER BY branch_id",
@@ -1138,7 +1241,9 @@ impl FtsIndex for SqliteStore {
             scrub_deleted_content(conn)?;
             Ok(())
         })
-        .await
+        .await?;
+        self.invalidate_blob_in_vec_cache(&ns, &blob_id);
+        Ok(())
     }
 
     async fn purge_branch_index(
@@ -1157,7 +1262,9 @@ impl FtsIndex for SqliteStore {
             }
             Ok(())
         })
-        .await
+        .await?;
+        self.invalidate_branch_in_vec_cache(&ns, branch_id);
+        Ok(())
     }
 
     async fn ctx_query(
@@ -1172,7 +1279,7 @@ impl FtsIndex for SqliteStore {
             _ => None,
         };
 
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let bid_i64 = i64::try_from(req.branch_id.0).unwrap_or(i64::MAX);
             let max_samples = req.max_samples.max(1);
 
@@ -1181,14 +1288,19 @@ impl FtsIndex for SqliteStore {
                     let Some(and_expr) = build_fts5_match_expr(text) else {
                         return Ok(CtxQueryResult::default());
                     };
-                    let sql = "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
-                                      m.line_start, m.line_end, m.text, bm25(atoms_fts) AS rank
-                               FROM atoms_fts
-                               JOIN atoms_meta m ON atoms_fts.rowid = m.row_id
-                               WHERE atoms_fts MATCH ?1 AND m.tenant_ns = ?2 AND m.branch_id = ?3
-                               ORDER BY rank ASC, m.turn_seq ASC";
-                    let res = {
-                        let mut stmt = conn.prepare(sql)?;
+                    let and_sql = "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                                          m.line_start, m.line_end, m.text, bm25(atoms_fts) AS rank
+                                   FROM atoms_fts
+                                   JOIN atoms_meta m ON atoms_fts.rowid = m.row_id
+                                   LEFT JOIN blobs b
+                                     ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                                   WHERE atoms_fts MATCH ?1
+                                     AND m.tenant_ns = ?2
+                                     AND m.branch_id = ?3
+                                     AND COALESCE(b.is_redacted, 0) = 0
+                                   ORDER BY rank ASC, m.turn_seq ASC";
+                    let and_res = {
+                        let mut stmt = conn.prepare(and_sql)?;
                         let mut rows = stmt.query(params![and_expr, ns.as_slice(), bid_i64])?;
                         collect_sqlite_matches(
                             &mut rows,
@@ -1198,31 +1310,90 @@ impl FtsIndex for SqliteStore {
                             Some(text.as_str()),
                         )?
                     };
-                    if res.total_matches > 0 {
-                        return Ok(res);
+                    if and_res.total_matches >= max_samples {
+                        return Ok(and_res);
                     }
                     if let Some(or_expr) = build_fts5_bm25_or_expr(text)
                         && or_expr != and_expr
                     {
-                        let mut stmt = conn.prepare(sql)?;
-                        let mut rows = stmt.query(params![or_expr, ns.as_slice(), bid_i64])?;
-                        return collect_sqlite_matches(
-                            &mut rows,
-                            max_samples,
-                            None,
-                            None,
-                            Some(text.as_str()),
-                        );
+                        let or_limit = i64::try_from(max_samples.saturating_mul(8).max(64))
+                            .unwrap_or(256);
+                        let or_sql = "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                                             m.line_start, m.line_end, m.text, bm25(atoms_fts) AS rank
+                                      FROM atoms_fts
+                                      JOIN atoms_meta m ON atoms_fts.rowid = m.row_id
+                                      LEFT JOIN blobs b
+                                        ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                                      WHERE atoms_fts MATCH ?1
+                                        AND m.tenant_ns = ?2
+                                        AND m.branch_id = ?3
+                                        AND COALESCE(b.is_redacted, 0) = 0
+                                      ORDER BY rank ASC, m.turn_seq ASC
+                                      LIMIT ?4";
+                        let or_matches = {
+                            let mut stmt = conn.prepare(or_sql)?;
+                            let mut rows = stmt.query(params![
+                                or_expr,
+                                ns.as_slice(),
+                                bid_i64,
+                                or_limit
+                            ])?;
+                            collect_sqlite_match_list(&mut rows, Some(text.as_str()))?
+                        };
+                        if !or_matches.is_empty() {
+                            if and_res.total_matches == 0 {
+                                let mut unique_blobs = BTreeSet::new();
+                                let mut per_turn_counts: BTreeMap<u64, u32> = BTreeMap::new();
+                                for m in &or_matches {
+                                    unique_blobs.insert(m.blob_id);
+                                    *per_turn_counts.entry(m.turn_seq).or_insert(0) += 1;
+                                }
+                                let total_matches = or_matches.len();
+                                let samples = diversify_matches_by_turn(or_matches, max_samples);
+                                let truncated = total_matches > samples.len();
+                                return Ok(CtxQueryResult {
+                                    total_matches,
+                                    matched_blobs: unique_blobs.len(),
+                                    per_turn_counts,
+                                    samples,
+                                    truncated,
+                                });
+                            }
+                            let mut seen_keys = BTreeSet::new();
+                            let mut unique_blobs = BTreeSet::new();
+                            let mut per_turn_counts: BTreeMap<u64, u32> = BTreeMap::new();
+                            for m in and_res.samples.iter().chain(or_matches.iter()) {
+                                if seen_keys.insert((m.blob_id, m.turn_seq, m.atom_id)) {
+                                    unique_blobs.insert(m.blob_id);
+                                    *per_turn_counts.entry(m.turn_seq).or_insert(0) += 1;
+                                }
+                            }
+                            let total_matches = seen_keys.len();
+                            let fused =
+                                fuse_rrf_matches(&and_res.samples, &or_matches, max_samples);
+                            let truncated = total_matches > fused.len();
+                            return Ok(CtxQueryResult {
+                                total_matches,
+                                matched_blobs: unique_blobs.len(),
+                                per_turn_counts,
+                                samples: fused,
+                                truncated,
+                            });
+                        }
                     }
-                    Ok(res)
+                    Ok(and_res)
                 }
                 QueryMode::Regex { .. } | QueryMode::ExactSubstring { .. } => {
                     let mut stmt = conn.prepare(
-                        "SELECT blob_id, atom_id, turn_seq, byte_start, byte_end,
-                                line_start, line_end, text, 0.0
-                         FROM atoms_meta
-                         WHERE tenant_ns = ?1 AND branch_id = ?2
-                         ORDER BY turn_seq ASC",
+                        "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                                m.line_start, m.line_end, m.text, 0.0
+                         FROM atoms_meta m
+                         LEFT JOIN blobs b
+                           ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                         WHERE m.tenant_ns = ?1
+                           AND m.branch_id = ?2
+                           AND COALESCE(b.is_redacted, 0) = 0
+                         ORDER BY m.turn_seq ASC",
                     )?;
                     let mut rows = stmt.query(params![ns.as_slice(), bid_i64])?;
                     let query_hint = match &req.mode {
@@ -1257,7 +1428,7 @@ impl FtsIndex for SqliteStore {
         unique_turns.sort_unstable();
         unique_turns.dedup();
 
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let mut out = Vec::new();
             for chunk in unique_turns.chunks(64) {
                 let placeholders = (0..chunk.len())
@@ -1289,35 +1460,76 @@ impl FtsIndex for SqliteStore {
                 let mut stmt = conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
                 while let Some(r) = rows.next()? {
-                    let bid_vec: Vec<u8> = r.get(0)?;
-                    let bid_arr: [u8; 32] = bid_vec
-                        .try_into()
-                        .map_err(|_| StoreError::Serialization("invalid blob_id length".into()))?;
-                    let blob_id = BlobId(bid_arr);
-                    let atom_id = AtomId(r.get::<_, i64>(1)? as u64);
-                    let turn_seq = r.get::<_, i64>(2)? as u64;
-                    let byte_start = r.get::<_, i64>(3)? as u64;
-                    let byte_end = r.get::<_, i64>(4)? as u64;
-                    let line_start = r.get::<_, i64>(5)? as u32;
-                    let line_end = r.get::<_, i64>(6)? as u32;
-                    let text: String = r.get(7)?;
-                    let span = SourceSpan::new(
-                        blob_id,
-                        byte_start..byte_end,
-                        line_start..line_end,
-                        Some(atom_id),
-                    )?;
-                    out.push(QueryMatch {
-                        blob_id,
-                        atom_id,
-                        turn_seq,
-                        span,
-                        excerpt: build_query_excerpt(&text, None, 2_400),
-                        score_bps: 0,
-                    });
+                    out.push(read_query_match_row(r, 2_400, 0)?);
                 }
             }
             out.sort_by_key(|m| (m.turn_seq, m.atom_id.0));
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_blob_atoms(
+        &self,
+        tenant: &TenantKey,
+        branch_id: BranchId,
+        blob_id: BlobId,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        let ns = tenant_namespace(tenant);
+        let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
+        self.run_read_blocking(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                        m.line_start, m.line_end, m.text
+                 FROM atoms_meta m
+                 LEFT JOIN blobs b
+                   ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                 WHERE m.tenant_ns = ?1
+                   AND m.branch_id = ?2
+                   AND m.blob_id = ?3
+                   AND COALESCE(b.is_redacted, 0) = 0
+                 ORDER BY m.turn_seq ASC, m.atom_id ASC",
+            )?;
+            let mut rows = stmt.query(params![ns.as_slice(), bid_i64, blob_id.0.as_slice()])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(read_query_match_row(r, 2_400, 0)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_branch_atoms_for_map(
+        &self,
+        tenant: &TenantKey,
+        branch_id: BranchId,
+        max_atoms: usize,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        if max_atoms == 0 {
+            return Ok(Vec::new());
+        }
+        let ns = tenant_namespace(tenant);
+        let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
+        let limit_i64 = i64::try_from(max_atoms).unwrap_or(i64::MAX);
+        self.run_read_blocking(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                        m.line_start, m.line_end, m.text
+                 FROM atoms_meta m
+                 LEFT JOIN blobs b
+                   ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                 WHERE m.tenant_ns = ?1
+                   AND m.branch_id = ?2
+                   AND COALESCE(b.is_redacted, 0) = 0
+                 ORDER BY m.turn_seq ASC, m.atom_id ASC
+                 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![ns.as_slice(), bid_i64, limit_i64])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(read_query_match_row(r, 2_400, 0)?);
+            }
             Ok(out)
         })
         .await
@@ -1338,6 +1550,7 @@ impl FtsIndex for SqliteStore {
         let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
         let turn_i64 = i64::try_from(turn_seq).unwrap_or(i64::MAX);
         let mut prepared = Vec::with_capacity(embeddings.len());
+        let mut cache_updates = Vec::with_capacity(embeddings.len());
         for (aid, vec) in embeddings {
             if let Some(normed) = normalize_l2(vec) {
                 let mut bytes = Vec::with_capacity(normed.len().saturating_mul(4));
@@ -1345,49 +1558,72 @@ impl FtsIndex for SqliteStore {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
                 prepared.push((aid.0 as i64, normed.len() as i64, bytes));
+                cache_updates.push((*aid, normed));
             }
         }
         if prepared.is_empty() {
             return Ok(());
         }
 
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let is_redacted: Option<i64> = tx
-                .query_row(
-                    "SELECT is_redacted FROM blobs WHERE tenant_ns = ?1 AND blob_id = ?2",
-                    params![ns.as_slice(), blob_id.0.as_slice()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if is_redacted.unwrap_or(0) != 0 {
-                tx.commit()?;
-                return Ok(());
-            }
+        let inserted = self
+            .run_blocking(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let is_redacted: Option<i64> = tx
+                    .query_row(
+                        "SELECT is_redacted FROM blobs WHERE tenant_ns = ?1 AND blob_id = ?2",
+                        params![ns.as_slice(), blob_id.0.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if is_redacted.unwrap_or(0) != 0 {
+                    tx.commit()?;
+                    return Ok(false);
+                }
 
-            let mut stmt = tx.prepare(
-                "INSERT INTO atom_embeddings (tenant_ns, branch_id, blob_id, atom_id, turn_seq, dims, vec_f32)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(tenant_ns, branch_id, turn_seq, blob_id, atom_id) DO UPDATE SET
-                   dims = excluded.dims,
-                   vec_f32 = excluded.vec_f32",
-            )?;
-            for (aid_i64, dims_i64, bytes) in prepared {
-                stmt.execute(params![
-                    ns.as_slice(),
-                    bid_i64,
-                    blob_id.0.as_slice(),
-                    aid_i64,
-                    turn_i64,
-                    dims_i64,
-                    bytes,
-                ])?;
+                let mut stmt = tx.prepare(
+                    "INSERT INTO atom_embeddings (tenant_ns, branch_id, blob_id, atom_id, turn_seq, dims, vec_f32)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(tenant_ns, branch_id, turn_seq, blob_id, atom_id) DO UPDATE SET
+                       dims = excluded.dims,
+                       vec_f32 = excluded.vec_f32",
+                )?;
+                for (aid_i64, dims_i64, bytes) in prepared {
+                    stmt.execute(params![
+                        ns.as_slice(),
+                        bid_i64,
+                        blob_id.0.as_slice(),
+                        aid_i64,
+                        turn_i64,
+                        dims_i64,
+                        bytes,
+                    ])?;
+                }
+                drop(stmt);
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+
+        if inserted && let Ok(mut guard) = self.vec_cache.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            for (aid, normed) in cache_updates {
+                let dims = normed.len();
+                let entry_key = VectorEntryKey {
+                    turn_seq,
+                    blob_id,
+                    atom_id: aid,
+                };
+                for (&(row_ns, row_bid, row_dims), idx) in guard.indexes.iter_mut() {
+                    if row_ns == ns && row_bid == branch_id && row_dims != dims {
+                        idx.remove(&entry_key);
+                    }
+                }
+                if let Some(idx) = guard.indexes.get_mut(&(ns, branch_id, dims)) {
+                    idx.upsert(entry_key, normed);
+                }
             }
-            drop(stmt);
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+        }
+        Ok(())
     }
 
     async fn list_unindexed_embedding_atoms(
@@ -1399,7 +1635,7 @@ impl FtsIndex for SqliteStore {
         let ns = tenant_namespace(tenant);
         let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
         let lim = i64::try_from(limit.max(1)).unwrap_or(64);
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.turn_seq, m.blob_id, m.atom_id, m.text
                  FROM atoms_meta m
@@ -1448,63 +1684,164 @@ impl FtsIndex for SqliteStore {
         };
         let ns = tenant_namespace(tenant);
         let bid_i64 = i64::try_from(branch_id.0).unwrap_or(i64::MAX);
-        let dims_i64 = unit_query.len() as i64;
+        let dims = unit_query.len();
+        let dims_i64 = dims as i64;
         let query_hint = query_text.map(str::to_owned);
         let limit = max_samples.max(1);
+        let candidate_k = limit.saturating_mul(4).max(32);
+        let cache_key = (ns, branch_id, dims);
 
-        self.run_blocking(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
-                        m.line_start, m.line_end, m.text, e.vec_f32
-                 FROM atom_embeddings e
-                 JOIN atoms_meta m
-                   ON m.tenant_ns = e.tenant_ns
-                  AND m.branch_id = e.branch_id
-                  AND m.turn_seq = e.turn_seq
-                  AND m.blob_id = e.blob_id
-                  AND m.atom_id = e.atom_id
-                 LEFT JOIN blobs b
-                   ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
-                 WHERE e.tenant_ns = ?1
-                   AND e.branch_id = ?2
-                   AND e.dims = ?3
-                   AND COALESCE(b.is_redacted, 0) = 0",
-            )?;
-            let mut rows = stmt.query(params![ns.as_slice(), bid_i64, dims_i64])?;
-            let mut scored = Vec::new();
-            while let Some(r) = rows.next()? {
-                let vec_blob: Vec<u8> = r.get(8)?;
-                let sim = dot_product_bytes(&unit_query, &vec_blob);
-                if sim <= 0.0 {
-                    continue;
-                }
+        // Fast path: branch index already hydrated in memory.
+        let cached_hits = {
+            let guard = self
+                .vec_cache
+                .read()
+                .map_err(|_| StoreError::Concurrency("vec_cache rwlock poisoned".into()))?;
+            guard
+                .indexes
+                .get(&cache_key)
+                .map(|idx| idx.query(&unit_query, candidate_k))
+        };
+
+        let candidates = if let Some(hits) = cached_hits {
+            hits
+        } else {
+            let start_epoch = self
+                .vec_cache
+                .read()
+                .map_err(|_| StoreError::Concurrency("vec_cache rwlock poisoned".into()))?
+                .epoch;
+            let hydrated = self
+                .run_read_blocking(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT e.turn_seq, e.blob_id, e.atom_id, e.vec_f32
+                         FROM atom_embeddings e
+                         LEFT JOIN blobs b
+                           ON b.tenant_ns = e.tenant_ns AND b.blob_id = e.blob_id
+                         WHERE e.tenant_ns = ?1
+                           AND e.branch_id = ?2
+                           AND e.dims = ?3
+                           AND COALESCE(b.is_redacted, 0) = 0",
+                    )?;
+                    let mut rows = stmt.query(params![ns.as_slice(), bid_i64, dims_i64])?;
+                    let mut idx = BranchVectorIndex::new(dims);
+                    while let Some(r) = rows.next()? {
+                        let turn_seq = r.get::<_, i64>(0)? as u64;
+                        let bid_vec: Vec<u8> = r.get(1)?;
+                        let bid_arr: [u8; 32] = bid_vec.try_into().map_err(|_| {
+                            StoreError::Serialization("invalid blob_id length".into())
+                        })?;
+                        let atom_id = AtomId(r.get::<_, i64>(2)? as u64);
+                        let vec_blob: Vec<u8> = r.get(3)?;
+                        if let Some(vec) = decode_f32_le(&vec_blob, dims) {
+                            idx.upsert(
+                                VectorEntryKey {
+                                    turn_seq,
+                                    blob_id: BlobId(bid_arr),
+                                    atom_id,
+                                },
+                                vec,
+                            );
+                        }
+                    }
+                    Ok(idx)
+                })
+                .await?;
+
+            let mut guard = self
+                .vec_cache
+                .write()
+                .map_err(|_| StoreError::Concurrency("vec_cache rwlock poisoned".into()))?;
+            if guard.epoch == start_epoch {
+                let entry = guard.indexes.entry(cache_key).or_insert(hydrated);
+                entry.query(&unit_query, candidate_k)
+            } else {
+                // Concurrent write/redaction occurred during hydration; use fresh DB results now
+                // (re-verified for redaction below) without caching a potentially stale snapshot.
+                hydrated.query(&unit_query, candidate_k)
+            }
+        };
+
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.run_read_blocking(move |conn| {
+            let mut score_map: HashMap<VectorEntryKey, u32> =
+                HashMap::with_capacity(candidates.len());
+            let mut unique_turns: Vec<u64> = Vec::with_capacity(candidates.len());
+            for (key, sim) in candidates {
                 let score_bps = ((sim.clamp(0.0, 1.0) * 10_000.0) as u32).max(1);
-                let bid_vec: Vec<u8> = r.get(0)?;
-                let bid_arr: [u8; 32] = bid_vec
-                    .try_into()
-                    .map_err(|_| StoreError::Serialization("invalid blob_id length".into()))?;
-                let blob_id = BlobId(bid_arr);
-                let atom_id = AtomId(r.get::<_, i64>(1)? as u64);
-                let turn_seq = r.get::<_, i64>(2)? as u64;
-                let byte_start = r.get::<_, i64>(3)? as u64;
-                let byte_end = r.get::<_, i64>(4)? as u64;
-                let line_start = r.get::<_, i64>(5)? as u32;
-                let line_end = r.get::<_, i64>(6)? as u32;
-                let text: String = r.get(7)?;
-                let span = SourceSpan::new(
-                    blob_id,
-                    byte_start..byte_end,
-                    line_start..line_end,
-                    Some(atom_id),
-                )?;
-                scored.push(QueryMatch {
-                    blob_id,
-                    atom_id,
-                    turn_seq,
-                    span,
-                    excerpt: build_query_excerpt(&text, query_hint.as_deref(), 420),
-                    score_bps,
-                });
+                score_map.insert(key, score_bps);
+                unique_turns.push(key.turn_seq);
+            }
+            unique_turns.sort_unstable();
+            unique_turns.dedup();
+
+            let mut scored = Vec::with_capacity(score_map.len());
+            for chunk in unique_turns.chunks(64) {
+                let placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 3))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT m.blob_id, m.atom_id, m.turn_seq, m.byte_start, m.byte_end,
+                            m.line_start, m.line_end, m.text
+                     FROM atoms_meta m
+                     LEFT JOIN blobs b
+                       ON b.tenant_ns = m.tenant_ns AND b.blob_id = m.blob_id
+                     WHERE m.tenant_ns = ?1
+                       AND m.branch_id = ?2
+                       AND m.turn_seq IN ({placeholders})
+                       AND COALESCE(b.is_redacted, 0) = 0"
+                );
+                let mut bind_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 2);
+                bind_vals.push(rusqlite::types::Value::Blob(ns.to_vec()));
+                bind_vals.push(rusqlite::types::Value::Integer(bid_i64));
+                for &t in chunk {
+                    bind_vals.push(rusqlite::types::Value::Integer(
+                        i64::try_from(t).unwrap_or(i64::MAX),
+                    ));
+                }
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
+                while let Some(r) = rows.next()? {
+                    let bid_vec: Vec<u8> = r.get(0)?;
+                    let bid_arr: [u8; 32] = bid_vec
+                        .try_into()
+                        .map_err(|_| StoreError::Serialization("invalid blob_id length".into()))?;
+                    let blob_id = BlobId(bid_arr);
+                    let atom_id = AtomId(r.get::<_, i64>(1)? as u64);
+                    let turn_seq = r.get::<_, i64>(2)? as u64;
+                    let key = VectorEntryKey {
+                        turn_seq,
+                        blob_id,
+                        atom_id,
+                    };
+                    let Some(&score_bps) = score_map.get(&key) else {
+                        continue;
+                    };
+                    let byte_start = r.get::<_, i64>(3)? as u64;
+                    let byte_end = r.get::<_, i64>(4)? as u64;
+                    let line_start = r.get::<_, i64>(5)? as u32;
+                    let line_end = r.get::<_, i64>(6)? as u32;
+                    let text: String = r.get(7)?;
+                    let span = SourceSpan::new(
+                        blob_id,
+                        byte_start..byte_end,
+                        line_start..line_end,
+                        Some(atom_id),
+                    )?;
+                    scored.push(QueryMatch {
+                        blob_id,
+                        atom_id,
+                        turn_seq,
+                        span,
+                        excerpt: build_query_excerpt(&text, query_hint.as_deref(), 420),
+                        score_bps,
+                    });
+                }
             }
             scored.sort_by(|a, b| {
                 b.score_bps
@@ -1536,27 +1873,22 @@ impl FtsIndex for SqliteStore {
         let query_hint = query_text.map(str::to_owned);
         let limit = max_samples.clamp(1, 32);
 
-        self.run_blocking(move |conn| {
-            let mut edges = Vec::new();
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT te.turn_seq, te.entity_key
-                     FROM turn_entities te
-                     LEFT JOIN blobs b
-                       ON b.tenant_ns = te.tenant_ns AND b.blob_id = te.blob_id
-                     WHERE te.tenant_ns = ?1
-                       AND te.branch_id = ?2
-                       AND COALESCE(b.is_redacted, 0) = 0",
-                )?;
-                let mut rows = stmt.query(params![ns.as_slice(), bid_i64])?;
-                while let Some(r) = rows.next()? {
-                    let turn_seq = r.get::<_, i64>(0)? as u64;
-                    let ent: String = r.get(1)?;
-                    edges.push((turn_seq, ent));
-                }
+        self.run_read_blocking(move |conn| {
+            let edges = expand_two_hop_entity_graph(
+                conn,
+                &ns,
+                bid_i64,
+                &seeds_t,
+                &seeds_e,
+                DEFAULT_MAX_PPR_EDGES,
+            )?;
+            if edges.is_empty() {
+                return Ok(Vec::new());
             }
 
-            let ranked = compute_bipartite_ppr(&edges, &seeds_t, &seeds_e, limit);
+            let (sparse_edges, _stats) =
+                sparsify_entity_graph(&edges, &seeds_t, &SparsifyConfig::default());
+            let ranked = compute_bipartite_ppr(&sparse_edges, &seeds_t, &seeds_e, limit);
             if ranked.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1637,6 +1969,286 @@ impl FtsIndex for SqliteStore {
         })
         .await
     }
+}
+
+fn read_query_match_row(
+    r: &rusqlite::Row<'_>,
+    excerpt_max_chars: usize,
+    score_bps: u32,
+) -> Result<QueryMatch, StoreError> {
+    let bid_vec: Vec<u8> = r.get(0)?;
+    let bid_arr: [u8; 32] = bid_vec
+        .try_into()
+        .map_err(|_| StoreError::Serialization("invalid blob_id length".into()))?;
+    let blob_id = BlobId(bid_arr);
+    let atom_id = AtomId(r.get::<_, i64>(1)? as u64);
+    let turn_seq = r.get::<_, i64>(2)? as u64;
+    let byte_start = r.get::<_, i64>(3)? as u64;
+    let byte_end = r.get::<_, i64>(4)? as u64;
+    let line_start = r.get::<_, i64>(5)? as u32;
+    let line_end = r.get::<_, i64>(6)? as u32;
+    let text: String = r.get(7)?;
+    let span = SourceSpan::new(
+        blob_id,
+        byte_start..byte_end,
+        line_start..line_end,
+        Some(atom_id),
+    )?;
+    Ok(QueryMatch {
+        blob_id,
+        atom_id,
+        turn_seq,
+        span,
+        excerpt: build_query_excerpt(&text, None, excerpt_max_chars),
+        score_bps,
+    })
+}
+
+fn collect_sqlite_match_list(
+    rows: &mut rusqlite::Rows<'_>,
+    query_text: Option<&str>,
+) -> Result<Vec<QueryMatch>, StoreError> {
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let rank: f64 = r.get(8)?;
+        let mag = (-rank).clamp(0.01, 100.0);
+        let score_bps = (mag * 100.0) as u32;
+        let bid_vec: Vec<u8> = r.get(0)?;
+        let bid_arr: [u8; 32] = bid_vec
+            .try_into()
+            .map_err(|_| StoreError::Serialization("invalid blob_id length".into()))?;
+        let blob_id = BlobId(bid_arr);
+        let atom_id = AtomId(r.get::<_, i64>(1)? as u64);
+        let turn_seq = r.get::<_, i64>(2)? as u64;
+        let byte_start = r.get::<_, i64>(3)? as u64;
+        let byte_end = r.get::<_, i64>(4)? as u64;
+        let line_start = r.get::<_, i64>(5)? as u32;
+        let line_end = r.get::<_, i64>(6)? as u32;
+        let text: String = r.get(7)?;
+        let span = SourceSpan::new(
+            blob_id,
+            byte_start..byte_end,
+            line_start..line_end,
+            Some(atom_id),
+        )?;
+        out.push(QueryMatch {
+            blob_id,
+            atom_id,
+            turn_seq,
+            span,
+            excerpt: build_query_excerpt(&text, query_text, 420),
+            score_bps,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_f32_le(blob_le: &[u8], expected_dims: usize) -> Option<Vec<f32>> {
+    if blob_le.len() != expected_dims.saturating_mul(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_dims);
+    for chunk in blob_le.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    Some(out)
+}
+
+/// Bounded 2-hop SQLite neighborhood expansion over `turn_entities`:
+/// `seed_turns -> seed entities -> hop-1 neighbor turns (lowest-degree entities first) ->
+/// hop-2 entity keys`. Capped deterministically at `max_edges` so large histories never trigger a
+/// full-table scan.
+fn expand_two_hop_entity_graph(
+    conn: &Connection,
+    ns: &[u8; 32],
+    bid_i64: i64,
+    seed_turns: &[u64],
+    seed_entities: &[String],
+    max_edges: usize,
+) -> Result<Vec<(u64, String)>, StoreError> {
+    if max_edges == 0 {
+        return Ok(Vec::new());
+    }
+    const MAX_FRONTIER_ENTITIES: usize = 128;
+    const MAX_HOP1_TURNS: usize = 256;
+
+    let mut seen_edges: BTreeSet<(u64, String)> = BTreeSet::new();
+    let mut edges: Vec<(u64, String)> = Vec::new();
+    let mut hop1_entities: BTreeSet<String> = BTreeSet::new();
+    for e in seed_entities {
+        let low = e.trim().to_ascii_lowercase();
+        if low.len() >= 3 && hop1_entities.len() < MAX_FRONTIER_ENTITIES {
+            hop1_entities.insert(low);
+        }
+    }
+
+    let seed_turn_set: BTreeSet<u64> = seed_turns.iter().copied().collect();
+    let unique_seeds: Vec<u64> = seed_turn_set.iter().copied().collect();
+    // Hop 0: seed_turns -> entities via PK prefix (tenant_ns, branch_id, turn_seq).
+    for chunk in unique_seeds.chunks(64) {
+        if edges.len() >= max_edges {
+            break;
+        }
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT te.turn_seq, te.entity_key
+             FROM turn_entities te
+             LEFT JOIN blobs b
+               ON b.tenant_ns = te.tenant_ns AND b.blob_id = te.blob_id
+             WHERE te.tenant_ns = ?1
+               AND te.branch_id = ?2
+               AND te.turn_seq IN ({placeholders})
+               AND COALESCE(b.is_redacted, 0) = 0
+             ORDER BY te.turn_seq DESC, te.entity_key ASC
+             LIMIT 256"
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+        bind_vals.push(rusqlite::types::Value::Blob(ns.to_vec()));
+        bind_vals.push(rusqlite::types::Value::Integer(bid_i64));
+        for &t in chunk {
+            bind_vals.push(rusqlite::types::Value::Integer(
+                i64::try_from(t).unwrap_or(i64::MAX),
+            ));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
+        while let Some(r) = rows.next()? {
+            if edges.len() >= max_edges {
+                break;
+            }
+            let t = r.get::<_, i64>(0)? as u64;
+            let ent: String = r.get(1)?;
+            if seen_edges.insert((t, ent.clone())) {
+                if hop1_entities.len() < MAX_FRONTIER_ENTITIES {
+                    hop1_entities.insert(ent.clone());
+                }
+                edges.push((t, ent));
+            }
+        }
+    }
+
+    if hop1_entities.is_empty() {
+        return Ok(edges);
+    }
+
+    // Rank frontier entities by ascending degree so rare high-IDF bridges expand before hubs.
+    let ent_list: Vec<String> = hop1_entities.into_iter().collect();
+    let mut ranked_ents: Vec<(i64, String)> = Vec::with_capacity(ent_list.len());
+    for chunk in ent_list.chunks(64) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT entity_key, COUNT(*) AS deg
+             FROM turn_entities
+             WHERE tenant_ns = ?1
+               AND branch_id = ?2
+               AND entity_key IN ({placeholders})
+             GROUP BY entity_key"
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+        bind_vals.push(rusqlite::types::Value::Blob(ns.to_vec()));
+        bind_vals.push(rusqlite::types::Value::Integer(bid_i64));
+        for e in chunk {
+            bind_vals.push(rusqlite::types::Value::Text(e.clone()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
+        while let Some(r) = rows.next()? {
+            ranked_ents.push((r.get::<_, i64>(1)?, r.get::<_, String>(0)?));
+        }
+    }
+    ranked_ents.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    // Hop 1: entities -> neighbor turns (ordered by turn recency, per-entity capped).
+    let hop1_edge_budget = (max_edges * 3 / 4).max(1);
+    let per_ent_cap = (hop1_edge_budget / ranked_ents.len().max(1)).clamp(32, 128) as i64;
+    let mut hop1_turns: BTreeSet<u64> = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT te.turn_seq, te.entity_key
+             FROM turn_entities te
+             LEFT JOIN blobs b
+               ON b.tenant_ns = te.tenant_ns AND b.blob_id = te.blob_id
+             WHERE te.tenant_ns = ?1
+               AND te.branch_id = ?2
+               AND te.entity_key = ?3
+               AND COALESCE(b.is_redacted, 0) = 0
+             ORDER BY te.turn_seq DESC
+             LIMIT ?4",
+        )?;
+        for (_, ent) in &ranked_ents {
+            if edges.len() >= hop1_edge_budget {
+                break;
+            }
+            let mut rows = stmt.query(params![ns.as_slice(), bid_i64, ent.as_str(), per_ent_cap])?;
+            while let Some(r) = rows.next()? {
+                if edges.len() >= hop1_edge_budget {
+                    break;
+                }
+                let t = r.get::<_, i64>(0)? as u64;
+                let e_key: String = r.get(1)?;
+                if !seed_turn_set.contains(&t) && hop1_turns.len() < MAX_HOP1_TURNS {
+                    hop1_turns.insert(t);
+                }
+                if seen_edges.insert((t, e_key.clone())) {
+                    edges.push((t, e_key));
+                }
+            }
+        }
+    }
+
+    // Hop 2: neighbor turns -> additional entities (filling the remainder of max_edges).
+    let hop1_turn_vec: Vec<u64> = hop1_turns.into_iter().collect();
+    for chunk in hop1_turn_vec.chunks(64) {
+        let remaining = max_edges.saturating_sub(edges.len());
+        if remaining == 0 {
+            break;
+        }
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT te.turn_seq, te.entity_key
+             FROM turn_entities te
+             LEFT JOIN blobs b
+               ON b.tenant_ns = te.tenant_ns AND b.blob_id = te.blob_id
+             WHERE te.tenant_ns = ?1
+               AND te.branch_id = ?2
+               AND te.turn_seq IN ({placeholders})
+               AND COALESCE(b.is_redacted, 0) = 0
+             ORDER BY te.turn_seq DESC, te.entity_key ASC
+             LIMIT {}",
+            remaining
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+        bind_vals.push(rusqlite::types::Value::Blob(ns.to_vec()));
+        bind_vals.push(rusqlite::types::Value::Integer(bid_i64));
+        for &t in chunk {
+            bind_vals.push(rusqlite::types::Value::Integer(
+                i64::try_from(t).unwrap_or(i64::MAX),
+            ));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
+        while let Some(r) = rows.next()? {
+            if edges.len() >= max_edges {
+                break;
+            }
+            let t = r.get::<_, i64>(0)? as u64;
+            let ent: String = r.get(1)?;
+            if seen_edges.insert((t, ent.clone())) {
+                edges.push((t, ent));
+            }
+        }
+    }
+
+    Ok(edges)
 }
 
 fn collect_sqlite_matches(
@@ -1860,117 +2472,6 @@ pub(crate) fn extract_indexable_turn_entities(atoms: &[LogicalAtom]) -> Vec<Stri
     out
 }
 
-/// Pure-Rust 2-iteration IDF-weighted bipartite Personalized PageRank over `(turn_seq, entity_key)` edges.
-pub(crate) fn compute_bipartite_ppr(
-    edges: &[(u64, String)],
-    seed_turns: &[u64],
-    seed_entities: &[String],
-    max_results: usize,
-) -> Vec<(u64, u32)> {
-    if edges.is_empty() || max_results == 0 {
-        return Vec::new();
-    }
-
-    let mut turn_to_ents: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
-    let mut ent_to_turns: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for (t, e) in edges {
-        turn_to_ents.entry(*t).or_default().push(e.as_str());
-        ent_to_turns.entry(e.as_str()).or_default().push(*t);
-    }
-    for ents in turn_to_ents.values_mut() {
-        ents.sort_unstable();
-        ents.dedup();
-    }
-    for turns in ent_to_turns.values_mut() {
-        turns.sort_unstable();
-        turns.dedup();
-    }
-
-    let seed_turn_set: BTreeSet<u64> = seed_turns.iter().copied().collect();
-    let mut seed_ent_set: BTreeSet<String> = BTreeSet::new();
-    for e in seed_entities {
-        let low = e.trim().to_ascii_lowercase();
-        if low.len() >= 3 {
-            seed_ent_set.insert(low);
-        }
-    }
-
-    let mut t_score: BTreeMap<u64, f64> = BTreeMap::new();
-    if !seed_turn_set.is_empty() {
-        let w = 1.0 / seed_turn_set.len() as f64;
-        for &t in &seed_turn_set {
-            t_score.insert(t, w);
-        }
-    }
-
-    let mut e_seed_w: BTreeMap<&str, f64> = BTreeMap::new();
-    if !seed_ent_set.is_empty() {
-        let w = 1.0 / seed_ent_set.len() as f64;
-        for se in &seed_ent_set {
-            if let Some((k, _)) = ent_to_turns.get_key_value(se.as_str()) {
-                e_seed_w.insert(*k, w);
-            }
-        }
-    }
-
-    if t_score.is_empty() && e_seed_w.is_empty() {
-        return Vec::new();
-    }
-
-    for _iter in 0..2 {
-        let mut e_score: BTreeMap<&str, f64> = e_seed_w.clone();
-        for (&t, &ts) in &t_score {
-            if let Some(ents) = turn_to_ents.get(&t) {
-                let deg = ents.len().max(1) as f64;
-                let share = ts / deg;
-                for &e in ents {
-                    *e_score.entry(e).or_insert(0.0) += share;
-                }
-            }
-        }
-
-        let mut next_t: BTreeMap<u64, f64> = BTreeMap::new();
-        for (&t, &seed_val) in &t_score {
-            if seed_turn_set.contains(&t) {
-                next_t.insert(t, 0.25 * seed_val);
-            }
-        }
-        for (e, es) in e_score {
-            if let Some(turns) = ent_to_turns.get(e) {
-                let df = turns.len().max(1) as f64;
-                let idf = 1.0 / (1.0 + df).ln().max(0.25);
-                let delta = 0.75 * es * idf / df;
-                for &t in turns {
-                    *next_t.entry(t).or_insert(0.0) += delta;
-                }
-            }
-        }
-        t_score = next_t;
-    }
-
-    let mut ranked: Vec<(u64, f64)> = t_score
-        .into_iter()
-        .filter(|(t, s)| !seed_turn_set.contains(t) && *s > 0.0)
-        .collect();
-    if ranked.is_empty() {
-        return Vec::new();
-    }
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let max_s = ranked[0].1.max(1e-12);
-    ranked
-        .into_iter()
-        .take(max_results)
-        .map(|(t, s)| {
-            let bps = ((s / max_s) * 10_000.0).clamp(1.0, 10_000.0) as u32;
-            (t, bps)
-        })
-        .collect()
-}
-
 /// Sanitizes arbitrary user queries into safe quoted FTS5 `AND` terms (preventing operator/punctuation syntax errors).
 pub fn build_fts5_match_expr(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw
@@ -2177,13 +2678,13 @@ pub fn fuse_rrf_lists(lists: &[&[QueryMatch]], max_samples: usize) -> Vec<QueryM
     }
 
     const K: f64 = 60.0;
-    let mut fused: BTreeMap<(BlobId, AtomId), (f64, QueryMatch)> = BTreeMap::new();
+    let mut fused: BTreeMap<(BlobId, u64, AtomId), (f64, QueryMatch)> = BTreeMap::new();
 
     for list in non_empty {
         for (rank, m) in list.iter().enumerate() {
             let contrib = 1.0 / (K + rank as f64 + 1.0);
             fused
-                .entry((m.blob_id, m.atom_id))
+                .entry((m.blob_id, m.turn_seq, m.atom_id))
                 .and_modify(|(score, existing)| {
                     *score += contrib;
                     if m.excerpt.len() > existing.excerpt.len() {
@@ -2238,17 +2739,6 @@ pub(crate) fn normalize_l2(vec: &[f32]) -> Option<Vec<f32>> {
             .map(|&x| if x.is_finite() { x / norm } else { 0.0 })
             .collect(),
     )
-}
-
-fn dot_product_bytes(unit_query: &[f32], blob_le: &[u8]) -> f32 {
-    if blob_le.len() != unit_query.len().saturating_mul(4) {
-        return 0.0;
-    }
-    let mut acc = 0.0f32;
-    for (&q, chunk) in unit_query.iter().zip(blob_le.as_chunks::<4>().0) {
-        acc += q * f32::from_le_bytes(*chunk);
-    }
-    acc
 }
 
 fn is_excerpt_framing_word(lower: &str) -> bool {

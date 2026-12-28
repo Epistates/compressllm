@@ -11,16 +11,22 @@
 pub mod crypto;
 pub mod error;
 pub mod git_export;
+pub mod graph;
 pub mod keyfile;
 pub mod memory;
 pub mod sqlite;
 pub mod traits;
+pub mod vec_index;
 
 pub use error::StoreError;
+pub use graph::{DEFAULT_MAX_PPR_EDGES, SparsifiedGraphStats, SparsifyConfig, sparsify_entity_graph};
 pub use keyfile::{default_key_path, generate_tenant_key, load_or_create_tenant_key};
 pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
 pub use traits::{
     BlobStore, BranchHeadRecord, CtxQueryRequest, CtxQueryResult, DurabilityMode, FtsIndex,
     GcStats, QueryMatch, QueryMode, RefStore, StateStats, StoredNode,
+};
+pub use vec_index::{
+    BRUTE_FORCE_THRESHOLD, BranchVectorIndex, VectorEntryKey, VectorQueryStats,
 };

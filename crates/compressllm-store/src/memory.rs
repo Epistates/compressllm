@@ -738,7 +738,11 @@ impl FtsIndex for InMemoryStore {
             }
         }
 
-        if scored_matches.is_empty()
+        let max_samples = req.max_samples.max(1);
+        let final_matched_blobs = unique_blobs.len();
+        let final_per_turn_counts = per_turn_counts;
+
+        if scored_matches.len() < max_samples
             && let QueryMode::Bm25 { text } = &req.mode
         {
             let keywords: Vec<String> = text
@@ -747,6 +751,7 @@ impl FtsIndex for InMemoryStore {
                 .filter(|t| t.len() >= 2 && !crate::sqlite::is_english_stopword(t))
                 .collect();
             if !keywords.is_empty() {
+                let mut or_matches = Vec::new();
                 for row in rows {
                     if guard
                         .blobs
@@ -761,12 +766,10 @@ impl FtsIndex for InMemoryStore {
                         .filter(|k| lower.contains(k.as_str()))
                         .count();
                     if distinct_hits > 0 {
-                        unique_blobs.insert(row.blob_id);
-                        *per_turn_counts.entry(row.turn_seq).or_insert(0) += 1;
                         let score =
                             u32::try_from(((distinct_hits * 10_000) / keywords.len()).max(1))
                                 .unwrap_or(10_000);
-                        scored_matches.push(QueryMatch {
+                        or_matches.push(QueryMatch {
                             blob_id: row.blob_id,
                             atom_id: row.atom.atom_id,
                             turn_seq: row.turn_seq,
@@ -780,6 +783,44 @@ impl FtsIndex for InMemoryStore {
                         });
                     }
                 }
+                or_matches.sort_by(|a, b| {
+                    b.score_bps
+                        .cmp(&a.score_bps)
+                        .then_with(|| a.turn_seq.cmp(&b.turn_seq))
+                });
+                scored_matches.sort_by(|a, b| {
+                    b.score_bps
+                        .cmp(&a.score_bps)
+                        .then_with(|| a.turn_seq.cmp(&b.turn_seq))
+                });
+
+                if !or_matches.is_empty() {
+                    let mut seen_keys = BTreeSet::new();
+                    let mut union_blobs = BTreeSet::new();
+                    let mut union_turns: BTreeMap<u64, u32> = BTreeMap::new();
+                    for m in scored_matches.iter().chain(or_matches.iter()) {
+                        if seen_keys.insert((m.blob_id, m.turn_seq, m.atom_id)) {
+                            union_blobs.insert(m.blob_id);
+                            *union_turns.entry(m.turn_seq).or_insert(0) += 1;
+                        }
+                    }
+                    let final_total_matches = seen_keys.len();
+                    let final_matched_blobs = union_blobs.len();
+                    let final_per_turn_counts = union_turns;
+                    let diversified = if scored_matches.is_empty() {
+                        crate::sqlite::diversify_matches_by_turn(or_matches, max_samples)
+                    } else {
+                        crate::sqlite::fuse_rrf_matches(&scored_matches, &or_matches, max_samples)
+                    };
+                    let truncated = final_total_matches > diversified.len();
+                    return Ok(CtxQueryResult {
+                        total_matches: final_total_matches,
+                        matched_blobs: final_matched_blobs,
+                        per_turn_counts: final_per_turn_counts,
+                        samples: diversified,
+                        truncated,
+                    });
+                }
             }
         }
 
@@ -789,15 +830,14 @@ impl FtsIndex for InMemoryStore {
                 .then_with(|| a.turn_seq.cmp(&b.turn_seq))
         });
 
-        let total_matches = scored_matches.len();
-        let max_samples = req.max_samples.max(1);
+        let final_total_matches = scored_matches.len();
         let diversified = crate::sqlite::diversify_matches_by_turn(scored_matches, max_samples);
-        let truncated = total_matches > diversified.len();
+        let truncated = final_total_matches > diversified.len();
 
         Ok(CtxQueryResult {
-            total_matches,
-            matched_blobs: unique_blobs.len(),
-            per_turn_counts,
+            total_matches: final_total_matches,
+            matched_blobs: final_matched_blobs,
+            per_turn_counts: final_per_turn_counts,
             samples: diversified,
             truncated,
         })
@@ -843,6 +883,82 @@ impl FtsIndex for InMemoryStore {
             });
         }
         out.sort_by_key(|m| (m.turn_seq, m.atom_id.0));
+        Ok(out)
+    }
+
+    async fn list_blob_atoms(
+        &self,
+        tenant: &TenantKey,
+        branch_id: BranchId,
+        blob_id: BlobId,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        let ns = tenant_namespace(tenant);
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| StoreError::Concurrency("rwlock poisoned".into()))?;
+        if guard
+            .blobs
+            .get(&(ns, blob_id))
+            .is_some_and(|r| r.redacted_reason.is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let Some(rows) = guard.atoms.get(&(ns, branch_id)) else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<QueryMatch> = rows
+            .iter()
+            .filter(|row| row.blob_id == blob_id)
+            .map(|row| QueryMatch {
+                blob_id: row.blob_id,
+                atom_id: row.atom.atom_id,
+                turn_seq: row.turn_seq,
+                span: row.atom.span.clone(),
+                excerpt: crate::sqlite::build_query_excerpt(&row.atom.text, None, 2_400),
+                score_bps: 0,
+            })
+            .collect();
+        out.sort_by_key(|m| (m.turn_seq, m.atom_id.0));
+        Ok(out)
+    }
+
+    async fn list_branch_atoms_for_map(
+        &self,
+        tenant: &TenantKey,
+        branch_id: BranchId,
+        max_atoms: usize,
+    ) -> Result<Vec<QueryMatch>, StoreError> {
+        if max_atoms == 0 {
+            return Ok(Vec::new());
+        }
+        let ns = tenant_namespace(tenant);
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| StoreError::Concurrency("rwlock poisoned".into()))?;
+        let Some(rows) = guard.atoms.get(&(ns, branch_id)) else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<QueryMatch> = rows
+            .iter()
+            .filter(|row| {
+                !guard
+                    .blobs
+                    .get(&(ns, row.blob_id))
+                    .is_some_and(|r| r.redacted_reason.is_some())
+            })
+            .map(|row| QueryMatch {
+                blob_id: row.blob_id,
+                atom_id: row.atom.atom_id,
+                turn_seq: row.turn_seq,
+                span: row.atom.span.clone(),
+                excerpt: crate::sqlite::build_query_excerpt(&row.atom.text, None, 2_400),
+                score_bps: 0,
+            })
+            .collect();
+        out.sort_by_key(|m| (m.turn_seq, m.atom_id.0));
+        out.truncate(max_atoms);
         Ok(out)
     }
 
@@ -1018,8 +1134,13 @@ impl FtsIndex for InMemoryStore {
             .map(|(t, _, e)| (*t, e.clone()))
             .collect();
 
-        let ranked = crate::sqlite::compute_bipartite_ppr(
+        let (sparse_edges, _) = crate::graph::sparsify_entity_graph(
             &edges,
+            seed_turns,
+            &crate::graph::SparsifyConfig::default(),
+        );
+        let ranked = crate::graph::compute_bipartite_ppr(
+            &sparse_edges,
             seed_turns,
             seed_entities,
             max_samples.clamp(1, 32),
