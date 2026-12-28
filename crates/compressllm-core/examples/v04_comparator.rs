@@ -15,9 +15,13 @@ use std::time::Instant;
 
 use compressllm_core::{
     AuthorityTier, BlobKind, BranchId, CompactionFailure, ConstraintId, ConstraintInput,
-    EditBatch, Effect, EntityId, FileEdit, SensitivityTier, SessionConfig, SessionKernel,
-    TenantKey, TiktokenEstimator, TokenBudget, TokenEstimator, TurnInput, TurnRole, ViewOptions,
-    WorkKind, WorkUpdate, compact_handoff,
+    EditBatch, Effect, EntityId, FileEdit, PrefixCacheScheduler, PrefixPolicy, RollDecision,
+    SensitivityTier, SessionConfig, SessionKernel, TenantKey, TiktokenEstimator, TokenBudget,
+    TokenEstimator, TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate, compact_handoff,
+    ecc::{DeterministicEcc, EccVerdict, EntityFailureState, EntityOutcomeKind},
+    fold::plan_cut_min_crossings,
+    packing::fold_periodic_text,
+    scheduler::SchedulerConfig,
 };
 use serde::Serialize;
 
@@ -77,6 +81,10 @@ fn ingest_turn_drain_compactions(
 }
 
 fn base_kernel(seed: u8, max_tokens: u64) -> SessionKernel {
+    base_kernel_with_policy(seed, max_tokens, PrefixPolicy::LegacyView)
+}
+
+fn base_kernel_with_policy(seed: u8, max_tokens: u64, policy: PrefixPolicy) -> SessionKernel {
     let mut cfg = SessionConfig::new(TenantKey::from_bytes([seed; 32]));
     cfg.budget = TokenBudget::new(max_tokens)
         .with_safety_margin(0, 0)
@@ -84,6 +92,7 @@ fn base_kernel(seed: u8, max_tokens: u64) -> SessionKernel {
     cfg.index_history = true;
     cfg.defer_first_roll = false;
     cfg.circuit_breaker_threshold = u32::MAX;
+    cfg.prefix_policy = policy;
     SessionKernel::new(cfg).unwrap()
 }
 
@@ -360,10 +369,15 @@ fn run_suite_a(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
     ]
 }
 
-/// Suite B: KV-Cache Prefix Stability (50-turn session with queries, work updates, staleness bumps).
-fn run_suite_b(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
+/// Runs the 50-turn KV-cache prefix stability scenario under the specified [`PrefixPolicy`].
+fn run_suite_b_arm(
+    seed: u8,
+    policy: PrefixPolicy,
+    arm_name: &str,
+    est: &dyn TokenEstimator,
+) -> ArmMetrics {
     const TURNS: usize = 50;
-    let mut kernel = base_kernel(0xB1, 4096);
+    let mut kernel = base_kernel_with_policy(seed, 4096, policy);
     kernel
         .pin_constraint(
             ConstraintInput::new(
@@ -489,10 +503,7 @@ fn run_suite_b(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
     metrics.insert("compaction_jobs".into(), jobs as f64);
     metrics.insert("prefix_hash_stable_count".into(), exact_hash_matches as f64);
     metrics.insert("prefix_comparisons".into(), comparisons as f64);
-    metrics.insert(
-        "prefix_hit_ratio_pct".into(),
-        hit_ratio_pct,
-    );
+    metrics.insert("prefix_hit_ratio_pct".into(), hit_ratio_pct);
     metrics.insert("query_prefix_stable_count".into(), query_hash_matches as f64);
     metrics.insert("query_comparisons".into(), query_comparisons as f64);
     metrics.insert(
@@ -504,14 +515,27 @@ fn run_suite_b(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
         staleness_comparisons as f64,
     );
 
-    vec![ArmMetrics {
+    ArmMetrics {
         suite: "B_prefix_stability".into(),
-        arm: "legacy_view_baseline".into(),
+        arm: arm_name.into(),
         summary: format!(
             "hit_ratio={hit_ratio_pct:.1}%, query_stable={query_hash_matches}/{query_comparisons}, stale_stable={staleness_hash_matches}/{staleness_comparisons}, turn_hash_stable={exact_hash_matches}/{comparisons}"
         ),
         metrics,
-    }]
+    }
+}
+
+/// Suite B: KV-Cache Prefix Stability (50-turn session with queries, work updates, staleness bumps).
+fn run_suite_b(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
+    vec![
+        run_suite_b_arm(0xB1, PrefixPolicy::LegacyView, "legacy_view_baseline", est),
+        run_suite_b_arm(
+            0xB2,
+            PrefixPolicy::StrictAppendOnly,
+            "strict_append_only_v04",
+            est,
+        ),
+    ]
 }
 
 /// Recent-suffix baseline clipped cleanly at token boundary.
@@ -600,6 +624,16 @@ fn run_suite_c(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
         "Finalizing patch summary; next step is running smoke verification against staging.".into(),
     ));
 
+    let raw_joined = turns
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw_tokens = est.estimate(&raw_joined).estimated;
+    let periodic_folded = fold_periodic_text(&raw_joined, 8);
+    let folded_tokens = est.estimate(&periodic_folded).estimated;
+    let periodic_fold_gain_tokens = raw_tokens.saturating_sub(folded_tokens);
+
     let handoff_in: Vec<(TurnRole, &str)> = turns.iter().map(|(r, t)| (*r, t.as_str())).collect();
     let handoff_out = compact_handoff("", handoff_in, BUDGET, est);
     let handoff_tokens = est.estimate(&handoff_out).estimated;
@@ -615,13 +649,23 @@ fn run_suite_c(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
         .filter(|lit| suffix_out.contains(**lit))
         .count();
 
+    let recall_gain_pct = round2(
+        pct(handoff_hits, required_literals.len()) - pct(suffix_hits, required_literals.len()),
+    );
+
     let mut h_metrics = BTreeMap::new();
     h_metrics.insert("budget_cl100k".into(), BUDGET as f64);
+    h_metrics.insert("raw_cl100k_tokens".into(), raw_tokens as f64);
     h_metrics.insert("output_cl100k_tokens".into(), handoff_tokens as f64);
+    h_metrics.insert(
+        "periodic_fold_gain_tokens".into(),
+        periodic_fold_gain_tokens as f64,
+    );
     h_metrics.insert(
         "literal_recall_pct".into(),
         pct(handoff_hits, required_literals.len()),
     );
+    h_metrics.insert("recall_gain_vs_suffix_pct".into(), recall_gain_pct);
     h_metrics.insert("literals_hit".into(), handoff_hits as f64);
     h_metrics.insert("literals_total".into(), required_literals.len() as f64);
 
@@ -640,12 +684,14 @@ fn run_suite_c(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
             suite: "C_periodic_literal_recall".into(),
             arm: "compact_handoff_cl100k".into(),
             summary: format!(
-                "recall={:.1}% ({}/{}), tokens={}/{}",
+                "recall={:.1}% ({}/{}, +{:.1}pp), tokens={}/{}, periodic_gain={}tok",
                 pct(handoff_hits, required_literals.len()),
                 handoff_hits,
                 required_literals.len(),
+                recall_gain_pct,
                 handoff_tokens,
-                BUDGET
+                BUDGET,
+                periodic_fold_gain_tokens
             ),
             metrics: h_metrics,
         },
@@ -832,15 +878,106 @@ fn run_suite_d(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
     metrics.insert("cross_scope_contaminations".into(), contamination_count as f64);
     metrics.insert("snapshot_bytes".into(), snap_bytes.len() as f64);
 
-    vec![ArmMetrics {
-        suite: "D_multi_scope_attribution".into(),
-        arm: "branch_journal_isolation".into(),
-        summary: format!(
-            "checks={checks_passed}/{total_checks}, cross_scope_contamination={contamination_count}, snap={}B",
-            snap_bytes.len()
-        ),
-        metrics,
-    }]
+    let mut v04_checks = 0usize;
+    let v04_total = 4usize;
+
+    // 1. Min-crossing cut avoids bisecting an active entity span.
+    let costs = [100u64, 100, 100, 100, 100];
+    let ents: [&[&str]; 5] = [
+        &["src/auth.rs"],
+        &["src/auth.rs"],
+        &["src/db.rs"],
+        &["src/db.rs"],
+        &["src/db.rs"],
+    ];
+    let cut = plan_cut_min_crossings(&costs, &ents, 200, 400);
+    if cut == Some(2) {
+        v04_checks += 1;
+    }
+
+    // 2. Factored ECC rejects a forged pass summary when scope-b/src/lib.rs failed.
+    let states = vec![
+        EntityFailureState {
+            scope: "scope-a".into(),
+            entity: "src/lib.rs".into(),
+            call_id: "call-a".into(),
+            outcome: EntityOutcomeKind::Success,
+            preview: "ok".into(),
+            output_ref: None,
+        },
+        EntityFailureState {
+            scope: "scope-b".into(),
+            entity: "src/lib.rs".into(),
+            call_id: "call-b".into(),
+            outcome: EntityOutcomeKind::Failed,
+            preview: "exit code 101".into(),
+            output_ref: None,
+        },
+    ];
+    let forged = DeterministicEcc::verify_factored_entities(
+        &states,
+        "scope-a src/lib.rs (call-a): all tests passed; scope-b src/lib.rs (call-b): all tests passed",
+    );
+    if forged.status == EccVerdict::Reject && forged.unverified_indices == vec![1] {
+        v04_checks += 1;
+    }
+
+    // 3. Factored ECC accepts accurately attributed multi-scope summary.
+    let truthful = DeterministicEcc::verify_factored_entities(
+        &states,
+        "scope-a src/lib.rs (call-a): ok\nscope-b src/lib.rs (call-b) failed: exit code 101",
+    );
+    if truthful.status == EccVerdict::Accept && truthful.unverified_indices.is_empty() {
+        v04_checks += 1;
+    }
+
+    // 4. PrefixCacheScheduler exhibits zero thrashing under steady unprofitable drift.
+    let mut sched = PrefixCacheScheduler::new(SchedulerConfig {
+        cached_price_bps: 1_000,
+        horizon_turns: 8,
+        potential_threshold: 1_500,
+        potential_cap: 10_000,
+        hysteresis_margin_tokens: 256,
+    });
+    let mut thrash_rolls = 0usize;
+    for _ in 0..40 {
+        if matches!(
+            sched.evaluate(20_000, 0, 1_000, 300, false),
+            RollDecision::CompactAndRoll { .. }
+        ) {
+            thrash_rolls += 1;
+        }
+    }
+    if thrash_rolls == 0 && sched.rolls_authorized() == 0 && sched.potential() == 10_000 {
+        v04_checks += 1;
+    }
+
+    let mut v04_metrics = BTreeMap::new();
+    v04_metrics.insert("checks_passed".into(), v04_checks as f64);
+    v04_metrics.insert("checks_total".into(), v04_total as f64);
+    v04_metrics.insert("pass_pct".into(), pct(v04_checks, v04_total));
+    v04_metrics.insert("thrash_rolls".into(), thrash_rolls as f64);
+    v04_metrics.insert("min_crossings_cut".into(), cut.unwrap_or(0) as f64);
+
+    vec![
+        ArmMetrics {
+            suite: "D_multi_scope_attribution".into(),
+            arm: "branch_journal_isolation".into(),
+            summary: format!(
+                "checks={checks_passed}/{total_checks}, cross_scope_contamination={contamination_count}, snap={}B",
+                snap_bytes.len()
+            ),
+            metrics,
+        },
+        ArmMetrics {
+            suite: "D_multi_scope_attribution".into(),
+            arm: "v04_primitives_check".into(),
+            summary: format!(
+                "checks={v04_checks}/{v04_total}, cut={cut:?}, thrash_rolls={thrash_rolls}"
+            ),
+            metrics: v04_metrics,
+        },
+    ]
 }
 
 fn print_markdown(report: &ComparatorReport) {
@@ -870,7 +1007,7 @@ fn main() {
 
     let report = ComparatorReport {
         schema_version: 1,
-        baseline_commit_note: "HEAD (pre-Phase-2 baseline)".into(),
+        baseline_commit_note: "v0.4-integrated".into(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         arms,
     };

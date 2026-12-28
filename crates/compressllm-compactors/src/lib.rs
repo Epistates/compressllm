@@ -40,7 +40,8 @@ pub use connectllm_adapter::{
 };
 pub use lookup::{LookupCompactor, LookupLimits};
 pub use ml_compactor::{
-    ChainedCompactorStage, PromptCompactorStage, Tier0CompactorStage, hybrid_handoff,
+    ChainedCompactorStage, CompactionProfile, PromptCompactorStage, Tier0CompactorStage,
+    hybrid_handoff,
 };
 pub use scrub::{PatternSet, ScrubMode, ScrubOutcome, SecretPiiScrubber};
 pub use segmenters::CompositeSegmenter;

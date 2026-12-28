@@ -2,17 +2,23 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use compressllm_compactors::{
-    ArchivedCandidate, CompactorStage, CompositeSegmenter, ConstraintClassifier, EmbedderStage,
-    PrefetchDecision, PrefetchRouter, Tier0CompactorStage, Tier0Deterministic, VerifierStage,
+    ArchivedCandidate, CompactionProfile, CompactorStage, CompositeSegmenter, ConstraintClassifier,
+    EmbedderStage, FoldControllerReceipt, PrefetchDecision, PrefetchRouter, Tier0CompactorStage,
+    Tier0Deterministic, ToolEvent, ToolOutcomeKind, VerifierStage, WorkNotes,
     classifier::DeterministicConstraintClassifier, ecc_stages::DeterministicEccStage,
     prefetch::DeterministicGraphRouter,
 };
 use compressllm_core::{
     AssembledPrompt, AuditEvent, AuthorityTier, BlobId, BlobKind, BranchId, Clock,
     CompactionFailure, ConstraintInput, DroppedBranch, Effect, EntityId, HandleId, MonotonicClock,
-    OverflowObservation, RedactionReason, RootHash, SensitivityTier, SessionConfig, SessionKernel,
-    SourceSpan, TenantKey, TokenEstimator, TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate,
+    OverflowObservation, PrefixCacheScheduler, RedactionReason, RollDecision, RootHash,
+    SensitivityTier, SessionConfig, SessionKernel, SourceSpan, TenantKey, TokenEstimator,
+    TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate,
+    algebra::VersionVector,
+    align::TaggedAtom,
     diff::{UnifiedDiffResult, unified_line_diff},
+    ecc::{DeterministicEcc, EccVerdict, FactoredEccReport},
+    evidence,
     piece::ConstraintPiece,
 };
 use compressllm_store::{
@@ -54,6 +60,29 @@ pub struct CachePolicy {
     pub requests: u16,
 }
 
+/// Verified outcome of folding a child subtrajectory branch back into its parent branch's `L0`
+/// without mutating any existing parent prefix block.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubtrajectoryFoldResult {
+    pub child_branch: BranchId,
+    pub parent_handle: HandleId,
+    pub receipt: FoldControllerReceipt,
+    pub ecc_report: FactoredEccReport,
+    pub summary_text: String,
+    pub verified: bool,
+    pub parent_prefix_unchanged: bool,
+}
+
+/// Result of a bounded, sensitivity-filtered out-of-window map pass over archived branch atoms.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CtxMapResult {
+    pub scanned_atoms: usize,
+    pub matched_atoms: usize,
+    pub blocked_by_sensitivity: usize,
+    pub matches: Vec<String>,
+    pub truncated: bool,
+}
+
 // Keep a single bounded window. A branch or model switch starts cold.
 #[derive(Default)]
 struct ConfirmedCache {
@@ -83,6 +112,8 @@ pub struct ContextSessionBuilder<S> {
     clock: Option<Arc<dyn Clock>>,
     ranker: Option<EvidenceRanker>,
     cache_policy: Option<CachePolicy>,
+    prefix_scheduler: Option<PrefixCacheScheduler>,
+    compaction_profile: Option<CompactionProfile>,
 }
 
 impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
@@ -101,6 +132,8 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
             clock: None,
             ranker: None,
             cache_policy: None,
+            prefix_scheduler: None,
+            compaction_profile: None,
         }
     }
 
@@ -121,6 +154,19 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
 
     pub fn with_cache_policy(mut self, policy: CachePolicy) -> Self {
         self.cache_policy = Some(policy);
+        self
+    }
+
+    /// Configures the potential-filtered prefix cache scheduler used by
+    /// [`ContextSession::evaluate_roll_decision`].
+    pub fn with_prefix_scheduler(mut self, scheduler: PrefixCacheScheduler) -> Self {
+        self.prefix_scheduler = Some(scheduler);
+        self
+    }
+
+    /// Configures the domain [`CompactionProfile`] associated with this session.
+    pub fn with_compaction_profile(mut self, profile: CompactionProfile) -> Self {
+        self.compaction_profile = Some(profile);
         self
     }
 
@@ -218,6 +264,8 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSessionBuilder<S> {
             store: self.store,
             ranker: self.ranker,
             cache_policy: self.cache_policy,
+            prefix_scheduler: Arc::new(Mutex::new(self.prefix_scheduler.unwrap_or_default())),
+            compaction_profile: self.compaction_profile.unwrap_or_default(),
             cache: Mutex::default(),
             persist,
             kernel: Arc::new(Mutex::new(kernel)),
@@ -328,6 +376,8 @@ pub struct ContextSession<S> {
     pub store: Arc<S>,
     ranker: Option<EvidenceRanker>,
     cache_policy: Option<CachePolicy>,
+    prefix_scheduler: Arc<Mutex<PrefixCacheScheduler>>,
+    compaction_profile: CompactionProfile,
     cache: Mutex<ConfirmedCache>,
     persist: Arc<Persist>,
     pub kernel: Arc<Mutex<SessionKernel>>,
@@ -2148,7 +2198,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             }
             let mut fused = fuse_rrf_lists(&list_refs, clamped_samples);
             if !fused.is_empty() {
-                let reserve = if clamped_samples >= 4 {
+                let reserve: usize = if clamped_samples >= 4 {
                     2
                 } else if clamped_samples >= 2 {
                     1
@@ -2156,23 +2206,48 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                     0
                 };
                 if reserve > 0 {
-                    let mut seen_turns: std::collections::BTreeSet<u64> =
-                        fused.iter().map(|m| m.turn_seq).collect();
-                    let mut novel = Vec::new();
-                    for list in &hop2_lists {
-                        if let Some(m) = list.iter().find(|m| !seen_turns.contains(&m.turn_seq)) {
-                            seen_turns.insert(m.turn_seq);
-                            novel.push(m.clone());
-                            if novel.len() >= reserve {
-                                break;
+                    let hop1_turns: std::collections::BTreeSet<u64> =
+                        samples.iter().map(|m| m.turn_seq).collect();
+                    let already_promoted = fused
+                        .iter()
+                        .filter(|m| !hop1_turns.contains(&m.turn_seq))
+                        .count();
+                    let needed = reserve.saturating_sub(already_promoted);
+                    if needed > 0 {
+                        let mut seen_turns: std::collections::BTreeSet<u64> =
+                            fused.iter().map(|m| m.turn_seq).collect();
+                        let mut novel = Vec::new();
+                        for list in &hop2_lists {
+                            if let Some(m) =
+                                list.iter().find(|m| !seen_turns.contains(&m.turn_seq))
+                            {
+                                seen_turns.insert(m.turn_seq);
+                                novel.push(m.clone());
+                                if novel.len() >= needed {
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if !novel.is_empty() {
-                        let keep = clamped_samples.saturating_sub(novel.len()).max(1);
-                        fused.truncate(keep);
-                        fused.extend(novel);
-                        fused.truncate(clamped_samples);
+                        if !novel.is_empty() {
+                            // Evict lowest-ranked Hop-1-only tail items first so already-promoted
+                            // Hop-2 discoveries in `fused` are never overwritten.
+                            let mut evict_remaining =
+                                (fused.len() + novel.len()).saturating_sub(clamped_samples);
+                            let mut idx = fused.len();
+                            while evict_remaining > 0 && idx > 1 {
+                                idx -= 1;
+                                if hop1_turns.contains(&fused[idx].turn_seq) {
+                                    fused.remove(idx);
+                                    evict_remaining -= 1;
+                                }
+                            }
+                            while evict_remaining > 0 && fused.len() > 1 {
+                                fused.pop();
+                                evict_remaining -= 1;
+                            }
+                            fused.extend(novel);
+                            fused.truncate(clamped_samples);
+                        }
                     }
                 }
                 samples = fused;
@@ -2368,6 +2443,370 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
     pub fn composite_segmenter(&self) -> CompositeSegmenter {
         CompositeSegmenter::new()
     }
+
+    /// Returns the [`CompactionProfile`] configured for this session.
+    pub fn compaction_profile(&self) -> &CompactionProfile {
+        &self.compaction_profile
+    }
+
+    /// Evaluates whether to keep the cached prefix, defer dynamic state to the ephemeral tail, or
+    /// authorize a prefix-breaking compaction roll using the session's [`PrefixCacheScheduler`].
+    pub async fn evaluate_roll_decision(
+        &self,
+        prefix_tokens: u64,
+        mutation_offset_tokens: u64,
+        expected_saved_tokens: u64,
+        drift_tokens: u64,
+        hard_cap_hit: bool,
+    ) -> RollDecision {
+        self.prefix_scheduler.lock().await.evaluate(
+            prefix_tokens,
+            mutation_offset_tokens,
+            expected_saved_tokens,
+            drift_tokens,
+            hard_cap_hit,
+        )
+    }
+
+    /// Forks `parent_branch` into a new child branch (or explicit `new_branch_id`).
+    pub async fn fork_branch(
+        &self,
+        parent_branch: BranchId,
+        new_branch_id: Option<BranchId>,
+    ) -> Result<BranchId, RuntimeError> {
+        let mut k = self.kernel.lock().await;
+        Ok(k.fork_branch(parent_branch, new_branch_id)?)
+    }
+
+    /// Folds a completed child subtrajectory branch (`child_branch`) back into `parent_branch`
+    /// as a single verified `L0` summary turn while leaving `child_branch` intact and losslessly
+    /// recallable and preserving all existing parent prefix blocks under `StrictAppendOnly`.
+    ///
+    /// Host-supplied `tool_events` and any `prior_receipt` are carried inside a
+    /// [`FoldControllerReceipt`] outside editable prose and verified via
+    /// [`DeterministicEcc::verify_factored_entities`]. If a supplied `candidate_summary` drops or
+    /// polarity-flips any unresolved failure or denial, this falls back to the deterministic
+    /// Tier-0 summary with per-line receipt entries so zero failures are dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fold_subtrajectory(
+        &self,
+        parent_branch: BranchId,
+        child_branch: BranchId,
+        tool_events: &[ToolEvent],
+        prior_receipt: Option<&FoldControllerReceipt>,
+        candidate_summary: Option<&str>,
+        budget_tokens: u64,
+    ) -> Result<SubtrajectoryFoldResult, RuntimeError> {
+        if child_branch == parent_branch {
+            return Err(compressllm_core::KernelError::InvalidConfig(
+                "child_branch must differ from parent_branch".into(),
+            )
+            .into());
+        }
+
+        let (tenant, page_limit, parent_before, new_blob_ids, missing_blobs, redacted) = {
+            let mut k = self.kernel.lock().await;
+            if !k.branches().contains_key(&child_branch) {
+                k.fork_branch(parent_branch, Some(child_branch))?;
+            }
+            let parent_before = k.assemble(parent_branch, self.estimator.as_ref())?;
+            let parent_blob_set: std::collections::BTreeSet<BlobId> = k
+                .branch(parent_branch)?
+                .ingested_order()
+                .iter()
+                .copied()
+                .collect();
+            let child_order: Vec<BlobId> = k.branch(child_branch)?.ingested_order().to_vec();
+            let new_blob_ids: Vec<BlobId> = child_order
+                .into_iter()
+                .filter(|id| !parent_blob_set.contains(id))
+                .collect();
+            let redacted = k.redacted_blobs().clone();
+            let missing_blobs: Vec<BlobId> = new_blob_ids
+                .iter()
+                .copied()
+                .filter(|id| !redacted.contains(id) && k.blob(id).is_some_and(|b| b.payload_evicted))
+                .collect();
+            (
+                k.config().tenant.clone(),
+                k.config().budget.page_token_limit,
+                parent_before,
+                new_blob_ids,
+                missing_blobs,
+                redacted,
+            )
+        };
+
+        // Hydrate any evicted cold child blobs outside the kernel lock.
+        for blob_id in missing_blobs {
+            let raw = self.store.get_blob(&tenant, blob_id).await?;
+            let mut k = self.kernel.lock().await;
+            k.hydrate_blob_payload(blob_id, raw.to_vec(), self.estimator.as_ref())?;
+        }
+
+        let mut tagged_atoms: Vec<TaggedAtom> = Vec::new();
+        let mut eff_sensitivity = SensitivityTier::Public;
+        let mut next_tag = 1u32;
+        let mut has_child_data = false;
+
+        {
+            let k = self.kernel.lock().await;
+            for blob_id in &new_blob_ids {
+                if redacted.contains(blob_id) {
+                    continue;
+                }
+                let Some(blob) = k.blob(blob_id) else {
+                    continue;
+                };
+                has_child_data = true;
+                eff_sensitivity = eff_sensitivity.join(blob.sensitivity);
+
+                let atoms = if !blob.atoms.is_empty() {
+                    blob.atoms.clone()
+                } else {
+                    self.tier0.segment(
+                        *blob_id,
+                        &blob.kind,
+                        &blob.bytes,
+                        page_limit,
+                        self.estimator.as_ref(),
+                    )
+                };
+                for atom in atoms {
+                    let raw_tokens = self
+                        .estimator
+                        .estimate(&atom.text)
+                        .estimated
+                        .min(u64::from(u32::MAX)) as u32;
+                    tagged_atoms.push(TaggedAtom {
+                        tag_index: next_tag,
+                        authority: blob.authority,
+                        atom,
+                        raw_tokens,
+                        kind: blob.kind.clone(),
+                        entities: SmallVec::new(),
+                        deps: VersionVector::new(),
+                    });
+                    next_tag = next_tag.saturating_add(1);
+                }
+            }
+        }
+        if !has_child_data {
+            eff_sensitivity = SensitivityTier::Internal;
+        }
+
+        // Build host-authoritative receipt outside editable prose.
+        let mut notes = WorkNotes::new();
+        if let Some(prior) = prior_receipt {
+            notes.with_prior_receipt(prior);
+        }
+        for ev in tool_events {
+            notes.push_event(ev.clone());
+        }
+        let receipt = notes.export_receipt();
+        let entity_states = receipt.to_entity_states();
+
+        let eff_budget = budget_tokens.max(128);
+        let deterministic_evidence = if tagged_atoms.is_empty() {
+            String::new()
+        } else {
+            evidence::summarize(&tagged_atoms, true, eff_budget, self.estimator.as_ref())
+        };
+
+        let header = format!("[Subtrajectory fold child_branch={}]", child_branch.0);
+        let receipt_lines = format_receipt_lines(&receipt);
+        let build_deterministic = || {
+            let mut parts = vec![header.clone()];
+            if !deterministic_evidence.trim().is_empty() {
+                parts.push(deterministic_evidence.trim().to_owned());
+            }
+            if !receipt_lines.is_empty() {
+                parts.push(receipt_lines.join("\n"));
+            }
+            parts.join("\n")
+        };
+
+        let mut summary_text = match candidate_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cand) => {
+                let initial = DeterministicEcc::verify_factored_entities(&entity_states, cand);
+                if initial.status == EccVerdict::Accept && initial.unverified_indices.is_empty() {
+                    format!("{header}\n{cand}")
+                } else {
+                    build_deterministic()
+                }
+            }
+            None => build_deterministic(),
+        };
+
+        let mut ecc_report =
+            DeterministicEcc::verify_factored_entities(&entity_states, &summary_text);
+        if ecc_report.status != EccVerdict::Accept || !ecc_report.unverified_indices.is_empty() {
+            let mut minimal = vec![header];
+            minimal.extend(receipt_lines);
+            summary_text = minimal.join("\n");
+            ecc_report = DeterministicEcc::verify_factored_entities(&entity_states, &summary_text);
+        }
+        let verified =
+            ecc_report.status == EccVerdict::Accept && ecc_report.unverified_indices.is_empty();
+
+        let input = TurnInput::new(
+            parent_branch,
+            TurnRole::Assistant,
+            BlobKind::TurnText,
+            summary_text.clone().into_bytes(),
+            self.now_ns(),
+        )
+        .with_authority(AuthorityTier::Assistant)
+        .with_sensitivity(eff_sensitivity);
+        let parent_handle = self.ingest_input(input, None).await?.ok_or_else(|| {
+            compressllm_core::KernelError::InvalidSpan(
+                "folded subtrajectory summary produced no parent handle".into(),
+            )
+        })?;
+
+        let parent_after = {
+            let k = self.kernel.lock().await;
+            k.assemble(parent_branch, self.estimator.as_ref())?
+        };
+        let parent_prefix_unchanged = leading_blocks_match(&parent_before, &parent_after);
+
+        Ok(SubtrajectoryFoldResult {
+            child_branch,
+            parent_handle,
+            receipt,
+            ecc_report,
+            summary_text,
+            verified,
+            parent_prefix_unchanged,
+        })
+    }
+
+    /// Runs a deterministic, bounded map pass over archived atoms in `branch_id` (or a single
+    /// `blob_filter`), strictly enforcing `max_sensitivity` egress bounds against kernel blob
+    /// metadata so disallowed/restricted atoms are never passed to `map_fn`.
+    ///
+    /// At most `max_atoms + 1` rows are fetched from the store so even fully blocked branches
+    /// execute in bounded I/O time.
+    pub async fn ctx_map<F>(
+        &self,
+        branch_id: BranchId,
+        blob_filter: Option<BlobId>,
+        max_sensitivity: SensitivityTier,
+        max_atoms: usize,
+        max_matches: usize,
+        map_fn: F,
+    ) -> Result<CtxMapResult, RuntimeError>
+    where
+        F: Fn(&QueryMatch) -> Option<String>,
+    {
+        if max_atoms == 0 || max_matches == 0 {
+            return Ok(CtxMapResult::default());
+        }
+
+        let (tenant, sensitivity_map, redacted) = {
+            let k = self.kernel.lock().await;
+            k.branch(branch_id)?;
+            let sens: std::collections::BTreeMap<BlobId, SensitivityTier> = k
+                .blobs()
+                .iter()
+                .map(|(id, b)| (*id, b.sensitivity))
+                .collect();
+            (k.config().tenant.clone(), sens, k.redacted_blobs().clone())
+        };
+
+        let atoms = match blob_filter {
+            Some(blob_id) => self.store.list_blob_atoms(&tenant, branch_id, blob_id).await?,
+            None => {
+                self.store
+                    .list_branch_atoms_for_map(&tenant, branch_id, max_atoms.saturating_add(1))
+                    .await?
+            }
+        };
+
+        let mut result = CtxMapResult::default();
+        for atom in atoms {
+            if result.scanned_atoms.saturating_add(result.blocked_by_sensitivity) >= max_atoms {
+                result.truncated = true;
+                break;
+            }
+            if redacted.contains(&atom.blob_id) {
+                continue;
+            }
+            // Fail closed if blob sensitivity metadata is missing from the kernel.
+            let Some(&sens) = sensitivity_map.get(&atom.blob_id) else {
+                result.blocked_by_sensitivity = result.blocked_by_sensitivity.saturating_add(1);
+                continue;
+            };
+            if !sens.can_egress_to(max_sensitivity) {
+                result.blocked_by_sensitivity = result.blocked_by_sensitivity.saturating_add(1);
+                continue;
+            }
+
+            result.scanned_atoms = result.scanned_atoms.saturating_add(1);
+            if let Some(mapped) = map_fn(&atom) {
+                result.matched_atoms = result.matched_atoms.saturating_add(1);
+                if result.matches.len() < max_matches {
+                    result.matches.push(mapped);
+                } else {
+                    result.truncated = true;
+                    break;
+                }
+            }
+        }
+
+        Ok(result)
+    }
+}
+
+fn format_receipt_lines(receipt: &FoldControllerReceipt) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !receipt.unresolved.is_empty() || receipt.overflow_dropped > 0 {
+        lines.push(format!(
+            "Controller receipt ({} unresolved, {} overflow dropped):",
+            receipt.unresolved.len(),
+            receipt.overflow_dropped
+        ));
+        for e in &receipt.unresolved {
+            let kind = match e.outcome {
+                ToolOutcomeKind::Success => "success",
+                ToolOutcomeKind::Failed => "failed",
+                ToolOutcomeKind::Denied => "denied",
+            };
+            let ref_note = e
+                .output_ref
+                .as_deref()
+                .map_or(String::new(), |r| format!(" ref={r}"));
+            lines.push(format!(
+                "- {} {} ({}) {kind}: {}{ref_note}",
+                e.scope, e.path, e.call_id, e.preview
+            ));
+        }
+    }
+    lines
+}
+
+fn leading_blocks_match(before: &AssembledPrompt, after: &AssembledPrompt) -> bool {
+    let prev: Vec<_> = before
+        .system_l_pin
+        .iter()
+        .chain(&before.history_l3)
+        .chain(&before.history_l2)
+        .chain(&before.history_l1)
+        .chain(&before.history_l0)
+        .collect();
+    let curr: Vec<_> = after
+        .system_l_pin
+        .iter()
+        .chain(&after.history_l3)
+        .chain(&after.history_l2)
+        .chain(&after.history_l1)
+        .chain(&after.history_l0)
+        .collect();
+    curr.len() >= prev.len()
+        && prev
+            .iter()
+            .zip(curr.iter())
+            .all(|(a, b)| a.role == b.role && a.text == b.text && a.level == b.level)
 }
 
 fn is_recall_framing_word(lower: &str) -> bool {
