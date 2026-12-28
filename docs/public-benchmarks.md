@@ -205,6 +205,36 @@ Run via upstream `compactbench.runner.cycle.execute_cycle` and `compute_metrics`
   - `v04_closed_loop_condense` verified **`BudgetFeedbackController` convergence** (`1,659–2,251` → `1,083–1,263` tokens, cutting decay to **+8.28 pp** / drift resistance **79.04%**), while Pass-2 semantic condensation barely shrank drafts (`~3–7%`).
   - `v04_hybrid_controlled` and `v04_balanced_4sec` verified the **entity-aware two-tier packer** and **exact-token greedy refill** (`1,018.6 / 1,024` tokens, **99.47% budget utilization**, zero violations, **0.00% hallucinations**), driving **`entity_confusion` to 63.3%**, **`conditional_scope` to 73.1%**, **`task_continuity` to 69.44%**, and **`stale_rate` to 2.68%** — while proving that combining multiple fact families inside one shared section (`## 2` in 3-sec or `## Decisions, Facts & Quotes` in 4-sec) causes head/tail slicing to starve the crowded section. On `26–29`, the simple mean of best single-run family scores across this series is **69.5%**, confirming headroom inside `1,024` tokens if the writer keeps raw output concise enough to avoid post-hoc section slicing altogether (making `v04_reasoning_trace_hybrid` at **58.10%** the best single overall arm so far).
 
+#### LongMemEval-S archive-backed QA (`573a06b`, 107 held-out non-abstention questions, local Qwen4)
+
+End-to-end paired QA pass over contexts exported from `SqliteStore` (`longmemeval_retrieval --export-contexts`, exercising `ctx_query` + `get_turn_atoms` hydration across `52,964` turns / mean `~122,556` est. raw haystack tokens per question). Both reader and category-aware judge ran locally against `qwen/qwen4-35b-a3b@4bit` (`temperature=0`, `reasoning_effort="none"`, `workers=4`, `1,153.1s` total wall time, `0` errors, `0` malformed judge verdicts, `0` reasoning tokens, `0` budget violations). **This uses a local self-judge on the 107-question held-out split, not GPT-4o and not an official 500-question LongMemEval leaderboard run.**
+
+| Arm | Budget (`cl100k`) | Judge Acc | 95% Wilson CI | Det Match (non-pref) | Ctx Hit / Complete | Mean Ctx Tok | Compress |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `fit_ranker_2048` (v0.3.2 preview ranker) | 2,048 | 43/107 (40.19%) | [31.39%, 49.66%] | 37/96 (38.54%) | 74/107 / 42/107 | 1,997.2 | 61.4x |
+| `sqlite_bm25_1024` (v0.4 `SqliteStore`) | 1,024 | **72/107 (67.29%)** | [57.94%, 75.45%] | 57/96 (59.38%) | 95/107 / 68/107 | **993.0** | **123.4x** |
+| `sqlite_bm25_2048` (v0.4 `SqliteStore`) | 2,048 | **73/107 (68.22%)** | [58.90%, 76.28%] | **60/96 (62.50%)** | 99/107 / 77/107 | 2,015.7 | 60.8x |
+| `oracle_ceiling` (100% retrieval) | 4,096 | 87/107 (81.31%) | [72.89%, 87.56%] | 66/96 (68.75%) | 107/107 / 107/107 | 705.3 | 173.8x |
+
+- Offline context check before inference: `recent_tail_2048` (`1,895.3` mean tok) contained a gold turn on only `2/107` (`1.9%`) cases and all gold turns on `0/107` (`0.0%`), so it was omitted to focus inference budget on the 4 arms above.
+- Per-category judge accuracy (all 6 LongMemEval categories):
+
+| Question Type | n | `fit_ranker_2048` | `sqlite_bm25_1024` | `sqlite_bm25_2048` | `oracle_ceiling` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `knowledge-update` | 19 | 11/19 (57.9%) | **15/19 (78.9%)** | **15/19 (78.9%)** | 17/19 (89.5%) |
+| `multi-session` | 25 | 3/25 (12.0%) | **12/25 (48.0%)** | **12/25 (48.0%)** | 18/25 (72.0%) |
+| `single-session-assistant` | 11 | 5/11 (45.5%) | 9/11 (81.8%) | **10/11 (90.9%)** | 9/11 (81.8%) |
+| `single-session-preference` | 11 | 2/11 (18.2%) | **5/11 (45.5%)** | 3/11 (27.3%) | 6/11 (54.5%) |
+| `single-session-user` | 17 | 13/17 (76.5%) | **17/17 (100.0%)** | **17/17 (100.0%)** | 16/17 (94.1%) |
+| `temporal-reasoning` | 24 | 9/24 (37.5%) | 14/24 (58.3%) | **16/24 (66.7%)** | 21/24 (87.5%) |
+
+- Paired bootstrap deltas (`5,000` draws, `seed=1729`):
+  - `sqlite_bm25_1024 - fit_ranker_2048`: **`+27.10 pp`** (95% CI **`[+16.82, +37.38]`**) at half the context budget (`123.4×` compression).
+  - `sqlite_bm25_2048 - fit_ranker_2048`: **`+28.04 pp`** (95% CI **`[+17.76, +38.32]`**).
+  - `sqlite_bm25_2048 - sqlite_bm25_1024`: `+0.93 pp` (95% CI `[-6.54, +8.41]`).
+  - `oracle_ceiling - sqlite_bm25_2048`: `+13.08 pp` (95% CI `[+4.67, +22.43]`), showing `sqlite_bm25_2048` already captures **83.9%** of the oracle reader ceiling while leaving clear multi-hop headroom on `multi-session` (`12/25` vs `18/25`) and `temporal-reasoning` (`16/24` vs `21/24`).
+- Totals: reader `713,570 + 21,897` tokens, judge `87,315 + 856` tokens, wall time `1,153.1s`.
+
 ## Next decision
 
 For a standalone candidate, first require a repeatable gain outside task continuity on already used Practice histories, with no increase in trap selections. Freeze the writer before spending fresh cases. For the harness, prioritize E1 task preservation and the cost of resuming work. The new transport only matters to that outcome if the host can identify the right work or recover it from unlabelled history. No official submission or held-out run was made in this pass.
