@@ -2363,38 +2363,69 @@ fn purge_blob_fts_in_tx(
     blob_id: &BlobId,
     scope: Option<(i64, i64)>,
 ) -> Result<(), StoreError> {
-    let (branch, turn) = scope.map_or((None, None), |(b, t)| (Some(b), Some(t)));
     let mut to_delete = Vec::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT row_id, text FROM atoms_meta
-             WHERE tenant_ns = ?1 AND blob_id = ?2
-               AND (?3 IS NULL OR branch_id = ?3) AND (?4 IS NULL OR turn_seq = ?4)",
-        )?;
-        let mut rows = stmt.query(params![ns.as_slice(), blob_id.0.as_slice(), branch, turn])?;
-        while let Some(r) = rows.next()? {
-            let rowid: i64 = r.get(0)?;
-            let text: String = r.get(1)?;
-            to_delete.push((rowid, text));
+    match scope {
+        Some((branch, turn)) => {
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT row_id, text FROM atoms_meta
+                     WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                )?;
+                let mut rows = stmt.query(params![
+                    ns.as_slice(),
+                    branch,
+                    turn,
+                    blob_id.0.as_slice(),
+                ])?;
+                while let Some(r) = rows.next()? {
+                    to_delete.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+                }
+            }
+            for (rowid, text) in to_delete {
+                tx.execute(
+                    "INSERT INTO atoms_fts(atoms_fts, rowid, text) VALUES('delete', ?1, ?2)",
+                    params![rowid, text],
+                )?;
+                tx.execute("DELETE FROM atoms_meta WHERE row_id = ?1", params![rowid])?;
+            }
+            tx.execute(
+                "DELETE FROM atom_embeddings
+                 WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                params![ns.as_slice(), branch, turn, blob_id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM turn_entities
+                 WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                params![ns.as_slice(), branch, turn, blob_id.0.as_slice()],
+            )?;
+        }
+        None => {
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT row_id, text FROM atoms_meta WHERE tenant_ns = ?1 AND blob_id = ?2",
+                )?;
+                let mut rows = stmt.query(params![ns.as_slice(), blob_id.0.as_slice()])?;
+                while let Some(r) = rows.next()? {
+                    to_delete.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+                }
+            }
+            for (rowid, text) in to_delete {
+                tx.execute(
+                    "INSERT INTO atoms_fts(atoms_fts, rowid, text) VALUES('delete', ?1, ?2)",
+                    params![rowid, text],
+                )?;
+                tx.execute("DELETE FROM atoms_meta WHERE row_id = ?1", params![rowid])?;
+            }
+            tx.execute(
+                "DELETE FROM atom_embeddings WHERE tenant_ns = ?1 AND blob_id = ?2",
+                params![ns.as_slice(), blob_id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM turn_entities WHERE tenant_ns = ?1 AND blob_id = ?2",
+                params![ns.as_slice(), blob_id.0.as_slice()],
+            )?;
         }
     }
-    for (rowid, text) in to_delete {
-        tx.execute(
-            "INSERT INTO atoms_fts(atoms_fts, rowid, text) VALUES('delete', ?1, ?2)",
-            params![rowid, text],
-        )?;
-        tx.execute("DELETE FROM atoms_meta WHERE row_id = ?1", params![rowid])?;
-    }
-    tx.execute(
-        "DELETE FROM atom_embeddings WHERE tenant_ns = ?1 AND blob_id = ?2
-           AND (?3 IS NULL OR branch_id = ?3) AND (?4 IS NULL OR turn_seq = ?4)",
-        params![ns.as_slice(), blob_id.0.as_slice(), branch, turn],
-    )?;
-    tx.execute(
-        "DELETE FROM turn_entities WHERE tenant_ns = ?1 AND blob_id = ?2
-           AND (?3 IS NULL OR branch_id = ?3) AND (?4 IS NULL OR turn_seq = ?4)",
-        params![ns.as_slice(), blob_id.0.as_slice(), branch, turn],
-    )?;
     Ok(())
 }
 
@@ -3786,5 +3817,121 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_purge_uses_indexed_branch_turn_seeks() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let plans: Vec<String> = store
+            .run_blocking(|conn| {
+                let queries = [
+                    "EXPLAIN QUERY PLAN SELECT row_id, text FROM atoms_meta \
+                     WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                    "EXPLAIN QUERY PLAN DELETE FROM atom_embeddings \
+                     WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                    "EXPLAIN QUERY PLAN DELETE FROM turn_entities \
+                     WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
+                ];
+                let mut out = Vec::new();
+                for sql in queries {
+                    let mut stmt = conn.prepare(sql)?;
+                    let dummy_ns = [0u8; 32];
+                    let mut rows = stmt.query(params![dummy_ns.as_slice(), 1i64, 1i64, dummy_ns.as_slice()])?;
+                    let mut detail = String::new();
+                    while let Some(r) = rows.next()? {
+                        let d: String = r.get(3)?;
+                        detail.push_str(&d);
+                        detail.push(' ');
+                    }
+                    out.push(detail);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+
+        for (i, plan) in plans.iter().enumerate() {
+            assert!(
+                plan.contains("SEARCH") && (plan.contains("USING INDEX") || plan.contains("USING PRIMARY KEY")),
+                "query {i} did not use indexed seek: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN "),
+                "query {i} fell back to table scan: {plan}"
+            );
+        }
+
+        // Verify idempotent re-index on branch 1 preserves branch 2, while tenant-wide purge removes both.
+        let tenant = TenantKey::from_bytes([0xab; 32]);
+        let b1 = BranchId::MAIN;
+        let b2 = BranchId(2);
+        let text = "Caroline visited Stockholm with Alice yesterday.";
+        let blob_id = store
+            .put_blob(&tenant, &BlobKind::TurnText, text.as_bytes(), 1)
+            .await
+            .unwrap();
+        let make_atom = |id: u64, t: &str| LogicalAtom {
+            atom_id: AtomId(id),
+            span: SourceSpan::new(blob_id, 0..t.len() as u64, 1..2, Some(AtomId(id))).unwrap(),
+            text: t.to_owned(),
+            label: None,
+        };
+        store
+            .index_atoms(&tenant, b1, 1, blob_id, &[make_atom(1, text)])
+            .await
+            .unwrap();
+        store
+            .index_atoms(&tenant, b2, 1, blob_id, &[make_atom(2, text)])
+            .await
+            .unwrap();
+        store
+            .index_atom_embeddings(&tenant, b1, 1, blob_id, &[(AtomId(1), vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        store
+            .index_atom_embeddings(&tenant, b2, 1, blob_id, &[(AtomId(2), vec![1.0, 0.0])])
+            .await
+            .unwrap();
+
+        // Re-index branch 1 turn 1; branch 2 must stay completely intact.
+        store
+            .index_atoms(&tenant, b1, 1, blob_id, &[make_atom(1, text)])
+            .await
+            .unwrap();
+        let b2_hits = store
+            .ctx_query(
+                &tenant,
+                &CtxQueryRequest {
+                    branch_id: b2,
+                    mode: QueryMode::Bm25 {
+                        text: "Stockholm".into(),
+                    },
+                    max_samples: 5,
+                    page_token_limit: 128,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(b2_hits.total_matches, 1);
+
+        // Tenant-wide purge removes rows across BOTH branches.
+        store.purge_blob_atoms(&tenant, blob_id).await.unwrap();
+        for b in [b1, b2] {
+            let res = store
+                .ctx_query(
+                    &tenant,
+                    &CtxQueryRequest {
+                        branch_id: b,
+                        mode: QueryMode::Bm25 {
+                            text: "Stockholm".into(),
+                        },
+                        max_samples: 5,
+                        page_token_limit: 128,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.total_matches, 0);
+        }
     }
 }
