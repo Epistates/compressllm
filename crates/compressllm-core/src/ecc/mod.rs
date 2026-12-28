@@ -99,6 +99,121 @@ pub struct EccReport {
     pub missing_failures: Vec<String>,
 }
 
+/// Host-recorded outcome kind for an entity event (never inferred from prose).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EntityOutcomeKind {
+    Success,
+    Failed,
+    Denied,
+}
+
+/// Lightweight per-`(scope, entity)` unresolved state summary used by factored ECC verification.
+///
+/// Keeping this in `compressllm-core` avoids any dependency from core to compactors while
+/// allowing hosts and compactors to convert typed controller receipts cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityFailureState {
+    /// Checkout, workspace, or repository scope distinguishing identical relative paths.
+    pub scope: String,
+    /// Entity name or relative path (for example, `src/lib.rs`).
+    pub entity: String,
+    /// Host call identifier that produced this outcome.
+    pub call_id: String,
+    /// Outcome kind recorded by the host.
+    pub outcome: EntityOutcomeKind,
+    /// Short bounded preview of the output or denial reason.
+    pub preview: String,
+    /// Optional content-addressed or opaque reference to the full output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
+}
+
+/// Per-`(scope, entity)` verification finding emitted by
+/// [`DeterministicEcc::verify_factored_entities`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityEccFinding {
+    pub scope: String,
+    pub entity: String,
+    pub call_id: String,
+    pub outcome: EntityOutcomeKind,
+    /// `true` when the candidate preserves the scope, entity, and outcome polarity without
+    /// contradiction.
+    pub verified: bool,
+    /// Reason when `verified` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of [`DeterministicEcc::verify_factored_entities`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoredEccReport {
+    pub status: EccVerdict,
+    pub findings: Vec<EntityEccFinding>,
+    pub unverified_indices: Vec<usize>,
+    pub syndrome: EccSyndrome,
+}
+
+fn mentions_denial(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "denied",
+        "denial",
+        "refused",
+        "forbidden",
+        "blocked",
+        "disallowed",
+        "permission",
+        "policy",
+        "eacces",
+        "eperm",
+    ]
+    .iter()
+    .any(|kw| claims::contains_token(&lower, kw))
+}
+
+fn scope_entity_clauses(
+    candidate_text: &str,
+    scope: &str,
+    entity: &str,
+    all_scopes: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let scope_l = scope.to_lowercase();
+    let entity_l = entity.to_lowercase();
+    let mut matched = Vec::new();
+
+    for line in candidate_text.lines() {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() {
+            continue;
+        }
+        let line_l = line_trimmed.to_lowercase();
+        if !claims::contains_token(&line_l, &scope_l) {
+            continue;
+        }
+        let has_other_scope = all_scopes
+            .iter()
+            .any(|other| *other != scope_l && claims::contains_token(&line_l, other));
+        if has_other_scope {
+            for sc in line_trimmed
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let sc_l = sc.to_lowercase();
+                if claims::contains_token(&sc_l, &scope_l)
+                    && (entity_l.is_empty() || claims::contains_token(&sc_l, &entity_l))
+                {
+                    matched.push(sc.to_owned());
+                }
+            }
+        } else if entity_l.is_empty() || claims::contains_token(&line_l, &entity_l) {
+            matched.push(line_trimmed.to_owned());
+        }
+    }
+
+    matched
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EccGateDecision {
@@ -306,6 +421,133 @@ impl DeterministicEcc {
         EccReport {
             syndrome,
             missing_failures,
+        }
+    }
+
+    /// Verifies each `(scope, entity)` failure/denial record in `receipt` independently against
+    /// `candidate_text`, so identical relative paths across separate scopes (for example,
+    /// checkouts A and B both containing `src/lib.rs`) are never confused.
+    #[must_use]
+    pub fn verify_factored_entities(
+        receipt: &[EntityFailureState],
+        candidate_text: &str,
+    ) -> FactoredEccReport {
+        let mut syndrome = EccSyndrome::accept();
+        let mut findings = Vec::with_capacity(receipt.len());
+        let mut unverified_indices = Vec::new();
+
+        let all_scopes: std::collections::BTreeSet<String> = receipt
+            .iter()
+            .filter(|s| !s.scope.is_empty())
+            .map(|s| s.scope.to_lowercase())
+            .collect();
+
+        for (idx, state) in receipt.iter().enumerate() {
+            if state.outcome == EntityOutcomeKind::Success {
+                findings.push(EntityEccFinding {
+                    scope: state.scope.clone(),
+                    entity: state.entity.clone(),
+                    call_id: state.call_id.clone(),
+                    outcome: state.outcome,
+                    verified: true,
+                    reason: None,
+                });
+                continue;
+            }
+
+            let scope_clauses =
+                scope_entity_clauses(candidate_text, &state.scope, &state.entity, &all_scopes);
+            let call_id_l = state.call_id.to_lowercase();
+            let specific: Vec<&String> = if !call_id_l.is_empty() {
+                scope_clauses
+                    .iter()
+                    .filter(|c| claims::contains_token(&c.to_lowercase(), &call_id_l))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let check_clauses: Vec<&str> = if !specific.is_empty() {
+                specific.into_iter().map(String::as_str).collect()
+            } else {
+                scope_clauses.iter().map(String::as_str).collect()
+            };
+
+            let (verified, reason) = if check_clauses.is_empty() {
+                (
+                    false,
+                    Some(format!(
+                        "missing attributed {:?} record for scope={} entity={} call_id={}",
+                        state.outcome, state.scope, state.entity, state.call_id
+                    )),
+                )
+            } else {
+                let mut flip_clause = None;
+                for clause in &check_clauses {
+                    let flips = claims::unexcused_pass_claims(clause, &[], &[]);
+                    if let Some(first) = flips.into_iter().next() {
+                        flip_clause = Some(first);
+                        break;
+                    }
+                }
+                if let Some(bad) = flip_clause {
+                    (
+                        false,
+                        Some(format!(
+                            "polarity flip for scope={} entity={} call_id={}: {bad}",
+                            state.scope, state.entity, state.call_id
+                        )),
+                    )
+                } else {
+                    let matches_outcome = match state.outcome {
+                        EntityOutcomeKind::Failed => check_clauses
+                            .iter()
+                            .any(|c| claims::mentions_failure(c)),
+                        EntityOutcomeKind::Denied => {
+                            check_clauses.iter().any(|c| mentions_denial(c))
+                        }
+                        EntityOutcomeKind::Success => true,
+                    };
+                    if matches_outcome {
+                        (true, None)
+                    } else {
+                        (
+                            false,
+                            Some(format!(
+                                "outcome {:?} not preserved for scope={} entity={} call_id={}",
+                                state.outcome, state.scope, state.entity, state.call_id
+                            )),
+                        )
+                    }
+                }
+            };
+
+            if !verified {
+                unverified_indices.push(idx);
+                syndrome.status = EccVerdict::Reject;
+                syndrome.polarity_flips.push(PolarityMismatch {
+                    raw_excerpt: format!(
+                        "{} {} ({}, {:?})",
+                        state.scope, state.entity, state.call_id, state.outcome
+                    ),
+                    summary_excerpt: reason.clone().unwrap_or_default(),
+                });
+            }
+
+            findings.push(EntityEccFinding {
+                scope: state.scope.clone(),
+                entity: state.entity.clone(),
+                call_id: state.call_id.clone(),
+                outcome: state.outcome,
+                verified,
+                reason,
+            });
+        }
+
+        FactoredEccReport {
+            status: syndrome.status,
+            findings,
+            unverified_indices,
+            syndrome,
         }
     }
 

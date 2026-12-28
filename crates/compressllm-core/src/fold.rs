@@ -104,6 +104,261 @@ pub fn plan_cut(costs: &[u64], budget_tokens: u64) -> Option<usize> {
     Some(keep_from)
 }
 
+/// Picks a fold boundary whose retained tail cost falls in `[min_budget, max_budget]` and
+/// minimizes the number of distinct entities appearing on both sides of the cut.
+///
+/// Ties in crossing entity count are broken toward the smallest cut index inside the window
+/// (keeping more recent units verbatim and folding less). Inspired by shifted-block boundary
+/// minimization, this sweeps all legal cuts in linear time `O(T + E)` instead of cutting blindly
+/// at the budget edge.
+///
+/// Returns `None` when `costs` is empty, `costs.len() != unit_entities.len()`, `min_budget >
+/// max_budget`, no cut index in `1..costs.len()` keeps a tail cost within `[min_budget,
+/// max_budget]`, or every such cut would fold only zero-cost units.
+#[must_use]
+pub fn plan_cut_min_crossings(
+    costs: &[u64],
+    unit_entities: &[&[&str]],
+    min_budget: u64,
+    max_budget: u64,
+) -> Option<usize> {
+    let n = costs.len();
+    if n < 2 || n != unit_entities.len() || min_budget > max_budget {
+        return None;
+    }
+
+    // Track first and last occurrence of each distinct entity to compute crossings at every cut
+    // via a difference array in O(n + total_entity_refs).
+    let mut bounds: std::collections::BTreeMap<&str, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (idx, entities) in unit_entities.iter().enumerate() {
+        for &entity in *entities {
+            if entity.is_empty() {
+                continue;
+            }
+            bounds
+                .entry(entity)
+                .and_modify(|(_, last)| *last = idx)
+                .or_insert((idx, idx));
+        }
+    }
+
+    let mut diff = vec![0isize; n + 1];
+    for (first, last) in bounds.into_values() {
+        if first < last {
+            diff[first + 1] += 1;
+            diff[last + 1] -= 1;
+        }
+    }
+    let mut crossings = vec![0usize; n];
+    let mut running = 0isize;
+    for c in 1..n {
+        running += diff[c];
+        crossings[c] = usize::try_from(running).unwrap_or(0);
+    }
+
+    // Compute exact suffix sums in u128 to avoid overflow bugs near u64::MAX.
+    let mut suffix = vec![0u128; n + 1];
+    for i in (0..n).rev() {
+        suffix[i] = suffix[i + 1] + u128::from(costs[i]);
+    }
+
+    let min_b = u128::from(min_budget);
+    let max_b = u128::from(max_budget);
+    let mut prefix_nonzero = false;
+    let mut best: Option<(usize, usize)> = None; // (crossing_count, cut_index)
+
+    for cut in 1..n {
+        prefix_nonzero |= costs[cut - 1] != 0;
+        if !prefix_nonzero {
+            continue;
+        }
+        let tail = suffix[cut];
+        if tail < min_b || tail > max_b {
+            continue;
+        }
+        let cross = crossings[cut];
+        // Strict `<` breaks ties toward smaller `cut`, keeping more recent units verbatim.
+        if best.is_none_or(|(best_cross, _)| cross < best_cross) {
+            best = Some((cross, cut));
+        }
+    }
+
+    best.map(|(_, cut)| cut)
+}
+
+/// Host-defined atomic unit (such as a tool call together with its parallel or interleaved
+/// results) that a fold cut must never split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicUnit {
+    /// Estimated token cost of this unit.
+    pub cost_tokens: u64,
+    /// Whether a fold cut is legal immediately *before* this unit. Set to `false` for continuation
+    /// units (for example, interleaved results or parallel calls belonging to an earlier group).
+    pub legal_cut_before: bool,
+    /// When `true`, this unit belongs to the protected suffix and must never be folded.
+    pub protected: bool,
+    /// Optional label describing this unit (for example, a tool call ID or reason).
+    pub label: Option<String>,
+}
+
+impl AtomicUnit {
+    /// Creates an atomic unit with a legal cut boundary immediately before it.
+    #[must_use]
+    pub fn new(cost_tokens: u64) -> Self {
+        Self {
+            cost_tokens,
+            legal_cut_before: true,
+            protected: false,
+            label: None,
+        }
+    }
+
+    /// Sets whether cutting immediately before this unit is legal.
+    #[must_use]
+    pub fn with_legal_cut_before(mut self, legal: bool) -> Self {
+        self.legal_cut_before = legal;
+        self
+    }
+
+    /// Sets whether this unit is part of the protected suffix that must remain verbatim.
+    #[must_use]
+    pub fn with_protected(mut self, protected: bool) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    /// Attaches a human-readable label for deterministic explanations.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+}
+
+/// Explicit outcome of [`plan_atomic_cut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutOutcome {
+    /// Every group fits within `budget_tokens`, or the prefix before the cut costs nothing.
+    FitAll,
+    /// Fold `groups[..idx]` and retain `groups[idx..]` verbatim.
+    CutAt(usize),
+    /// Even the smallest legal newest atomic group (or protected suffix) exceeds
+    /// `budget_tokens`; it is retained intact rather than split or orphaned.
+    NewestGroupExceedsBudget {
+        group_tokens: u64,
+        budget_tokens: u64,
+    },
+}
+
+/// Deterministic fold plan produced by [`plan_atomic_cut`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicCutPlan {
+    /// Index of the first retained group (`0` when all groups are kept).
+    pub cut_index: usize,
+    /// Total token cost retained in `groups[cut_index..]`.
+    pub retained_tokens: u64,
+    /// Explicit planning outcome.
+    pub outcome: CutOutcome,
+    /// Deterministic explanation suitable for logs and replan comparisons.
+    pub explanation: String,
+}
+
+/// Plans a fold cut over host-defined atomic groups so parallel/interleaved tool calls are never
+/// orphaned and protected suffixes are never folded.
+#[must_use]
+pub fn plan_atomic_cut(groups: &[AtomicUnit], budget_tokens: u64) -> AtomicCutPlan {
+    if groups.is_empty() {
+        return AtomicCutPlan {
+            cut_index: 0,
+            retained_tokens: 0,
+            outcome: CutOutcome::FitAll,
+            explanation: "fit_all: no groups to fold".to_owned(),
+        };
+    }
+
+    let n = groups.len();
+    let mut suffix = vec![0u128; n + 1];
+    for i in (0..n).rev() {
+        suffix[i] = suffix[i + 1] + u128::from(groups[i].cost_tokens);
+    }
+    let total_tokens = u64::try_from(suffix[0]).unwrap_or(u64::MAX);
+    let budget = u128::from(budget_tokens);
+
+    if suffix[0] <= budget {
+        return AtomicCutPlan {
+            cut_index: 0,
+            retained_tokens: total_tokens,
+            outcome: CutOutcome::FitAll,
+            explanation: format!(
+                "fit_all: total_tokens={total_tokens} <= budget_tokens={budget_tokens}"
+            ),
+        };
+    }
+
+    // Any protected unit forbids cutting after its index.
+    let first_protected = groups.iter().position(|g| g.protected);
+    let limit = first_protected.unwrap_or(n - 1);
+    let legal_cuts: Vec<usize> = (0..=limit)
+        .filter(|&i| i == 0 || groups[i].legal_cut_before)
+        .collect();
+
+    let max_legal_cut = *legal_cuts.last().unwrap_or(&0);
+    if let Some(&cut) = legal_cuts.iter().find(|&&c| suffix[c] <= budget) {
+        let prefix_cost = suffix[0] - suffix[cut];
+        if cut == 0 || prefix_cost == 0 {
+            return AtomicCutPlan {
+                cut_index: 0,
+                retained_tokens: total_tokens,
+                outcome: CutOutcome::FitAll,
+                explanation: format!(
+                    "fit_all: no non-zero prefix before legal cut {cut} (total_tokens={total_tokens})"
+                ),
+            };
+        }
+        let retained_tokens = u64::try_from(suffix[cut]).unwrap_or(u64::MAX);
+        let label_note = groups[cut]
+            .label
+            .as_deref()
+            .map_or(String::new(), |l| format!(" at={l}"));
+        let protected_note = first_protected.map_or(String::new(), |fp| {
+            format!(" protected_from={fp}")
+        });
+        return AtomicCutPlan {
+            cut_index: cut,
+            retained_tokens,
+            outcome: CutOutcome::CutAt(cut),
+            explanation: format!(
+                "cut_at({cut}): retained_tokens={retained_tokens} <= budget_tokens={budget_tokens}{label_note}{protected_note}"
+            ),
+        };
+    }
+
+    let group_tokens = u64::try_from(suffix[max_legal_cut]).unwrap_or(u64::MAX);
+    let reason = if let Some(fp) = first_protected {
+        format!("protected_from={fp}")
+    } else if max_legal_cut == 0 {
+        "single_unsplittable_group".to_owned()
+    } else {
+        format!("newest_atomic_group_from={max_legal_cut}")
+    };
+    let label_note = groups[max_legal_cut]
+        .label
+        .as_deref()
+        .map_or(String::new(), |l| format!(" at={l}"));
+    AtomicCutPlan {
+        cut_index: max_legal_cut,
+        retained_tokens: group_tokens,
+        outcome: CutOutcome::NewestGroupExceedsBudget {
+            group_tokens,
+            budget_tokens,
+        },
+        explanation: format!(
+            "newest_group_exceeds_budget: cut_index={max_legal_cut} group_tokens={group_tokens} > budget_tokens={budget_tokens} ({reason}{label_note})"
+        ),
+    }
+}
+
 /// Shortens `text` to about `max` characters, keeping its start and (more of) its end with an
 /// elision marker between. The start holds the original goal and the end the latest state.
 #[must_use]
@@ -185,6 +440,168 @@ pub struct PinnedRender {
     pub text: String,
     /// How many requests did not fit and were replaced by an omission note.
     pub dropped: usize,
+}
+
+/// A pinned request item for [`render_pinned_report`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedItem<'a> {
+    /// Verbatim text of the item.
+    pub text: &'a str,
+    /// When `true`, the item must be retained verbatim without clipping or omission. If it cannot
+    /// fit within `total_chars`, its index is recorded in [`PinnedReport::overflow_required`].
+    pub required: bool,
+}
+
+impl<'a> PinnedItem<'a> {
+    /// Creates an optional pinned item.
+    #[must_use]
+    pub fn optional(text: &'a str) -> Self {
+        Self {
+            text,
+            required: false,
+        }
+    }
+
+    /// Creates a required pinned item that must never be silently clipped or omitted.
+    #[must_use]
+    pub fn required(text: &'a str) -> Self {
+        Self {
+            text,
+            required: true,
+        }
+    }
+}
+
+/// Detailed report produced by [`render_pinned_report`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedReport {
+    /// The rendered requests, each under its own `### Request n` heading.
+    pub text: String,
+    /// How many items were omitted.
+    pub dropped: usize,
+    /// Indices of items included in `text` (both verbatim and clipped).
+    pub kept: Vec<usize>,
+    /// Indices of included items that were shortened by `per_item_chars`.
+    pub clipped: Vec<usize>,
+    /// Indices of items omitted because of `total_chars`.
+    pub omitted: Vec<usize>,
+    /// Indices of `required` items that could not fit verbatim within `total_chars`.
+    pub overflow_required: Vec<usize>,
+}
+
+/// Renders pinned items like [`render_pinned`] while reporting kept, clipped, and omitted indices
+/// and honoring `required` constraints.
+///
+/// Required items are never silently clipped: if a required item fits verbatim inside
+/// `total_chars` (even if longer than `per_item_chars`), it is kept verbatim; otherwise its index
+/// is omitted and recorded in both `omitted` and `overflow_required`.
+#[must_use]
+pub fn render_pinned_report(
+    items: &[PinnedItem<'_>],
+    per_item_chars: usize,
+    total_chars: usize,
+) -> PinnedReport {
+    let mut rendered: Vec<String> = Vec::with_capacity(items.len());
+    let mut sizes: Vec<usize> = Vec::with_capacity(items.len());
+    let mut was_clipped: Vec<bool> = Vec::with_capacity(items.len());
+
+    for item in items {
+        let trimmed = item.text.trim();
+        let body = if item.required {
+            // Never clip required text: keep it verbatim or flag overflow explicitly.
+            was_clipped.push(false);
+            neutralize_headings(trimmed)
+        } else {
+            let trimmed_chars = fit_chars(trimmed);
+            was_clipped.push(trimmed_chars > per_item_chars);
+            neutralize_headings(&keep_ends(trimmed, per_item_chars))
+        };
+        let chars = fit_chars(&body);
+        rendered.push(body);
+        sizes.push(chars + 24);
+    }
+
+    let mut keep = vec![false; items.len()];
+    let mut overflow_required = Vec::new();
+    let mut used = 0usize;
+
+    // Pass 1: allocate required items verbatim in original order.
+    for (idx, item) in items.iter().enumerate() {
+        if !item.required {
+            continue;
+        }
+        if used.saturating_add(sizes[idx]) <= total_chars {
+            keep[idx] = true;
+            used = used.saturating_add(sizes[idx]);
+        } else {
+            overflow_required.push(idx);
+        }
+    }
+
+    // Pass 2: allocate optional items (first item, then newest first), matching render_pinned.
+    let optional_total: usize = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.required)
+        .map(|(idx, _)| sizes[idx])
+        .sum();
+    if used.saturating_add(optional_total) <= total_chars {
+        for (idx, item) in items.iter().enumerate() {
+            if !item.required {
+                keep[idx] = true;
+            }
+        }
+    } else if !items.is_empty() {
+        for idx in std::iter::once(0).chain((1..items.len()).rev()) {
+            if items[idx].required {
+                continue;
+            }
+            if used.saturating_add(sizes[idx]) <= total_chars || (idx == 0 && used == 0) {
+                keep[idx] = true;
+                used = used.saturating_add(sizes[idx]);
+            }
+        }
+    }
+
+    let mut text = String::new();
+    let mut kept = Vec::new();
+    let mut clipped = Vec::new();
+    let mut omitted = Vec::new();
+    let mut gap = 0usize;
+    for (idx, body) in rendered.iter().enumerate() {
+        if keep[idx] {
+            if gap > 0 {
+                let _ = writeln!(
+                    text,
+                    "[{gap} requests omitted here; the full text is in the archive]"
+                );
+                gap = 0;
+            }
+            let _ = write!(text, "### Request {}\n{body}\n", idx + 1);
+            kept.push(idx);
+            if was_clipped[idx] {
+                clipped.push(idx);
+            }
+        } else {
+            omitted.push(idx);
+            gap += 1;
+        }
+    }
+    if gap > 0 {
+        let _ = writeln!(
+            text,
+            "[{gap} requests omitted here; the full text is in the archive]"
+        );
+    }
+
+    PinnedReport {
+        dropped: omitted.len(),
+        text,
+        kept,
+        clipped,
+        omitted,
+        overflow_required,
+    }
 }
 
 /// Quotes user requests word for word. Each is trimmed and, past `per_item_chars`, keeps its

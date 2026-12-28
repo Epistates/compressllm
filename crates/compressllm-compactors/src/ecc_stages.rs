@@ -3,8 +3,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use compressllm_core::{
-    CompactionFailure, SensitivityTier, ecc::DeterministicEcc, ecc::EccSyndrome, ecc::EccVerdict,
-    ecc::PolarityMismatch, piece::ConstraintPiece, segment::LogicalAtom,
+    CompactionFailure, SensitivityTier,
+    ecc::{
+        DeterministicEcc, EccSyndrome, EccVerdict, EntityFailureState, EntityOutcomeKind,
+        PolarityMismatch,
+    },
+    piece::ConstraintPiece,
+    segment::LogicalAtom,
 };
 use serde::Deserialize;
 
@@ -247,6 +252,320 @@ impl VerifierStage for LexicalNliEccStage {
             syn.status = EccVerdict::Reject;
         }
         Ok(syn)
+    }
+}
+
+/// One local check triangle linking a candidate claim to its closest cited source span and
+/// optional host-recorded entity failure/denial state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckTriangle {
+    /// Zero-based line index of the claim inside `candidate_text`.
+    pub claim_index: usize,
+    /// Trimmed claim text.
+    pub claim_text: String,
+    /// Best-matching cited source atom text, if any.
+    pub cited_span: Option<String>,
+    /// Matched host-recorded entity state, if any.
+    pub entity_state: Option<EntityFailureState>,
+}
+
+/// Deterministic bounded-degree audit plan produced by [`sample_check_triangles`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriangleAuditPlan {
+    /// Number of non-empty candidate claims discovered.
+    pub total_claims: usize,
+    /// High-risk check triangles selected for verification (at most `max_triangles`).
+    pub sampled: Vec<CheckTriangle>,
+    /// Claim indices left unchecked because `max_triangles` capped the audit budget.
+    pub uncertainty_support: Vec<usize>,
+}
+
+fn significant_tokens(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '/' | '.' | ':')))
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+fn has_pass_word(lower: &str) -> bool {
+    [
+        "pass",
+        "passed",
+        "passes",
+        "passing",
+        "fixed",
+        "resolved",
+        "clean",
+        "succeeded",
+        "success",
+        "green",
+        "exit=0",
+        "exit 0",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn has_failure_word(lower: &str) -> bool {
+    [
+        "fail", "failed", "failure", "error", "denied", "denial", "panic", "crash", "refused",
+        "timeout", "exit",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn match_entity_state(
+    claim_lower: &str,
+    entity_states: &[EntityFailureState],
+) -> Option<EntityFailureState> {
+    entity_states
+        .iter()
+        .filter(|s| s.outcome != EntityOutcomeKind::Success)
+        .filter_map(|s| {
+            let mut score = 0u32;
+            let scope_l = s.scope.to_ascii_lowercase();
+            let entity_l = s.entity.to_ascii_lowercase();
+            let call_l = s.call_id.to_ascii_lowercase();
+            if !scope_l.is_empty() && claim_lower.contains(&scope_l) {
+                score += 4;
+            }
+            if !entity_l.is_empty() && claim_lower.contains(&entity_l) {
+                score += 2;
+            }
+            if !call_l.is_empty() && claim_lower.contains(&call_l) {
+                score += 3;
+            }
+            (score > 0).then_some((score, s))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, s)| s.clone())
+}
+
+/// Samples up to `max_triangles` highest-risk [`CheckTriangle`]s using bounded-degree coverage
+/// across distinct `(scope, entity)` pairs so one noisy entity cannot starve the audit budget.
+///
+/// Any claim not included in `sampled` is listed explicitly in
+/// [`TriangleAuditPlan::uncertainty_support`] so unchecked claims are never silently certified.
+#[must_use]
+pub fn sample_check_triangles(
+    atoms: &[LogicalAtom],
+    candidate_text: &str,
+    entity_states: &[EntityFailureState],
+    max_triangles: usize,
+) -> TriangleAuditPlan {
+    let atom_tokens: Vec<(BTreeSet<String>, &str)> = atoms
+        .iter()
+        .map(|a| (significant_tokens(&a.text), a.text.as_str()))
+        .collect();
+
+    struct Scored {
+        triangle: CheckTriangle,
+        risk: u32,
+        entity_key: Option<(String, String)>,
+    }
+
+    let mut candidates: Vec<Scored> = Vec::new();
+    for (claim_index, raw_line) in candidate_text.lines().enumerate() {
+        let claim_text = raw_line.trim();
+        if claim_text.is_empty() {
+            continue;
+        }
+        let lower = claim_text.to_ascii_lowercase();
+        let tokens = significant_tokens(claim_text);
+
+        let cited_span = atom_tokens
+            .iter()
+            .filter_map(|(atoks, text)| {
+                let overlap = tokens.intersection(atoks).count();
+                (overlap > 0).then_some((overlap, *text))
+            })
+            .max_by_key(|(overlap, _)| *overlap)
+            .map(|(_, text)| text.to_owned());
+
+        let entity_state = match_entity_state(&lower, entity_states);
+        let entity_key = entity_state
+            .as_ref()
+            .map(|s| (s.scope.clone(), s.entity.clone()));
+
+        let mut risk = 0u32;
+        if entity_state.is_some() {
+            risk += 100;
+        }
+        if has_pass_word(&lower) {
+            risk += 60;
+        }
+        if has_failure_word(&lower) {
+            risk += 40;
+        }
+        if claim_text
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '=' | '/' | ':'))
+        {
+            risk += 25;
+        }
+        if cited_span.is_none() && !atoms.is_empty() {
+            risk += 10;
+        }
+
+        candidates.push(Scored {
+            triangle: CheckTriangle {
+                claim_index,
+                claim_text: claim_text.to_owned(),
+                cited_span,
+                entity_state,
+            },
+            risk,
+            entity_key,
+        });
+    }
+
+    let total_claims = candidates.len();
+    candidates.sort_by(|a, b| {
+        b.risk
+            .cmp(&a.risk)
+            .then_with(|| a.triangle.claim_index.cmp(&b.triangle.claim_index))
+    });
+
+    // Bounded-degree pass: pick at most one highest-risk claim per distinct (scope, entity) first,
+    // then fill any remaining budget by risk descending.
+    let mut selected_flags = vec![false; total_claims];
+    let mut seen_entities: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut sampled: Vec<CheckTriangle> = Vec::new();
+
+    for (pos, item) in candidates.iter().enumerate() {
+        if sampled.len() >= max_triangles {
+            break;
+        }
+        if let Some(ref key) = item.entity_key
+            && seen_entities.insert(key.clone())
+        {
+            selected_flags[pos] = true;
+            sampled.push(item.triangle.clone());
+        }
+    }
+    for (pos, item) in candidates.iter().enumerate() {
+        if sampled.len() >= max_triangles {
+            break;
+        }
+        if !selected_flags[pos] {
+            selected_flags[pos] = true;
+            sampled.push(item.triangle.clone());
+        }
+    }
+
+    let mut uncertainty_support: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(pos, _)| !selected_flags[*pos])
+        .map(|(_, item)| item.triangle.claim_index)
+        .collect();
+    sampled.sort_by_key(|t| t.claim_index);
+    uncertainty_support.sort_unstable();
+
+    TriangleAuditPlan {
+        total_claims,
+        sampled,
+        uncertainty_support,
+    }
+}
+
+/// Optional local Semantic ECC 2.0 verifier stage that checks only the bounded-degree sampled
+/// [`CheckTriangle`]s alongside the deterministic floor and optional factored entity check.
+///
+/// Never silently certifies unchecked claims: any index in
+/// [`TriangleAuditPlan::uncertainty_support`] is added to `syndrome.ungrounded_claims` and keeps
+/// the verdict at least [`EccVerdict::Patch`].
+#[derive(Clone, Debug)]
+pub struct LocalTriangleEccStage {
+    pub max_triangles: usize,
+    pub entity_states: Vec<EntityFailureState>,
+}
+
+impl LocalTriangleEccStage {
+    #[must_use]
+    pub fn new(max_triangles: usize) -> Self {
+        Self {
+            max_triangles,
+            entity_states: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_entity_states(mut self, entity_states: Vec<EntityFailureState>) -> Self {
+        self.entity_states = entity_states;
+        self
+    }
+
+    #[must_use]
+    pub fn audit_plan(
+        &self,
+        raw_atoms: &[LogicalAtom],
+        candidate_text: &str,
+    ) -> TriangleAuditPlan {
+        sample_check_triangles(raw_atoms, candidate_text, &self.entity_states, self.max_triangles)
+    }
+}
+
+#[async_trait]
+impl VerifierStage for LocalTriangleEccStage {
+    fn name(&self) -> &str {
+        "ecc.local_triangle"
+    }
+
+    fn max_allowed_sensitivity(&self) -> SensitivityTier {
+        SensitivityTier::Restricted
+    }
+
+    async fn verify(
+        &self,
+        raw_atoms: &[LogicalAtom],
+        candidate_text: &str,
+        active_constraints: &[ConstraintPiece],
+    ) -> Result<EccSyndrome, CompactionFailure> {
+        let mut syndrome = DeterministicEcc::verify(raw_atoms, candidate_text, active_constraints);
+        if !self.entity_states.is_empty() {
+            let factored =
+                DeterministicEcc::verify_factored_entities(&self.entity_states, candidate_text);
+            syndrome.merge(factored.syndrome);
+        }
+
+        let plan = self.audit_plan(raw_atoms, candidate_text);
+        for tri in &plan.sampled {
+            if let Some(state) = &tri.entity_state {
+                // On an individual line, only escalate when the line actively flips polarity
+                // (benign secondary lines mentioning the file are fine as long as the full
+                // factored check above confirmed the failure/denial is preserved).
+                let single = DeterministicEcc::verify_factored_entities(
+                    std::slice::from_ref(state),
+                    &tri.claim_text,
+                );
+                if single.findings.iter().any(|f| {
+                    f.reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("polarity flip"))
+                }) {
+                    syndrome.merge(single.syndrome);
+                }
+            }
+            if tri.cited_span.is_none()
+                && !raw_atoms.is_empty()
+                && significant_tokens(&tri.claim_text).len() >= 3
+            {
+                syndrome.ungrounded_claims.push(tri.claim_index);
+                syndrome.status = syndrome.status.max(EccVerdict::Patch);
+            }
+        }
+
+        if !plan.uncertainty_support.is_empty() {
+            syndrome
+                .ungrounded_claims
+                .extend(plan.uncertainty_support.iter().copied());
+            syndrome.status = syndrome.status.max(EccVerdict::Patch);
+        }
+        syndrome.ungrounded_claims.sort_unstable();
+        syndrome.ungrounded_claims.dedup();
+        Ok(syndrome)
     }
 }
 

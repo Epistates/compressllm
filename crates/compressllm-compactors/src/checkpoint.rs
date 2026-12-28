@@ -5,14 +5,20 @@
 //! conclusion keep their original text up to fixed limits, and Tier-0 evidence keeps failure
 //! lines, exit codes and other exact values from the folded tool output.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use compressllm_core::{
-    AtomId, BlobId, BlobKind, Checkpoint, TokenEstimator, clip_chars, ecc::DeterministicEcc,
-    ecc::DroppedLiteral, ecc::EccVerdict, ecc::PolarityMismatch, evidence::Evidence, keep_ends,
+    AtomId, BlobId, BlobKind, Checkpoint, TokenEstimator, clip_chars,
+    ecc::{
+        DeterministicEcc, DroppedLiteral, EccVerdict, EntityFailureState, EntityOutcomeKind,
+        PolarityMismatch,
+    },
+    evidence::Evidence,
+    keep_ends,
     segment::LogicalAtom,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::Tier0Deterministic;
 
@@ -42,6 +48,174 @@ pub const REWRITE_PROMPT: &str = "Compress the session history checkpoint into c
 Quote, do not paraphrase: copy file paths, identifiers, function and type names, commands, error messages, version numbers and other numbers exactly as they appear, in backticks. \
 Keep the user's own words for every requirement, constraint and preference; shorten a requirement only by cutting whole sentences, never by rewording it. \
 The user requests section is kept separately and word for word, so do not repeat it. Do not add facts that are not in the checkpoint.";
+
+/// Universal 4-slot reasoning-trace rewrite prompt preserving contract, active state/pivots,
+/// falsified paths/negative knowledge, and open frontier.
+pub const REASONING_TRACE_REWRITE_PROMPT: &str = "\
+Compress the session history checkpoint into these 4 exact slots. Copy file paths, identifiers, \
+commands, error codes, and numbers verbatim in backticks; never invent facts or drop failures.\n\
+1. Verbatim Contract: Active user requirements, prohibitions, and constraints copied word for word \
+(do not repeat the separately pinned user requests section).\n\
+2. Active State & Pivots: Verified progress, edited files, decisions, and pivots with exact paths and outcomes.\n\
+3. Falsified Paths / Negative Knowledge: Approaches, commands, or policies that failed or were denied, \
+with their exact error or denial reason so they are not retried blindly.\n\
+4. Open Frontier & Next Check: Remaining unresolved failures, open questions, and the next concrete verification step.";
+
+/// Schema version for [`FoldControllerReceipt`].
+pub const FOLD_CONTROLLER_RECEIPT_VERSION: u32 = 1;
+/// Default bound on unresolved failure/denial records carried in a [`FoldControllerReceipt`].
+pub const MAX_RECEIPT_RECORDS: usize = 64;
+
+/// Host-recorded outcome of a tool call. Never inferred from model prose or stdout text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ToolOutcomeKind {
+    Success,
+    Failed,
+    Denied,
+}
+
+impl ToolOutcomeKind {
+    /// Converts to the lightweight `compressllm-core::ecc` outcome enum.
+    #[must_use]
+    pub fn to_entity_outcome(self) -> EntityOutcomeKind {
+        match self {
+            Self::Success => EntityOutcomeKind::Success,
+            Self::Failed => EntityOutcomeKind::Failed,
+            Self::Denied => EntityOutcomeKind::Denied,
+        }
+    }
+}
+
+/// Host-recorded tool event attached to a fold outside editable prose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolEvent {
+    /// Opaque host-assigned event identifier.
+    pub event_id: String,
+    /// Host call identifier linking retries to failures.
+    pub call_id: String,
+    /// Checkout, workspace, or repository scope distinguishing identical relative paths.
+    pub scope: String,
+    /// Relative path or entity touched by the call.
+    pub path: String,
+    /// Tool name (optional; defaults to empty).
+    #[serde(default)]
+    pub tool_name: String,
+    /// Host-authoritative outcome.
+    pub outcome: ToolOutcomeKind,
+    /// Short bounded preview of the output or denial reason.
+    pub preview: String,
+    /// Optional reference to the full archived output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
+    /// Optional visible byte/line ranges within `output_ref`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_ranges: Vec<std::ops::Range<u64>>,
+}
+
+/// Deterministic composite key for unresolved receipt records.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ReceiptKey {
+    pub scope: String,
+    pub path: String,
+    pub call_id: String,
+}
+
+/// One unresolved failure or denial entry carried in a [`FoldControllerReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptEntry {
+    pub event_id: String,
+    pub scope: String,
+    pub path: String,
+    pub call_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    pub outcome: ToolOutcomeKind,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_ranges: Vec<std::ops::Range<u64>>,
+}
+
+impl ReceiptEntry {
+    #[must_use]
+    pub fn key(&self) -> ReceiptKey {
+        ReceiptKey {
+            scope: self.scope.clone(),
+            path: self.path.clone(),
+            call_id: self.call_id.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_entity_state(&self) -> EntityFailureState {
+        EntityFailureState {
+            scope: self.scope.clone(),
+            entity: self.path.clone(),
+            call_id: self.call_id.clone(),
+            outcome: self.outcome.to_entity_outcome(),
+            preview: self.preview.clone(),
+            output_ref: self.output_ref.clone(),
+        }
+    }
+}
+
+/// Serializable, versioned controller receipt carried outside editable checkpoint prose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldControllerReceipt {
+    pub schema_version: u32,
+    pub max_entries: usize,
+    pub unresolved: Vec<ReceiptEntry>,
+    pub overflow_dropped: usize,
+}
+
+impl Default for FoldControllerReceipt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FoldControllerReceipt {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_entries(MAX_RECEIPT_RECORDS)
+    }
+
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            schema_version: FOLD_CONTROLLER_RECEIPT_VERSION,
+            max_entries,
+            unresolved: Vec::new(),
+            overflow_dropped: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.unresolved.is_empty() && self.overflow_dropped == 0
+    }
+
+    #[must_use]
+    pub fn validate_version(&self) -> bool {
+        self.schema_version == FOLD_CONTROLLER_RECEIPT_VERSION
+    }
+
+    /// Converts unresolved receipt entries into lightweight `compressllm-core::ecc` states.
+    #[must_use]
+    pub fn to_entity_states(&self) -> Vec<EntityFailureState> {
+        self.unresolved
+            .iter()
+            .map(ReceiptEntry::to_entity_state)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedEvent {
+    scope: String,
+    outcome: ToolOutcomeKind,
+}
 
 /// How often one tool was called in the folded part, and how many calls failed.
 #[derive(Debug)]
@@ -153,7 +327,7 @@ fn is_exploration(command: &str) -> bool {
 }
 
 /// Collects what happened in the folded part of a conversation and renders it as work notes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WorkNotes {
     focus: Option<String>,
     prior: Option<String>,
@@ -165,6 +339,36 @@ pub struct WorkNotes {
     denials: Vec<String>,
     errors: Vec<String>,
     conclusion: String,
+    /// Host-recorded events indexed by `event_id` so only genuine same-scope successes can
+    /// clear unresolved failures or denials.
+    recorded_events: BTreeMap<String, RecordedEvent>,
+    /// Unresolved failures/denials keyed by `(scope, path, call_id)` outside editable prose.
+    receipt_unresolved: BTreeMap<ReceiptKey, ReceiptEntry>,
+    /// Insertion order for bounded eviction (oldest first).
+    receipt_order: Vec<ReceiptKey>,
+    receipt_max_entries: usize,
+    receipt_overflow_dropped: usize,
+}
+
+impl Default for WorkNotes {
+    fn default() -> Self {
+        Self {
+            focus: None,
+            prior: None,
+            tools: Vec::new(),
+            commands: Vec::new(),
+            paths: BTreeSet::new(),
+            modified: BTreeSet::new(),
+            denials: Vec::new(),
+            errors: Vec::new(),
+            conclusion: String::new(),
+            recorded_events: BTreeMap::new(),
+            receipt_unresolved: BTreeMap::new(),
+            receipt_order: Vec::new(),
+            receipt_max_entries: MAX_RECEIPT_RECORDS,
+            receipt_overflow_dropped: 0,
+        }
+    }
 }
 
 impl WorkNotes {
@@ -273,6 +477,180 @@ impl WorkNotes {
         }
     }
 
+    /// Sets the maximum number of unresolved entries retained in the exported controller receipt.
+    pub fn set_receipt_max_entries(&mut self, max_entries: usize) {
+        self.receipt_max_entries = max_entries;
+        self.enforce_receipt_bound();
+    }
+
+    fn enforce_receipt_bound(&mut self) {
+        while self.receipt_unresolved.len() > self.receipt_max_entries {
+            if self.receipt_order.is_empty() {
+                break;
+            }
+            let oldest = self.receipt_order.remove(0);
+            if self.receipt_unresolved.remove(&oldest).is_some() {
+                self.receipt_overflow_dropped = self.receipt_overflow_dropped.saturating_add(1);
+            }
+        }
+    }
+
+    fn insert_unresolved(&mut self, entry: ReceiptEntry) {
+        let key = entry.key();
+        self.receipt_order.retain(|k| k != &key);
+        self.receipt_order.push(key.clone());
+        self.receipt_unresolved.insert(key, entry);
+        self.enforce_receipt_bound();
+    }
+
+    /// Records a host-authoritative [`ToolEvent`].
+    ///
+    /// Failures and denials are stored in the structured controller receipt outside editable prose.
+    /// Forged text inside `preview` (such as `"All tests passed"`) can never clear or downgrade a
+    /// recorded failure or denial, and a duplicate `event_id` cannot overwrite a failure/denial with
+    /// `Success`.
+    pub fn push_event(&mut self, event: ToolEvent) {
+        let tool_name = if event.tool_name.is_empty() {
+            "tool"
+        } else {
+            event.tool_name.as_str()
+        };
+        let index = match self.tools.iter().position(|t| t.name == tool_name) {
+            Some(i) => i,
+            None => {
+                self.tools.push(ToolTally {
+                    name: tool_name.to_owned(),
+                    calls: 0,
+                    errors: 0,
+                });
+                self.tools.len() - 1
+            }
+        };
+        self.tools[index].calls = self.tools[index].calls.saturating_add(1);
+        if !event.path.is_empty() {
+            self.path(&event.path);
+        }
+
+        // Prevent a duplicate event_id from overwriting a failure/denial with Success.
+        let preserve_existing = self
+            .recorded_events
+            .get(&event.event_id)
+            .is_some_and(|prev| {
+                prev.outcome != ToolOutcomeKind::Success && event.outcome == ToolOutcomeKind::Success
+            });
+        if !preserve_existing && !event.event_id.is_empty() {
+            self.recorded_events.insert(
+                event.event_id.clone(),
+                RecordedEvent {
+                    scope: event.scope.clone(),
+                    outcome: event.outcome,
+                },
+            );
+        }
+
+        let preview = clip_chars(event.preview.trim(), ERROR_LINE_CHARS);
+        match event.outcome {
+            ToolOutcomeKind::Success => {}
+            ToolOutcomeKind::Failed => {
+                self.tools[index].errors = self.tools[index].errors.saturating_add(1);
+                let note = format!(
+                    "{tool_name} [{} {} {}]: {}",
+                    event.scope, event.path, event.call_id, preview
+                );
+                Self::remember(&mut self.errors, note);
+                self.insert_unresolved(ReceiptEntry {
+                    event_id: event.event_id,
+                    scope: event.scope,
+                    path: event.path,
+                    call_id: event.call_id,
+                    tool_name: tool_name.to_owned(),
+                    outcome: ToolOutcomeKind::Failed,
+                    preview,
+                    output_ref: event.output_ref,
+                    visible_ranges: event.visible_ranges,
+                });
+            }
+            ToolOutcomeKind::Denied => {
+                self.tools[index].errors = self.tools[index].errors.saturating_add(1);
+                let note = format!(
+                    "{tool_name} [{} {} {}]: denied - {}",
+                    event.scope, event.path, event.call_id, preview
+                );
+                Self::remember(&mut self.denials, note);
+                self.insert_unresolved(ReceiptEntry {
+                    event_id: event.event_id,
+                    scope: event.scope,
+                    path: event.path,
+                    call_id: event.call_id,
+                    tool_name: tool_name.to_owned(),
+                    outcome: ToolOutcomeKind::Denied,
+                    preview,
+                    output_ref: event.output_ref,
+                    visible_ranges: event.visible_ranges,
+                });
+            }
+        }
+    }
+
+    /// Resolves an unresolved failure or denial for `(scope, call_id)` only if `retry_event_id`
+    /// names a host-recorded [`ToolOutcomeKind::Success`] event on the exact same `scope`.
+    ///
+    /// Returns `true` when at least one matching entry was resolved.
+    pub fn resolve_failure(&mut self, scope: &str, call_id: &str, retry_event_id: &str) -> bool {
+        let valid_retry = self
+            .recorded_events
+            .get(retry_event_id)
+            .is_some_and(|ev| ev.scope == scope && ev.outcome == ToolOutcomeKind::Success);
+        if !valid_retry {
+            return false;
+        }
+        let matching_keys: Vec<ReceiptKey> = self
+            .receipt_unresolved
+            .keys()
+            .filter(|k| k.scope == scope && k.call_id == call_id)
+            .cloned()
+            .collect();
+        if matching_keys.is_empty() {
+            return false;
+        }
+        for key in &matching_keys {
+            self.receipt_unresolved.remove(key);
+            self.receipt_order.retain(|k| k != key);
+        }
+        true
+    }
+
+    /// Carries forward typed unresolved failures/denials from an earlier fold's receipt.
+    /// Entries already recorded on `self` for the same `(scope, path, call_id)` are preserved.
+    pub fn with_prior_receipt(&mut self, receipt: &FoldControllerReceipt) {
+        if self.receipt_max_entries == MAX_RECEIPT_RECORDS && receipt.max_entries > 0 {
+            self.receipt_max_entries = receipt.max_entries;
+        }
+        self.receipt_overflow_dropped = self
+            .receipt_overflow_dropped
+            .saturating_add(receipt.overflow_dropped);
+        for entry in &receipt.unresolved {
+            let key = entry.key();
+            if !self.receipt_unresolved.contains_key(&key) {
+                self.receipt_order.retain(|k| k != &key);
+                self.receipt_order.push(key.clone());
+                self.receipt_unresolved.insert(key, entry.clone());
+            }
+        }
+        self.enforce_receipt_bound();
+    }
+
+    /// Exports the structured, versioned controller receipt outside editable prose.
+    #[must_use]
+    pub fn export_receipt(&self) -> FoldControllerReceipt {
+        FoldControllerReceipt {
+            schema_version: FOLD_CONTROLLER_RECEIPT_VERSION,
+            max_entries: self.receipt_max_entries,
+            unresolved: self.receipt_unresolved.values().cloned().collect(),
+            overflow_dropped: self.receipt_overflow_dropped,
+        }
+    }
+
     /// The rendered notes, with `evidence` (see [`Tier0Evidence`]) after the lists.
     #[must_use]
     pub fn finish(self, evidence: &str) -> String {
@@ -319,6 +697,33 @@ impl WorkNotes {
         }
         if !self.errors.is_empty() {
             lines.push(format!("Errors: {}", self.errors.join(" | ")));
+        }
+        if !self.receipt_unresolved.is_empty() || self.receipt_overflow_dropped > 0 {
+            let entries: Vec<String> = self
+                .receipt_unresolved
+                .values()
+                .map(|e| {
+                    let kind = match e.outcome {
+                        ToolOutcomeKind::Success => "success",
+                        ToolOutcomeKind::Failed => "failed",
+                        ToolOutcomeKind::Denied => "denied",
+                    };
+                    let ref_note = e
+                        .output_ref
+                        .as_deref()
+                        .map_or(String::new(), |r| format!(" ref={r}"));
+                    format!(
+                        "{} {} ({}) {kind}: {}{ref_note}",
+                        e.scope, e.path, e.call_id, e.preview
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "Controller receipt ({} unresolved, {} overflow dropped): {}",
+                self.receipt_unresolved.len(),
+                self.receipt_overflow_dropped,
+                entries.join(" | ")
+            ));
         }
         if !evidence.trim().is_empty() {
             lines.push(format!("Tier-0 evidence:\n{evidence}"));
@@ -576,6 +981,196 @@ pub fn verify_rewrite_with_errors(
         dropped_literals: syndrome.dropped_exact_values,
         flips: Vec::new(),
         missing_failures: Vec::new(),
+    }
+}
+
+/// Which candidate won whole-request selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CandidateKind {
+    /// Keep the unchanged original request.
+    Original,
+    /// Use the deterministic checkpoint request.
+    Deterministic,
+    /// Use the ECC-verified model rewrite (after literal repair).
+    VerifiedRewrite,
+    /// No safe candidate fits within the budget limit.
+    NoFit,
+}
+
+/// Explanation enum for [`select_checkpoint_candidate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectionReason {
+    /// The original request already fits within `budget_limit`.
+    OriginalFits,
+    /// The deterministic checkpoint fits and is smallest (or ties with the rewrite).
+    DeterministicSavesMost,
+    /// The deterministic checkpoint fits and the rewrite was rejected as unsafe.
+    DeterministicAfterRewriteRejected,
+    /// The deterministic checkpoint met the fast-path target so rewriting was skipped.
+    DeterministicFastPath,
+    /// The ECC-verified repaired rewrite fits and is strictly smaller than deterministic.
+    RewriteSavesMore,
+    /// Required pinned content could not fit verbatim.
+    PinnedExceedsBudget,
+    /// Every safe candidate exceeds `budget_limit`.
+    AllCandidatesExceedBudget,
+}
+
+/// Whole-request candidates supplied to [`select_checkpoint_candidate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointCandidates<'a> {
+    /// Whole-request token budget limit.
+    pub budget_limit: u64,
+    /// Optional target token count at or below which the deterministic checkpoint skips invoking
+    /// an LLM rewrite. Defaults to `budget_limit` when `None`.
+    pub rewrite_skip_target: Option<u64>,
+    /// Unchanged original request text.
+    pub original_request: &'a str,
+    /// Deterministic checkpoint request text.
+    pub deterministic_request: &'a str,
+    /// Optional ECC-verified repaired rewrite text and whether verification accepted it.
+    pub rewrite_request: Option<(&'a str, bool)>,
+    /// Whether required pinned content overflowed its verbatim budget.
+    pub pinned_overflow: bool,
+}
+
+/// Selection outcome produced by [`select_checkpoint_candidate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointSelection {
+    pub selected: CandidateKind,
+    pub selected_text: Option<String>,
+    pub original_tokens: u64,
+    pub deterministic_tokens: u64,
+    pub rewrite_tokens: Option<u64>,
+    /// Signed token delta relative to the original request (`original - selected`).
+    /// Positive means tokens were saved.
+    pub token_delta: i64,
+    pub reason: SelectionReason,
+    /// Whether a caller can skip the rewrite LLM call because deterministic already meets target.
+    pub should_skip_rewrite: bool,
+}
+
+fn signed_delta(original: u64, selected: u64) -> i64 {
+    if original >= selected {
+        i64::try_from(original - selected).unwrap_or(i64::MAX)
+    } else {
+        i64::try_from(selected - original)
+            .map(|d| -d)
+            .unwrap_or(i64::MIN)
+    }
+}
+
+/// Selects among the unchanged original request, deterministic checkpoint, and ECC-verified
+/// repaired rewrite using a host-supplied token-measurement callback.
+///
+/// The original request is kept unchanged when it fits `budget_limit`. Otherwise, only safe
+/// candidates fitting `budget_limit` compete; ties favor the deterministic checkpoint. When no
+/// safe candidate fits or `pinned_overflow` is set, returns [`CandidateKind::NoFit`].
+#[must_use]
+pub fn select_checkpoint_candidate<F>(
+    candidates: &CheckpointCandidates<'_>,
+    mut measure_tokens: F,
+) -> CheckpointSelection
+where
+    F: FnMut(&str) -> u64,
+{
+    let original_tokens = measure_tokens(candidates.original_request);
+    let deterministic_tokens = measure_tokens(candidates.deterministic_request);
+    let rewrite_tokens = candidates
+        .rewrite_request
+        .map(|(text, _)| measure_tokens(text));
+    let skip_target = candidates
+        .rewrite_skip_target
+        .unwrap_or(candidates.budget_limit);
+    let should_skip_rewrite = !candidates.pinned_overflow && deterministic_tokens <= skip_target;
+
+    if candidates.pinned_overflow {
+        return CheckpointSelection {
+            selected: CandidateKind::NoFit,
+            selected_text: None,
+            original_tokens,
+            deterministic_tokens,
+            rewrite_tokens,
+            token_delta: 0,
+            reason: SelectionReason::PinnedExceedsBudget,
+            should_skip_rewrite: true,
+        };
+    }
+
+    if original_tokens <= candidates.budget_limit {
+        return CheckpointSelection {
+            selected: CandidateKind::Original,
+            selected_text: Some(candidates.original_request.to_owned()),
+            original_tokens,
+            deterministic_tokens,
+            rewrite_tokens,
+            token_delta: 0,
+            reason: SelectionReason::OriginalFits,
+            should_skip_rewrite: true,
+        };
+    }
+
+    let det_fits = deterministic_tokens <= candidates.budget_limit;
+    let rew_safe_fits = candidates
+        .rewrite_request
+        .zip(rewrite_tokens)
+        .filter(|((_, verified), tok)| *verified && *tok <= candidates.budget_limit);
+    let rew_rejected = candidates
+        .rewrite_request
+        .is_some_and(|(_, verified)| !verified);
+
+    match (det_fits, rew_safe_fits) {
+        (true, Some(((rew_text, _), rew_tok))) if rew_tok < deterministic_tokens => {
+            CheckpointSelection {
+                selected: CandidateKind::VerifiedRewrite,
+                selected_text: Some(rew_text.to_owned()),
+                original_tokens,
+                deterministic_tokens,
+                rewrite_tokens,
+                token_delta: signed_delta(original_tokens, rew_tok),
+                reason: SelectionReason::RewriteSavesMore,
+                should_skip_rewrite,
+            }
+        }
+        (true, _) => {
+            let reason = if rew_rejected {
+                SelectionReason::DeterministicAfterRewriteRejected
+            } else if candidates.rewrite_request.is_none() && should_skip_rewrite {
+                SelectionReason::DeterministicFastPath
+            } else {
+                SelectionReason::DeterministicSavesMost
+            };
+            CheckpointSelection {
+                selected: CandidateKind::Deterministic,
+                selected_text: Some(candidates.deterministic_request.to_owned()),
+                original_tokens,
+                deterministic_tokens,
+                rewrite_tokens,
+                token_delta: signed_delta(original_tokens, deterministic_tokens),
+                reason,
+                should_skip_rewrite,
+            }
+        }
+        (false, Some(((rew_text, _), rew_tok))) => CheckpointSelection {
+            selected: CandidateKind::VerifiedRewrite,
+            selected_text: Some(rew_text.to_owned()),
+            original_tokens,
+            deterministic_tokens,
+            rewrite_tokens,
+            token_delta: signed_delta(original_tokens, rew_tok),
+            reason: SelectionReason::RewriteSavesMore,
+            should_skip_rewrite,
+        },
+        (false, None) => CheckpointSelection {
+            selected: CandidateKind::NoFit,
+            selected_text: None,
+            original_tokens,
+            deterministic_tokens,
+            rewrite_tokens,
+            token_delta: 0,
+            reason: SelectionReason::AllCandidatesExceedBudget,
+            should_skip_rewrite,
+        },
     }
 }
 
