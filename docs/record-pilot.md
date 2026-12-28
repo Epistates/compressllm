@@ -2,7 +2,7 @@
 
 **Keep the grouping when the source already knows it.** In this controlled trial, storing the complete grouping of four records took 3–5 bits per document given known headers. Inferring the grouping later from damaged boundaries left 4,288 of 6,600 views ambiguous. One extra bit reduced that to 3,096. The hard semantic question remains which record the user means.
 
-This follows the [single-rule study](subject-pilot.md). The [offline pilot](../scripts/record_pilot.py) measures exact cited evidence. No inference, benchmark data, training or production changes were involved. All ceilings below apply only to the enumerated alternatives.
+This follows the [single-rule study](subject-pilot.md). The [offline pilot](../research/scripts/record_pilot.py) measures exact cited evidence. No inference, benchmark data, training or production changes were involved. All ceilings below apply only to the enumerated alternatives.
 
 ## Can the request identify a record?
 
@@ -29,7 +29,7 @@ An expired assignment reproduced the explicit control on all views. A current wr
 
 Here the requested header is supplied. The experiment adds 100 groupings containing a one- or four-line record. Each of the 150 groupings gets 11 observations consisting of the intact boundaries, all three erased, one of three erased, or one of three shifted by one line in either direction. These give 6,600 views across ten source texts. This deliberately weights shifts heavily. It estimates no real-world error frequency.
 
-The [solver](../scripts/record_bounds.py) builds a layered graph with one layer per header. Edges are possible record intervals. It tracks the line position, total displacement of observed cuts and optionally the parity of the original sum of internal cut positions. A reverse pass discards edges that cannot finish a complete partition. It returns an interval only when every surviving path agrees on that record. No other record needs to be unique. The tests compare all returned sets with independent enumeration.
+The [solver](../research/scripts/record_bounds.py) builds a layered graph with one layer per header. Edges are possible record intervals. It tracks the line position, total displacement of observed cuts and optionally the parity of the original sum of internal cut positions. A reverse pass discards edges that cannot finish a complete partition. It returns an interval only when every surviving path agrees on that record. No other record needs to be unique. The tests compare all returned sets with independent enumeration.
 
 **The format assumption matters.** For regular records with one erased cut, using only the two neighboring boundaries recovered 336/600. Enforcing a valid full partition yielded 416/600 with 184 abstentions. One exact endpoint check for each abstention recovered the rest. On the 1,200 views with one erased cut and a length exception, the same strict assumption produced 164 incorrect quotes. On the 1,200 regular views with a shifted cut it produced 184 incorrect quotes.
 
@@ -64,6 +64,6 @@ All intervals reference the original UTF-8 source. We verify the priced citation
 
 ```sh
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
-python3 -B -m scripts.record_pilot --runner target/debug/examples/guard_cost
-python3 -B -m unittest scripts.test_record_pilot
+python3 -B -m research.scripts.record_pilot --runner target/debug/examples/guard_cost
+python3 -B -m unittest research.scripts.test_record_pilot
 ```

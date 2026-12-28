@@ -2,7 +2,7 @@
 
 ## Design
 
-This follow-up reuses the [72 development histories](revision.md), the original question-only condition replies and the same scoring keys. Before inference we fixed the [field requests and scoring](../scripts/revision_views.py) under `9ab03f7cae6379d6a65caecc9f0cc710c930d9307afc8cf74ab814ca5b28a690`.
+This follow-up reuses the [72 development histories](revision.md), the original question-only condition replies and the same scoring keys. Before inference we fixed the [field requests and scoring](../research/scripts/revision_views.py) under `9ab03f7cae6379d6a65caecc9f0cc710c930d9307afc8cf74ab814ca5b28a690`.
 
 1. Ask for recipient and rule separately. For each field show either all scoped evidence or its own passages. Cross these choices to isolate the effect of evidence selection from changing the output schema. Use the prior joint binding as an extra baseline.
 2. Require stability across 24 pairs differing only in a name. Check both sides of 24 real rule changes and 12 recipient changes against their original histories. Count changes in the unrelated field, including after rejected proposals and reversals.
@@ -29,7 +29,7 @@ The split requests collapsed to 12 distinct recipient inputs and 20 policy input
 
 ## Which version remains in force?
 
-The [version selector](../scripts/revision_versions.py) receives only ordered policy passages. With multiple messages, it chooses a prefix ending at the currently effective version or returns zero for uncertainty. The host uses the saved interpretation of that exact prefix. It cannot select an occurrence outside the history. In these fixtures every needed prefix already appeared in the field comparison. The cost estimate charges for interpreting the selected prefix, even on a cache hit. Earlier versions can still be wrong.
+The [version selector](../research/scripts/revision_versions.py) receives only ordered policy passages. With multiple messages, it chooses a prefix ending at the currently effective version or returns zero for uncertainty. The host uses the saved interpretation of that exact prefix. It cannot select an occurrence outside the history. In these fixtures every needed prefix already appeared in the field comparison. The cost estimate charges for interpreting the selected prefix, even on a cache hit. Earlier versions can still be wrong.
 
 * The selector picked the intended version in 42/48 histories requiring a choice. It got every amendment, exception and rejection right and 6/12 undos. Ten distinct model requests cover those 48 choices.
 * Six incorrect selections left three incorrect rules. On a separate set of 12 three-message histories about suspending printing or exports, it chose the intended prefix 10 times. Both misses involved leaving the second version in force after a proposal was declined.
@@ -37,7 +37,7 @@ The [version selector](../scripts/revision_versions.py) receives only ordered po
 
 ## Wording stability
 
-After observing those failures, we [varied the text sent to the condition classifier](../scripts/revision_signals.py). The project header is available for evidence selection first. Each new phrase describes the same restriction state in the same history. The second set has twelve fresh phrasings. Each set repeats its twelve inputs across 72 histories. The pairs measure consistency on this panel only.
+After observing those failures, we [varied the text sent to the condition classifier](../research/scripts/revision_signals.py). The project header is available for evidence selection first. Each new phrase describes the same restriction state in the same history. The second set has twelve fresh phrasings. Each set repeats its twelve inputs across 72 histories. The pairs measure consistency on this panel only.
 
 | Condition input | Original / 432 | Fresh / 432 | Both correct / 432 | Changed answer / 432 | All twelve answers correct / 72 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -61,7 +61,7 @@ These are adaptive development comparisons. Only the field screen preceded all t
 Use the pinned environment and receipts described in the [revision study](revision.md#replay). The plans and tests require no model. Each later replay verifies its predecessors. Report digest prefixes are `217a82056a63`, `1543467bb060` and `8e3eaf043c4c`.
 
 ```sh
-python3 -B -m unittest scripts.test_revision_views
+python3 -B -m unittest research.scripts.test_revision_views
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
 for stage in revision_views revision_versions revision_signals; do

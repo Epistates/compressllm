@@ -6,7 +6,7 @@ This is a follow-up to the [ticket study](obligations.md). It reuses cached loca
 
 ## A reversible layout
 
-The [layout experiment](../scripts/rewrite.py) starts with the same favorable assumptions as the earlier append test. An oracle identifies the exact obsolete rows in the current snapshot. We remove only those rows and append the original ticket bullets with source addresses under an ended-rules heading. Every ending is carried forward from arrival. The host knows there are no reinstatements in this particular panel.
+The [layout experiment](../research/scripts/rewrite.py) starts with the same favorable assumptions as the earlier append test. An oracle identifies the exact obsolete rows in the current snapshot. We remove only those rows and append the original ticket bullets with source addresses under an ended-rules heading. Every ending is carried forward from arrival. The host knows there are no reinstatements in this particular panel.
 
 Two existing pipe-delimited tables often repeat an organization or work status. A table can declare its most common second field once. For example, the following two forms decode to the same rows.
 
@@ -38,7 +38,7 @@ This is a narrow result. The format was developed on these snapshots. It relies 
 
 ## Finding the right source and row
 
-The [binding experiment](../scripts/binding.py) holds the renderer fixed. It proposes changes from incoming bullets and existing model notes before scoring against the annotations. No benchmark questions or answer keys enter selection. Each writer sees 619 ticket bullets. The other writers' summaries are additional cached inputs, so using them online would incur extra cost.
+The [binding experiment](../research/scripts/binding.py) holds the renderer fixed. It proposes changes from incoming bullets and existing model notes before scoring against the annotations. No benchmark questions or answer keys enter selection. Each writer sees 619 ticket bullets. The other writers' summaries are additional cached inputs, so using them online would incur extra cost.
 
 1. **Find candidates.** Reuse the earlier ending expressions on a linked extraction note, or on a line naming the exact ticket ID in a Grouped or Template summary. For ticket-level citations require that the ID is unique among the incoming tickets. Except for the effect-only control, also require ending language in the source bullet.
 2. **Choose a bullet.** A ticket can describe both an expired certificate and a policy change. For each cited note, give the link only to the unique bullet sharing the most adjacent word pairs, with at least one pair required. Direct extraction links already point to a single bullet.
@@ -72,7 +72,7 @@ Use the [pinned cache and historical writer revision](gaps.md). No new inference
 ```sh
 python3 -B -m unittest discover -s scripts
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.obligations
-datasets/compaction-evals/venv/bin/python -B -m scripts.rewrite
-datasets/compaction-evals/venv/bin/python -B -m scripts.binding
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.obligations
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.rewrite
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.binding
 ```

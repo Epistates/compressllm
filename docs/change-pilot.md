@@ -1,6 +1,6 @@
 # Can a second read prevent an incorrect withdrawal?
 
-**Prepared offline. No model has answered these requests.** The [pilot](../scripts/change_pilot.py) compares five ways to interpret a change and independently tests the [reversible table layout](rewrite.md). It uses cached Qwen4 artifacts from CompactBench Practice 26–29. The 392 rule requests and 44 table requests are frozen and scored separately.
+**Prepared offline. No model has answered these requests.** The [pilot](../research/scripts/change_pilot.py) compares five ways to interpret a change and independently tests the [reversible table layout](rewrite.md). It uses cached Qwen4 artifacts from CompactBench Practice 26–29. The 392 rule requests and 44 table requests are frozen and scored separately.
 
 The most useful candidate to test is a joint read followed by a draft-only check **whenever the first response proposes a full withdrawal**. Checking only when deleting a row misses a distinct error. A reader can assert that a rule ended even when the draft says nothing about it.
 
@@ -47,10 +47,10 @@ Use the [local cache and historical writer revision](gaps.md). These commands do
 ```sh
 python3 -B -m unittest discover -s scripts
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.change_pilot rules --simulate
-datasets/compaction-evals/venv/bin/python -B -m scripts.change_pilot tables --simulate
-datasets/compaction-evals/venv/bin/python -B -m scripts.change_pilot rules --export | shasum -a 256
-datasets/compaction-evals/venv/bin/python -B -m scripts.change_pilot tables --export | shasum -a 256
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.change_pilot rules --simulate
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.change_pilot tables --simulate
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.change_pilot rules --export | shasum -a 256
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.change_pilot tables --export | shasum -a 256
 ```
 
 The rule export hashes to `dce870b751a82fcc6bdf897e6dc70e6c9c20b70ce4a7bdefb5a6bc7a3e09f169`. The table export hashes to `eb985ee17dca50cffd44f906a8396f359c32d3b72743a60a32c17df07cd21219`. Keep both local. Each JSONL record contains an opaque ID, messages and a response schema. The schema necessarily reveals which lists are available. Writer, grouping, condition labels and answer keys stay private.

@@ -27,7 +27,7 @@ The historical reports remain in Git at `c78f098`. Use `git show c78f098:docs/sh
 
 ## Does a useful interpretation stay useful?
 
-The earlier `continuation-design.md` found that six different writing approaches together covered 328 of 352 answerable questions on four previously used CompactBench Practice histories. We tested how often the successful method had to change. The new [continuity audit](../scripts/continuity.py) reuses saved Qwen4 results. It makes no new predictions.
+The earlier `continuation-design.md` found that six different writing approaches together covered 328 of 352 answerable questions on four previously used CompactBench Practice histories. We tested how often the successful method had to change. The new [continuity audit](../research/scripts/continuity.py) reuses saved Qwen4 results. It makes no new predictions.
 
 | Granularity of a choice made with hindsight | Full credit out of 352 |
 | --- | ---: |
@@ -132,16 +132,16 @@ Measure first-use errors separately from recovery, recurrence after repair, unsu
 ## Reproduce offline
 
 ```sh
-python3 -B scripts/continuity.py
-python3 -B -m unittest scripts.test_continuity
+python3 -B research/scripts/continuity.py
+python3 -B -m unittest research.scripts.test_continuity
 ```
 
-The [derived panel](../scripts/continuity.tsv) contains local item numbers, transitions, question families, full-credit flags and reviewed support flags in Spend, Grounded, Windowed order. A dash means unreviewed. It contains no prompts, answers or source text. Results count full credit on 352 answerable occurrences, excluding 25 abstention probes. Official scoring uses partial credit and family weighting. All four histories were already used for development. These figures do not establish public benchmark performance.
+The [derived panel](../research/scripts/continuity.tsv) contains local item numbers, transitions, question families, full-credit flags and reviewed support flags in Spend, Grounded, Windowed order. A dash means unreviewed. It contains no prompts, answers or source text. Results count full credit on 352 answerable occurrences, excluding 25 abstention probes. Official scoring uses partial credit and family weighting. All four histories were already used for development. These figures do not establish public benchmark performance.
 
 With the original local reports, cached evaluator at `6ab2d5e` and Git history containing `c78f098:scripts/open_eval/source_evidence.json`, verify the panel directly. The optional command regenerates only Practice 26–29 from four fixed seeds. It checks protocol, history, budget, cycle, question order and annotation alignment.
 
 ```sh
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B scripts/continuity.py --verify-local
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B research/scripts/continuity.py --verify-local
 ```
 
 Historical methods and controls are recorded in `c78f098:docs/continuation-design.md`, `c78f098:docs/source-updates.md` and `c78f098:docs/exact-values.md`. The model was `qwen/qwen4-35b-a3b`, with five cycles and a 1,024-token artifact limit.

@@ -25,7 +25,7 @@ Historical report names below refer to `docs/` at `c78f098`. For example, run `g
 
 ## New replay 1. Consistency across five compactions
 
-The [previous audit](research.md) counted individual full-credit answers. Here a key passes only if **every one of its five answers is right**, including after the correct answer changes. We took the 65 of 75 history–question keys present and answerable in all five cycles in the [saved panel](../scripts/continuity.tsv). We excluded the ten shorter paths and all abstention probes. These are recurring benchmark keys, not guaranteed one-to-one matches to real commitments.
+The [previous audit](research.md) counted individual full-credit answers. Here a key passes only if **every one of its five answers is right**, including after the correct answer changes. We took the 65 of 75 history–question keys present and answerable in all five cycles in the [saved panel](../research/scripts/continuity.tsv). We excluded the ten shorter paths and all abstention probes. These are recurring benchmark keys, not guaranteed one-to-one matches to real commitments.
 
 | Selection rule over six Qwen rollouts | All 65 | 40 with an observed answer change |
 | --- | ---: | ---: |
@@ -38,7 +38,7 @@ The [previous audit](research.md) counted individual full-credit answers. Here a
 
 Spend and Grouped tied at 31. Windowed led on individual full-credit answers with 233/352 but passed 28 complete paths. The change column requires at least one adjacent repeat with the same wording and a different accepted answer set. Restricting to 61 keys with fixed wording throughout still gave 51 versus 52 for the last two rows. Methods here have **their own evolving histories**. Keeping a method does not mean keeping a previous answer. Ties in transfer split evenly. The family and first-answer controls receive information unavailable to a real compactor.
 
-As a diagnostic, independently shuffle the identities of the successful methods within each cycle and key while keeping the number of successes fixed. The expected number of keys with a common winner falls from 55 to 35.41. The [script](../scripts/robustness.py) evaluates this exactly by inclusion-exclusion over subsets of the six methods. This destroys serial dependence and differences between methods. It is a reference point, not a statistical significance test. Four different fits of the *same* Windowed drafts offered only 31 complete paths even with free switching.
+As a diagnostic, independently shuffle the identities of the successful methods within each cycle and key while keeping the number of successes fixed. The expected number of keys with a common winner falls from 55 to 35.41. The [script](../research/scripts/robustness.py) evaluates this exactly by inclusion-exclusion over subsets of the six methods. This destroys serial dependence and differences between methods. It is a reference point, not a statistical significance test. Four different fits of the *same* Windowed drafts offered only 31 complete paths even with free switching.
 
 **The opportunity is persistent but hard to identify.** Nine keys have a cycle with no successful method. Only one more requires switching methods to succeed. Selecting by family transfers poorly. Nothing in this analysis identifies the good representation in advance or shows that complementary parts can fit together. I would invest in discovering what a given instruction depends on, before training a writer router.
 
@@ -104,9 +104,9 @@ Keep the standalone track separate. A 1,024-token handoff must carry its own con
 The first command needs only the checked-in panel. The remaining commands require the [local checkpoint prerequisites](inventory-checkpoint.md#replay), historical Git objects and the sealed development responses. No new inference is enabled.
 
 ```sh
-python3 -B -m scripts.robustness
+python3 -B -m research.scripts.robustness
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.continuity --verify-local
-datasets/compaction-evals/venv/bin/python -B -m scripts.robustness --runner target/debug/examples/turn_inventory
-python3 -B -m unittest scripts.test_robustness
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.continuity --verify-local
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.robustness --runner target/debug/examples/turn_inventory
+python3 -B -m unittest research.scripts.test_robustness
 ```

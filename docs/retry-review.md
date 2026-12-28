@@ -18,7 +18,7 @@ A link to **any** line in a part's trail counts here. Citation disagreement usua
 
 ## Equal budget, earlier second chance
 
-The [scheduler](../scripts/retry_review.py) gets two sequential packets before each update. Each has half the prior-source allowance. Earlier work used one packet, so even a perfect retry had to wait until the next update. Here a warning from packet one can affect packet two. Later warnings carry forward. A row gets at most two reads in its lifetime.
+The [scheduler](../research/scripts/retry_review.py) gets two sequential packets before each update. Each has half the prior-source allowance. Earlier work used one packet, so even a perfect retry had to wait until the next update. Here a warning from packet one can affect packet two. Later warnings carry forward. A row gets at most two reads in its lifetime.
 
 | Policy | How each packet spends its retry allowance |
 | --- | --- |
@@ -88,7 +88,7 @@ The [live Qwen4 follow-up](second-read.md) tested whether a second interpretatio
 Use the [cached development environment](gaps.md#reproduce). The replay blocks network connections. The unit tests need no datasets.
 
 ```sh
-python3 -B -m unittest scripts.test_retry_review
+python3 -B -m unittest research.scripts.test_retry_review
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.retry_review
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.retry_review
 ```

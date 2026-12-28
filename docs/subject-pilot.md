@@ -6,7 +6,7 @@ This is an upper-bound experiment for the [free-form read study](context-search.
 
 ## What the selector sees
 
-The [pilot](../scripts/subject_pilot.py) reuses eight handwritten scenarios. Each has two subjects, two source orders, two budgets and a distractor about a calendar. Move the calendar line to the start, middle or end without changing any rule. Each treatment therefore has 48 paired cases and 192 individual views. A pair passes only if **both subjects in both source orders** retain the requested rule, its condition, and any required independent receipt while excluding the competing rule. These are repeated stress tests on eight scenarios.
+The [pilot](../research/scripts/subject_pilot.py) reuses eight handwritten scenarios. Each has two subjects, two source orders, two budgets and a distractor about a calendar. Move the calendar line to the start, middle or end without changing any rule. Each treatment therefore has 48 paired cases and 192 individual views. A pair passes only if **both subjects in both source orders** retain the requested rule, its condition, and any required independent receipt while excluding the competing rule. These are repeated stress tests on eight scenarios.
 
 The question, visible request, candidate quotes, prices and allowances stay fixed when the assignment changes. The host supplies a subject name, never a target row or answer. The lexical router uses the existing authorized proposals. It prioritizes retained prior evidence, subject coverage, question coverage and then the original length and price tie breaks. Where boundaries are provided, it can choose only a complete source block. Every rule and condition forms one block by construction, and the distractor is another block. The router sees byte intervals for **all** blocks. These ideal boundaries are extra supervision. Every emitted quote is checked against the original source and budget.
 
@@ -58,8 +58,8 @@ With a current stamp and the wrong subject, trusting the assignment on complete 
 
 ```sh
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
-python3 -B -m scripts.subject_pilot --runner target/debug/examples/guard_cost
-python3 -B -m unittest scripts.test_subject_pilot
+python3 -B -m research.scripts.subject_pilot --runner target/debug/examples/guard_cost
+python3 -B -m unittest research.scripts.test_subject_pilot
 ```
 
 The command emits JSON grouped by layout, request type and policy for the subject comparison, and by condition direction and policy for the attachment comparison. Gains and losses are per view against the guarded shortlist and unrestricted routing respectively. The `wrong` field counts competing-rule exposure even if the correct rule also appears. The `incomplete` field counts a correct rule missing its condition. No generative answers are graded.

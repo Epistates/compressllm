@@ -14,7 +14,7 @@ The client reconstructs each response in a separate candidate and checks its con
 
 ## Bytes over twelve polls
 
-Each cell gives uncompressed JSON bytes followed by independently compressed bytes. Each counted request and reply is serialized. The [compression check](../scripts/work_sync.py) verifies the raw byte totals and applies zlib level 6 separately to each message, including small requests. The grouped policy chooses on raw sizes before compression.
+Each cell gives uncompressed JSON bytes followed by independently compressed bytes. Each counted request and reply is serialized. The [compression check](../research/scripts/work_sync.py) verifies the raw byte totals and applies zlib level 6 separately to each message, including small requests. The grouped policy chooses on raw sizes before compression.
 
 | Reminders and workload | Replay | Fresh | Grouped |
 | --- | ---: | ---: | ---: |
@@ -46,9 +46,9 @@ Use the first command for JSON lines with all three schedules. The optional fram
 
 ```sh
 cargo run --offline --locked -p compressllm-core --example work_sync
-cargo run --offline --locked -p compressllm-core --example work_sync -- --frames | python3 -B -m scripts.work_sync
+cargo run --offline --locked -p compressllm-core --example work_sync -- --frames | python3 -B -m research.scripts.work_sync
 cargo test --offline --locked -p compressllm-core --example work_sync
-python3 -B -m unittest scripts.test_work_sync
+python3 -B -m unittest research.scripts.test_work_sync
 ```
 
 Checkpoints cover opening, same-turn trigger replacement, passing verification, a forced roll with deterministic fallback, scoped edit after serialized restart, rejected late verification, fresh pass, verification revocation, source revocation after another restart, replacement, resolution and scope closure. The quiet control substitutes one heartbeat for 24 repeated diagnostic turns. Event logging is explicitly re-enabled after restore. The four-poll schedule reads after opening, diagnostics, verification revocation and scope closure. The one-poll schedule reads only after closure.
@@ -68,7 +68,7 @@ We added a separate trace with 64 reminders and 64 passing checks. Each has its 
 | Discard that copy on any revocation | 56,624 | 23,922 | 18 |
 | Track unchanged row positions per reader | 26,176 | 10,387 | 0 |
 
-The [Rust fixture](../crates/compressllm-core/examples/work_sync/bounded.rs) checks the reconstructed current view at each poll. The [byte checker](../scripts/work_sync.py) models first-in-first-out eviction by checkpoint age. Each step produces one checkpoint. On a cache miss the host answers the update request with a full reply immediately. Keeping old projections can retain revoked data. These are simulated retention policies with one always-connected reader.
+The [Rust fixture](../crates/compressllm-core/examples/work_sync/bounded.rs) checks the reconstructed current view at each poll. The [byte checker](../research/scripts/work_sync.py) models first-in-first-out eviction by checkpoint age. Each step produces one checkpoint. On a cache miss the host answers the update request with a full reply immediately. Keeping old projections can retain revoked data. These are simulated retention policies with one always-connected reader.
 
 **Tracking positions saved 58.2% over fresh reads under irregular polling.** The server keeps the acknowledged stamp and, for each live row, its original position if unchanged. It compares sorted views at each update, drops deleted positions and marks new or changed rows for retransmission. The client copies only the specified ranges of its verified base and adds current rows. It checks the complete result before publication. A separate test reconstructs every later checkpoint from every earlier one in the original shared-check fixture.
 
@@ -79,5 +79,5 @@ The position map adds no historical row contents between updates. The kernel sti
 For a single known key, a fresh item request at each of the 65 checkpoints cost 15,489 compressed bytes in total. This includes the opening read and then exactly the changed reminder, including explicit absence. It assumes the caller already knows which key to check and provides no full list. The host should verify current eligibility before acting regardless of what a detached view displays.
 
 ```sh
-cargo run --offline --locked -p compressllm-core --example work_sync -- --bounded | python3 -B -m scripts.work_sync --bounded
+cargo run --offline --locked -p compressllm-core --example work_sync -- --bounded | python3 -B -m research.scripts.work_sync --bounded
 ```

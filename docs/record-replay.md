@@ -6,7 +6,7 @@ This follows the [synthetic grouping study](record-pilot.md). We ran two offline
 
 ## Original instructions and amendments
 
-The [turn audit](../scripts/turn_evidence.py) pins the development transcripts, questions and answers by digest. We identified 12 rules across four projects and marked the initial instruction, subsequent edits and one competing rule per topic from another project by turn ID and line number. Only events up through the current cycle count. A **complete** trail includes every marked event so far, even superseded dates, removals and cancellations. This can require more evidence than answering a question about the current state. An **isolated** trail also excludes the marked competing rule. That rule may explicitly identify itself as irrelevant. Its presence measures exposure, not a demonstrated reader error.
+The [turn audit](../research/scripts/turn_evidence.py) pins the development transcripts, questions and answers by digest. We identified 12 rules across four projects and marked the initial instruction, subsequent edits and one competing rule per topic from another project by turn ID and line number. Only events up through the current cycle count. A **complete** trail includes every marked event so far, even superseded dates, removals and cancellations. This can require more evidence than answering a question about the current state. An **isolated** trail also excludes the marked competing rule. That rule may explicitly identify itself as irrelevant. Its presence measures exposure, not a demonstrated reader error.
 
 Of the 52 requests, 32 had amendments. Across repeated requests, 54 of the 99 required line occurrences came after the first line of a turn. For example, a deploy freeze appeared in the working agreements section of a tool result alongside implementation notes. A later removal appeared in a different tool result. Preserving a single line per request would miss the change.
 
@@ -40,7 +40,7 @@ The 43 omissions are writer-question pairs from the earlier review of three Qwen
 
 ## What the existing draft reader misses
 
-The [draft replay](../scripts/record_replay.py) keeps the [guarded shortlist](context-search.md), approved revisions, native prices, secondary evidence obligations and both ingestion orders fixed. The 948 supported groups exclude another 648 groups without complete draft support. The 1,690 distinct visible inputs include the question and visible options. The grader checks that repeated inputs agree on the required evidence. A group needs success on every applicable edition and order.
+The [draft replay](../research/scripts/record_replay.py) keeps the [guarded shortlist](context-search.md), approved revisions, native prices, secondary evidence obligations and both ingestion orders fixed. The 948 supported groups exclude another 648 groups without complete draft support. The 1,690 distinct visible inputs include the question and visible options. The grader checks that repeated inputs agree on the required evidence. A group needs success on every applicable edition and order.
 
 The guarded selector reproduced **837/948** at 751,028 guard units. We classified the 111 misses by asking which alternatives could preserve all reviewed evidence without exposing an annotated conflict.
 
@@ -79,9 +79,9 @@ Use the [cached development replay prerequisites](working-state.md#routing-curre
 cargo build --offline --locked -p compressllm-ffi --target-dir target
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.turn_evidence \
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.turn_evidence \
   --runner target/debug/examples/guard_cost
-datasets/compaction-evals/venv/bin/python -B -m scripts.record_replay \
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.record_replay \
   --runner target/debug/examples/guard_cost --library target/debug/libcompressllm_ffi.dylib
-python3 -B -m unittest scripts.test_record_replay
+python3 -B -m unittest research.scripts.test_record_replay
 ```

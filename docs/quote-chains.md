@@ -12,9 +12,9 @@ There is a hard limit to using the choice line alone. For every tool report we a
 
 ## What survived compaction
 
-The [experimental codec](../scripts/quote_chain.py) stores each original ordered list once. For each subsequent choice it records turn and line, document type, operation, the named predecessor and the selected position. The predecessor comes from the words on the page. It need not match the current selection. A position into the immutable list recovers the original recommender, region or vendor. Every recognized sentence must reconstruct exactly, including its bullet. Project applicability (local, foreign, unknown) and ruling (approved, proposed, rejected, unknown) can be amended independently. Three decimal digits encode the 12 field combinations and two positions from zero through four.
+The [experimental codec](../research/scripts/quote_chain.py) stores each original ordered list once. For each subsequent choice it records turn and line, document type, operation, the named predecessor and the selected position. The predecessor comes from the words on the page. It need not match the current selection. A position into the immutable list recovers the original recommender, region or vendor. Every recognized sentence must reconstruct exactly, including its bullet. Project applicability (local, foreign, unknown) and ruling (approved, proposed, rejected, unknown) can be amended independently. Three decimal digits encode the 12 field combinations and two positions from zero through four.
 
-The [rolling audit](../scripts/quote_chain_study.py) consumes the previous serialized quote section and the new turns. All 36 choices were captured, including 16 direct user turns, seven reports pasted by users and 13 tool reports. The five lists per history retained all vendor names, prices, original order, regions and recommenders. Up to six reports coexisted. Below, unresolved reports have no supplied ruling. The same ordinary records from each of three archived writers are reversibly packed as before. Only quote state feeds back into later updates.
+The [rolling audit](../research/scripts/quote_chain_study.py) consumes the previous serialized quote section and the new turns. All 36 choices were captured, including 16 direct user turns, seven reports pasted by users and 13 tool reports. The five lists per history retained all vendor names, prices, original order, regions and recommenders. Up to six reports coexisted. Below, unresolved reports have no supplied ruling. The same ordinary records from each of three archived writers are reversibly packed as before. Only quote state feeds back into later updates.
 
 | Representation | Within 1,024 cl100k tokens / 60 | Peak quote tokens | Peak combined | Total combined |
 | --- | ---: | ---: | ---: | ---: |
@@ -52,7 +52,7 @@ The best simple order matched exhaustive planning for each rule on these paths. 
 
 ## Put the saved reading errors back
 
-The [binding replay](../scripts/quote_binding.py) inserts the previous 78 controlled minutes readings at their corresponding 13 source addresses. This is a simulation using the unchanged choice lines. The original documents did not contain those minutes. Rotate six combinations of project and ruling by source so multiple readings coexist, let pasted meetings stand, and serialize again on every cycle. At each checkpoint independently change one tool occurrence's project to local or ruling to approved. All other facts must survive. Grade all five choices against a replay using the supplied true fields. Wrong means at least one topic excludes the truth. Open means every truth remains possible but some topic is ambiguous.
+The [binding replay](../research/scripts/quote_binding.py) inserts the previous 78 controlled minutes readings at their corresponding 13 source addresses. This is a simulation using the unchanged choice lines. The original documents did not contain those minutes. Rotate six combinations of project and ruling by source so multiple readings coexist, let pasted meetings stand, and serialize again on every cycle. At each checkpoint independently change one tool occurrence's project to local or ruling to approved. All other facts must survive. Grade all five choices against a replay using the supplied true fields. Wrong means at least one topic excludes the truth. Open means every truth remains possible but some topic is ambiguous.
 
 Eleven copied project strings were outside the four-project development inventory. Compare treating a mentioned, different string as foreign with leaving it unknown unless it appears in a supplied project registry. Either a known foreign project or a known rejection or proposal is sufficient to hold. This short circuit differs from the previous pilot which required both fields. It changes immediate mention-based accuracy from 70 to 71 of 78. The registry produced 69 of 78.
 
@@ -72,9 +72,9 @@ The registry converted many guesses to abstentions. It did little for the depend
 The tests need no dataset. Replay needs the cached generator, vocabulary, historical Git objects and receipts described in the [authority study](quote-authority.md). Both entry points block network connections.
 
 ```sh
-python3 -B -m unittest scripts.test_quote_chain
+python3 -B -m unittest research.scripts.test_quote_chain
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.quote_chain_study
-"$py" -B -m scripts.quote_binding
+"$py" -B -m research.scripts.quote_chain_study
+"$py" -B -m research.scripts.quote_binding
 ```

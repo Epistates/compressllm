@@ -2,7 +2,7 @@
 
 **Continuing a session and reapplying an old instruction require different evidence.** In a closed two-field simulation, observing a literal write that changed the value settled every subsequent literal replacement. A repeated value left 80 of 416 next answers uncertain. Reapplying an instruction to another starting state can still require knowing which field it originally assigned.
 
-The [previous study](occurrence.md) found that Qwen4 could miss the correct interpretation in both option orders. This [experiment](../scripts/occurrence_trace.py) compares keeping complete readings, keeping all legal programs, and reopening the source. An execution record is **privileged synthetic data** from a fixture, independent of the model. No real execution logs, reserved histories or production behavior are involved.
+The [previous study](occurrence.md) found that Qwen4 could miss the correct interpretation in both option orders. This [experiment](../research/scripts/occurrence_trace.py) compares keeping complete readings, keeping all legal programs, and reopening the source. An execution record is **privileged synthetic data** from a fixture, independent of the model. No real execution logs, reserved histories or production behavior are involved.
 
 ## Reapply the same instruction
 
@@ -12,7 +12,7 @@ Reuse the Sumi and Jay development panel. Each of 72 instructions has three scor
 * **Filter** drops programs contradicting the record. No surviving programs means abstain. Of four instructions whose true interpretation was absent, filtering exposed three contradictions and silently retained one error.
 * **Adaptive** begins with the eight binary conditional programs and rejection. Use the record first. If interpretations still differ, read the decision passage in both option orders. If they agree, constrain adoption and timing. If ambiguity remains, read both proposal clauses together to choose the assigned field. These model decisions can be wrong. The method uses 108 decision calls and 12 direction calls on this panel.
 * **Generated** replaces the independent record with a direct Qwen4 prediction at the fourth start. Only 30 of 72 records matched the fixture exactly. Treat this as a negative control.
-* **Reopen** asks Qwen4 for both pairs from the source at each scored start. The matched comparison adds the same record to each request. Direct reading must choose a pair. The [layout follow-up](../scripts/occurrence_order.py) moves that record to the beginning of the JSON object, keeping the same fields, instructions and schema.
+* **Reopen** asks Qwen4 for both pairs from the source at each scored start. The matched comparison adds the same record to each request. Direct reading must choose a pair. The [layout follow-up](../research/scripts/occurrence_order.py) moves that record to the beginning of the JSON object, keeping the same fields, instructions and schema.
 
 | Method | Later correct / 216 | Wrong | Unresolved | False permissions | Complete pairs / 36 | Calls | Model tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -72,14 +72,14 @@ The two local Qwen4 runs used temperature zero and reasoning off. The 288-reques
 Tests, plans and continuation need no data. Other commands use local [occurrence receipts](occurrence.md#reproduction-and-next-experiment) and the pinned tokenizer. Only explicit `--run` on the two study modules can fill missing local Qwen4 calls. The parent-only replay uses the transfer receipts. The audit additionally needs the earlier link and direction receipts.
 
 ```sh
-python3 -B -m unittest scripts.test_occurrence_trace
-python3 -B -m scripts.occurrence_trace --continuation
-python3 -B -m scripts.occurrence_trace --plan
-python3 -B -m scripts.occurrence_order --plan
+python3 -B -m unittest research.scripts.test_occurrence_trace
+python3 -B -m research.scripts.occurrence_trace --continuation
+python3 -B -m research.scripts.occurrence_trace --plan
+python3 -B -m research.scripts.occurrence_order --plan
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.occurrence_trace --offline
-"$py" -B -m scripts.occurrence_trace
-"$py" -B -m scripts.occurrence_order
-"$py" -B -m scripts.occurrence_trace --audit
+"$py" -B -m research.scripts.occurrence_trace --offline
+"$py" -B -m research.scripts.occurrence_trace
+"$py" -B -m research.scripts.occurrence_order
+"$py" -B -m research.scripts.occurrence_trace --audit
 ```

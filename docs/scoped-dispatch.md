@@ -6,7 +6,7 @@ This is an exploratory result from two fictional projects. We chose the next com
 
 ## Selecting evidence
 
-The [earlier screen](interpretation.md#qwen4-transfer-checkpoint) asked the model to interpret three messages and reproduce exact spans. It picked the right pair of positions 39/64 times. The [new comparison](../scripts/roster.py) instead numbers the original turns and matches the supplied project against their literal headers. Exactly two matching occurrences are required in chronological order. The fixture guarantees a roster followed by an instruction. No expected position or staff name enters selection. A missing or extra turn can break this contract, and a mislabeled or reversed pair can pass.
+The [earlier screen](interpretation.md#qwen4-transfer-checkpoint) asked the model to interpret three messages and reproduce exact spans. It picked the right pair of positions 39/64 times. The [new comparison](../research/scripts/roster.py) instead numbers the original turns and matches the supplied project against their literal headers. Exactly two matching occurrences are required in chronological order. The fixture guarantees a roster followed by an instruction. No expected position or staff name enters selection. A missing or extra turn can break this contract, and a mislabeled or reversed pair can pass.
 
 * With the original project input, the host selected 64/64 pairs. The reader received unmodified source strings.
 * Without that input, matching a single project name in the question selected 640/1,280 pairs correctly. The other 640 named both projects and the selector abstained. All live comparisons below use supplied scope.
@@ -29,7 +29,7 @@ Copying the roster also changes how the reader sees it. Generated fields appear 
 
 ## Assignment versus permission
 
-On the freeze probe the scoped reader always returned the correct person for an unrestricted handover. It never returned HOLD. To isolate why, the [follow-up](../scripts/dispatch.py) varied both the question and the output schema on identical evidence. We counted each of 32 distinct scoped packets once and tested four conditions after a handover, with neither restriction active, freeze only, audit only and both. Half the 128 decisions require HOLD. This denominator differs from the first comparison.
+On the freeze probe the scoped reader always returned the correct person for an unrestricted handover. It never returned HOLD. To isolate why, the [follow-up](../research/scripts/dispatch.py) varied both the question and the output schema on identical evidence. We counted each of 32 distinct scoped packets once and tested four conditions after a handover, with neither restriction active, freeze only, audit only and both. Half the 128 decisions require HOLD. This denominator differs from the first comparison.
 
 “Who” asks who receives the report. “Dispatch” explicitly asks whether to hold or send now and to whom. A single answer can be a name, HOLD or UNKNOWN. Separate fields request an action and a recipient if sent. A hold takes precedence over any accompanying name.
 
@@ -45,7 +45,7 @@ Explicit wording helped by 16 answers with a single field and hurt by four with 
 
 For the last row, Qwen4 classified freeze and audit activity from the question alone. The host combined those two values with the isolated writer's stop rule. A blocker vetoes the scoped reader's proposed recipient. An existing hold stands, and an indeterminate condition yields UNKNOWN unless the known inputs settle the rule. No event labels, expected actions or staff parser enter this path. The classifier got all eight distinct inputs right. Supplying the true states produced the same score. Eight of nine remaining errors were personal assignments.
 
-**One bad interpretation can spread.** In an [offline test](../scripts/test_roster.py), flipping one shared role policy from either to both allowed eight blocked decisions through when given concrete candidate names. A generated rule cannot serve as an authorization boundary.
+**One bad interpretation can spread.** In an [offline test](../research/scripts/test_roster.py), flipping one shared role policy from either to both allowed eight blocked decisions through when given concrete candidate names. A generated rule cannot serve as an authorization boundary.
 
 ## Cost and replay
 
@@ -56,13 +56,13 @@ The actual experiment shared identical requests across openings and arms. Beyond
 Use the pinned environment and local receipts from the [transfer checkpoint](interpretation.md#reproduce-and-stage-the-experiment). Each command defaults to offline replay. The plan needs only the original 64 replies and uses unresolved placeholders for the new writer. Report digest prefixes in order after the plan are `4978f72ab26a`, `6dfd07672b54` and `4b74637a6a82`.
 
 ```sh
-python3 -B -m unittest scripts.test_roster
+python3 -B -m unittest research.scripts.test_roster
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.roster --plan
-"$py" -B -m scripts.roster
-"$py" -B -m scripts.roster --dispatch
-"$py" -B -m scripts.roster --conditions
+"$py" -B -m research.scripts.roster --plan
+"$py" -B -m research.scripts.roster
+"$py" -B -m research.scripts.roster --dispatch
+"$py" -B -m research.scripts.roster --conditions
 ```
 
 Appending `--run` to one of the last three commands permits only that stage to fill missing local receipts. Each later stage verifies the prior reports. Raw data stays in the ignored results directory.

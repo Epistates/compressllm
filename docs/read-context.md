@@ -6,7 +6,7 @@ This development experiment asks whether the selector can use the user's complet
 
 ## Design
 
-The [pilot](../scripts/context_pilot.py) starts with the [same candidate windows, permissions and citation costs](semantic-pilot.md) as the previous study. The native replay sees the question stem alone. **Only the read-time selector sees the extra context.** The draft writers never see future questions, options or answers. This is an offline diagnostic with simulated host grants, outside the official benchmark protocol.
+The [pilot](../research/scripts/context_pilot.py) starts with the [same candidate windows, permissions and citation costs](semantic-pilot.md) as the previous study. The native replay sees the question stem alone. **Only the read-time selector sees the extra context.** The draft writers never see future questions, options or answers. This is an offline diagnostic with simulated host grants, outside the official benchmark protocol.
 
 For each observable request the original joint selector proposes one plan. Up to four more plans require the primary passage to contain one of the four highest scoring lexical lines. Plans with identical prompt blocks count once. No added context can change these candidates, grant access, alter a price or relax the cap. The lexical control scores the primary by weighted coverage of the input text. The frozen Ettin 32M ARM64 int8 reranker scores the same primary text paired with the same input. Both use the joint plan first for ties.
 
@@ -78,7 +78,7 @@ Use the [native replay prerequisites and isolated scoring environment](semantic-
 
 ```sh
 TOKENIZERS_PARALLELISM=false PYTHONPATH="datasets/compaction-evals/drift/src:$envdir/pilot/lib/python3.13/site-packages" \
-  "$replay" -B -m scripts.context_pilot --models /path/to/models \
+  "$replay" -B -m research.scripts.context_pilot --models /path/to/models \
   --library target/debug/libcompressllm_ffi.dylib --runner target/debug/examples/guard_cost
 ```
 

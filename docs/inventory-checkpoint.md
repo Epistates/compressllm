@@ -6,7 +6,7 @@ This development checkpoint tests two decisions separately. Can a model identify
 
 We used the [independent turn inventory](turn-inventory.md) with the same controlled insertions in CompactBench Practice 26–29. Each placement has 252 base questions, 252 with a preceding competing topic and 48 absent controls. Of these, 252 refer to established nicknames, 126 to reassignments, 126 to denials and 48 to absent names. A reassignment needs both the original turn and the correction. Repeating twelve names across variants, histories and placements gives correlated observations. This is a development diagnostic with synthetic labels. It does not score the original CompactBench tasks or measure whole-session quality.
 
-The [driver](../scripts/inventory_local.py) used local LM Studio with `qwen/qwen4-35b-a3b` (4-bit MLX), temperature 0, reasoning disabled, a strict JSON schema and a 256-token output cap. Up to four calls ran concurrently. We reused an answer wherever the full request matched, including across placements. All systems use the same Qwen4 reader. The reader sees the question and chronologically ordered text of returned user quotes, with no policy name, supplied phrase, slot numbers or labels. It still answers when no quotes arrive. A wrong answer on a missing source counts against end-to-end accuracy.
+The [driver](../research/scripts/inventory_local.py) used local LM Studio with `qwen/qwen4-35b-a3b` (4-bit MLX), temperature 0, reasoning disabled, a strict JSON schema and a 256-token output cap. Up to four calls ran concurrently. We reused an answer wherever the full request matched, including across placements. All systems use the same Qwen4 reader. The reader sees the question and chronologically ordered text of returned user quotes, with no policy name, supplied phrase, slot numbers or labels. It still answers when no quotes arrive. A wrong answer on a missing source counts against end-to-end accuracy.
 
 ## Selecting a phrase
 
@@ -65,9 +65,9 @@ Use the local development suite described in [the inventory setup](turn-inventor
 
 ```sh
 cargo build --locked --offline -p compressllm-core --features bpe --example turn_inventory --target-dir target
-python3 -B -m unittest scripts.test_inventory_local scripts.test_turn_inventory
+python3 -B -m unittest research.scripts.test_inventory_local research.scripts.test_turn_inventory
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.inventory_local --runner target/debug/examples/turn_inventory
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.inventory_local --runner target/debug/examples/turn_inventory
 ```
 
 The default command blocks network access in Python, rebuilds the retrieval plans, verifies the two sets of request and response digests and compares the aggregate report. On a machine without these responses, append `--run` to permit inference at 127.0.0.1 port 1234. Interrupted stages can resume. Completed stages refuse missing or altered responses. A new run can differ even at temperature zero.

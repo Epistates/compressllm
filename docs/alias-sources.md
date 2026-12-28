@@ -6,7 +6,7 @@ On four synthetic panels a seven-byte index entry per occurrence reached the sam
 
 ## What the host keeps
 
-The [offline index](../scripts/alias_lookup.py) assumes a host-owned, ordered list of eligible occurrences at one branch revision. Each entry contains a length byte and small fingerprints. It stores no target. The original semantic control proposes the project and rule. A warning reopens every rule on the proposed projects. We skip the entire check if that widening cannot change the set.
+The [offline index](../research/scripts/alias_lookup.py) assumes a host-owned, ordered list of eligible occurrences at one branch revision. Each entry contains a length byte and small fingerprints. It stores no target. The original semantic control proposes the project and rule. A warning reopens every rule on the proposed projects. We skip the entire check if that widening cannot change the set.
 
 We use the same case-folded word tokens as the previous study. One or two words require an exact match. For three or more, any equal-length window differing by at most one word triggers a warning. This is a controlled fault model. It does not infer synonyms, word reordering or intent.
 
@@ -18,7 +18,7 @@ The four-byte control uses up to three one-byte parts. The seven-byte fixed cont
 
 ## Results
 
-The [replay](../scripts/alias_sources.py) uses the original, stress and single-word alteration panels unchanged. A fourth panel crosses the two stress projects and four rules with six- and seven-word descriptions. One changed word admits all four rules. Two changed words explicitly denote an unrelated name. Two-record controls include a second possible match in both source orders. There are 214 distinct inputs and 412 labeled views in this panel. The labels impose the matching contract by design.
+The [replay](../research/scripts/alias_sources.py) uses the original, stress and single-word alteration panels unchanged. A fourth panel crosses the two stress projects and four rules with six- and seven-word descriptions. One changed word admits all four rules. Two changed words explicitly denote an unrelated name. Two-record controls include a second possible match in both source orders. There are 214 distinct inputs and 412 labeled views in this panel. The labels impose the matching contract by design.
 
 Each cell counts mean correct direct decisions over eight sets of 64 unrelated names. Every row below had zero wrong singletons and zero excluded target views. Budgets count additional source quotes per question.
 
@@ -59,7 +59,7 @@ The [independent turn inventory](turn-inventory.md) tests whether the journal an
 ```sh
 cargo build --locked --offline -p compressllm-core --features bpe --example alias_reads --target-dir target
 cargo test --locked --offline -p compressllm-core --features bpe --example alias_reads --test recovery
-python3 -B -m unittest scripts.test_alias_lookup scripts.test_project_resolve
-python3 -B -m scripts.alias_sources --runner target/debug/examples/alias_reads
-python3 -B -m scripts.alias_sources --runner target/debug/examples/alias_reads --lengths
+python3 -B -m unittest research.scripts.test_alias_lookup research.scripts.test_project_resolve
+python3 -B -m research.scripts.alias_sources --runner target/debug/examples/alias_reads
+python3 -B -m research.scripts.alias_sources --runner target/debug/examples/alias_reads --lengths
 ```

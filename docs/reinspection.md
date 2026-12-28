@@ -6,7 +6,7 @@ Two offline experiments extend the [source review audit](review-trace.md) on Com
 
 ## Repeated review of the original four histories
 
-Before each of four updates, spend a fixed allowance revisiting **prior** sources. Always retain the incoming material. The [scheduler](../scripts/reinspection.py) sees the prior user and tool lines in source order, their costs and how often it selected each occurrence. It sees no draft, question, grade or upcoming turn.
+Before each of four updates, spend a fixed allowance revisiting **prior** sources. Always retain the incoming material. The [scheduler](../research/scripts/reinspection.py) sees the prior user and tool lines in source order, their costs and how often it selected each occurrence. It sees no draft, question, grade or upcoming turn.
 
 - **Top** repeats the prior study's ranking by distinctive phrases. Name priority moves mentions of the introductory name ahead of other lines.
 - **Rotate** prioritizes lines with fewer visits, breaking ties by the same ranking.
@@ -32,7 +32,7 @@ The accumulated columns give credit if the needed sources appeared by that updat
 
 ## Same edits, different surviving obligations
 
-The [paired experiment](../scripts/survivors.py) starts from eleven reviewed opening rules with no subsequent amendment in the original panel. It takes every ordered pair within a history, giving 20 pairs. In both worlds the initial handoff knows the second rule and omits the first. The first rule applies in one world and a rejected proposal replaces it in the other. Everything after the opening is identical. We keep the original updates and append one user message at the end of each.
+The [paired experiment](../research/scripts/survivors.py) starts from eleven reviewed opening rules with no subsequent amendment in the original panel. It takes every ordered pair within a history, giving 20 pairs. In both worlds the initial handoff knows the second rule and omits the first. The first rule applies in one world and a rejected proposal replaces it in the other. Everything after the opening is identical. We keep the original updates and append one user message at the end of each.
 
 1. Withdraw the second rule.
 2. Describe its reinstatement on another project only.
@@ -81,8 +81,8 @@ The [follow-up experiment](retry-review.md) splits each allowance into two packe
 Use the [cached development environment](gaps.md#reproduce). The historical audit verifies the original panel and checks the top policy against the prior supplement results. The paired simulation uses edited copies of the four pinned histories. Both commands block network connections. Tests need no datasets.
 
 ```sh
-python3 -B -m unittest scripts.test_reinspection
+python3 -B -m unittest research.scripts.test_reinspection
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.reinspection
-datasets/compaction-evals/venv/bin/python -B -m scripts.survivors
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.reinspection
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.survivors
 ```

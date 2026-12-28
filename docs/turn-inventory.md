@@ -14,11 +14,11 @@ The [native replay](../crates/compressllm-core/examples/turn_inventory.rs) inges
 
 Each placement contained **1,240 user turns, 1,165 eligible**. The other 75 are outside the recoverable inventory. A lack of matches cannot rule out a name in those turns. The marker must survive in the bounded history index. The four openings cost 20 cl100k tokens total per placement. Early placement needed 327 eligibility probes, late placement 321. Those probes returned no text but require kernel scans. The experiment amortizes this work across requests at an unchanged snapshot.
 
-The [word index](../scripts/turn_inventory.py) is written from the original synthetic user messages independently of any extraction output. After restart it decodes only eligible rows and rebuilds frequency counts. It stores a two-byte word count followed by one or two fingerprint bytes per word. Across the four histories the two variants encoded 27,572 and 52,664 bytes before eligibility filtering. Eligible rows accounted for 26,519 and 50,708 bytes respectively, against 140,534 UTF-8 bytes of eligible sources. Figures exclude host occurrence metadata, temporary objects and the archive. The experiment assumes intact ordered records and trusted host scope. Fingerprints reveal equality and are unsuitable for privacy protection. Discard derived data when access changes.
+The [word index](../research/scripts/turn_inventory.py) is written from the original synthetic user messages independently of any extraction output. After restart it decodes only eligible rows and rebuilds frequency counts. It stores a two-byte word count followed by one or two fingerprint bytes per word. Across the four histories the two variants encoded 27,572 and 52,664 bytes before eligibility filtering. Eligible rows accounted for 26,519 and 50,708 bytes respectively, against 140,534 UTF-8 bytes of eligible sources. Figures exclude host occurrence metadata, temporary objects and the archive. The experiment assumes intact ordered records and trusted host scope. Fingerprints reveal equality and are unsuitable for privacy protection. Discard derived data when access changes.
 
 ## What the study asks
 
-The [replay](../scripts/inventory_replay.py) rotates twelve phrases across four treatments. Each treatment has 63 requests, including every single-word substitution for phrases of at least three words.
+The [replay](../research/scripts/inventory_replay.py) rotates twelve phrases across four treatments. Each treatment has 63 requests, including every single-word substitution for phrases of at least three words.
 
 - A name appeared on a turn with a missing receipt. Another ordinary turn without a name also lost its receipt.
 - A turn was acknowledged but the writer missed the name entirely.
@@ -60,8 +60,8 @@ Use the existing [development suite](working-state.md#routing-current-and-histor
 ```sh
 cargo build --locked --offline -p compressllm-core --features bpe --example turn_inventory --target-dir target
 cargo test --locked --offline -p compressllm-core --features bpe --example turn_inventory --example alias_reads --test recovery
-python3 -B -m unittest scripts.test_turn_inventory
+python3 -B -m unittest research.scripts.test_turn_inventory
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.inventory_replay --runner target/debug/examples/turn_inventory
-datasets/compaction-evals/venv/bin/python -B -m scripts.inventory_replay --runner target/debug/examples/turn_inventory --early
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.inventory_replay --runner target/debug/examples/turn_inventory
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.inventory_replay --runner target/debug/examples/turn_inventory --early
 ```

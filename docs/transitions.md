@@ -4,7 +4,7 @@
 
 The [dependency study](dependencies.md) found a shared failure across two menu orders. Both interpretations paired the right people with the right rules while assigning the wrong field. A conditional and its inverse can have identical fixed points. They do different things to a starting pair that violates the relationship. This study tests whether a model can recover that difference.
 
-The [experiment](../scripts/transition.py) freezes the new messages, expected transitions, requests, and scoring under `721dd89677ec80c4e5d51c59b347e2d03dda888bf1164a0e35983a603fa88978`. Two new pairs of names cross two styles of wording, four conditional edits, four literal edits and two rejected proposals. For each of 40 instructions, test all four combinations of the two recipients and two stop rules. Each prior is a concrete pair. There are 64 required changes, 64 already satisfied instructions and 32 rejected updates. This is a synthetic test of interpreting an edit, without retrieval, undo, earlier live links or tool permissions.
+The [experiment](../research/scripts/transition.py) freezes the new messages, expected transitions, requests, and scoring under `721dd89677ec80c4e5d51c59b347e2d03dda888bf1164a0e35983a603fa88978`. Two new pairs of names cross two styles of wording, four conditional edits, four literal edits and two rejected proposals. For each of 40 instructions, test all four combinations of the two recipients and two stop rules. Each prior is a concrete pair. There are 64 required changes, 64 already satisfied instructions and 32 rejected updates. This is a synthetic test of interpreting an edit, without retrieval, undo, earlier live links or tool permissions.
 
 An edit can leave everything alone or write one field as a function of the other. That gives nine possible behaviors. Because each field is binary, identifying the changed field also identifies its new value. Every single starting state distinguishes three groups of edits. Any pair distinguishes six or seven. Every triple separates all nine. These counts come from exhaustive enumeration. They assume accurate responses and this closed set of edits.
 
@@ -69,11 +69,11 @@ Use this small set to **score** a stored interpretation. The delta results cauti
 The plan, tests and design enumeration require no model or dataset. Replay uses the local receipts and tokenizer. Only an explicit `--run` permits loopback requests. Four-bit `qwen/qwen4-35b-a3b` at temperature zero with reasoning off used 68,260 input and 4,440 output tokens across 400 requests as reported by LM Studio. Receipt digest prefix `dba7bfed6c34`, sealed report `5538c1e65754`, offline audit `f894b5f30200`.
 
 ```sh
-python3 -B -m unittest scripts.test_transition
-python3 -B -m scripts.transition --plan
-python3 -B -m scripts.transition --design
+python3 -B -m unittest research.scripts.test_transition
+python3 -B -m research.scripts.transition --plan
+python3 -B -m research.scripts.transition --design
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.transition
-"$py" -B -m scripts.transition --audit
+"$py" -B -m research.scripts.transition
+"$py" -B -m research.scripts.transition --audit
 ```

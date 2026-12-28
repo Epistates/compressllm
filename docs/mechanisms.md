@@ -54,12 +54,12 @@ Inspect the actual rows before choosing a candidate. If a decision hinges on an 
 
 **The array gave a misleading estimate for exact edits.** In the rejected-proposal stress test with buffering and an accurate second reading, the eight rows suggested that edits cost one complete comparison out of 12 on average. The complementary eight suggested a gain of one. In the complete design the effect was zero. Every matched edit and replacement produced the same handoff bytes. The apparent effect came from the combination of opening length, representation and retained evidence. The array cannot distinguish C from ABD.
 
-Run the [script](../scripts/mechanisms.py) with the cached tokenizer. Append `--json` to inspect the 16 configurations, costs, family counts and contrasts under each condition.
+Run the [script](../research/scripts/mechanisms.py) with the cached tokenizer. Append `--json` to inspect the 16 configurations, costs, family counts and contrasts under each condition.
 
 ```sh
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.mechanisms
-python3 -B -m unittest scripts.test_mechanisms
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.mechanisms
+python3 -B -m unittest research.scripts.test_mechanisms
 ```
 
 ### What the controls actually do
@@ -116,7 +116,7 @@ The merge exception applied to a signature **alone**, with neither review nor te
 
 ### Retrospective design
 
-Run `python3 -B -m scripts.amendments` from the repository root. Add `--verify-local` to compare the [saved choices](../scripts/amendments.tsv) with the four local `compound-final-dev` reports. No model or tokenizer is needed. The reports used `qwen/qwen4-35b-a3b` and the development rules in `scripts/open_eval/compound_cases.py` at `c78f098`. No reserved examples enter the replay.
+Run `python3 -B -m research.scripts.amendments` from the repository root. Add `--verify-local` to compare the [saved choices](../research/scripts/amendments.tsv) with the four local `compound-final-dev` reports. No model or tokenizer is needed. The reports used `qwen/qwen4-35b-a3b` and the development rules in `scripts/open_eval/compound_cases.py` at `c78f098`. No reserved examples enter the replay.
 
 Each scenario had three initial rules and four repeated jobs. A job describes the presence or absence of three credentials. The TSV numbers jobs by adding the values 1, 2 and 4 for present credentials in the order below. The before and after vectors cover jobs 1 through 6. The history and reversed-choice vectors follow the four original job IDs in the jobs column. A means allow and B means block.
 
@@ -156,7 +156,7 @@ The count control sees the whole batch. It withholds every proposed flip if more
 
 ## Inferring where a change cannot apply
 
-Run `python3 -B -m scripts.change_boundary` and `python3 -B -m unittest scripts.test_change_boundary`. The [replay](../scripts/change_boundary.py) uses none of the manually assigned limits above. It separates what can be inferred from past outcomes from what an instrumented host could record during execution.
+Run `python3 -B -m research.scripts.change_boundary` and `python3 -B -m unittest research.scripts.test_change_boundary`. The [replay](../research/scripts/change_boundary.py) uses none of the manually assigned limits above. It separates what can be inferred from past outcomes from what an instrumented host could record during execution.
 
 ### What other jobs can establish
 

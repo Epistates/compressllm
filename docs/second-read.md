@@ -6,7 +6,7 @@ These are development diagnostics on the [101 previously annotated tickets](obli
 
 ## Identical evidence, different instructions
 
-The [first study](../scripts/second_read.py) sent all 619 bullets in 19 nonempty arrival cycles. Each prompt included the project and numbered text. It contained no benchmark questions, labels, prior handoff or earlier model verdict. We mapped each returned ID back to its ticket address. A target needs the right address and class. The 593 controls include decisions and tasks useful for other purposes. They count as extra flags for this specific index.
+The [first study](../research/scripts/second_read.py) sent all 619 bullets in 19 nonempty arrival cycles. Each prompt included the project and numbered text. It contained no benchmark questions, labels, prior handoff or earlier model verdict. We mapped each returned ID back to its ticket address. A target needs the right address and class. The 593 controls include decisions and tasks useful for other purposes. They count as extra flags for this specific index.
 
 | Pass | Correct / 26 | Wrong kind | Missing | Extra flags / 593 | Scope correct / 7 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -21,7 +21,7 @@ The source-only pass did find evidence absent from the [older handoffs](obligati
 
 ### A check on the nominated lines
 
-After seeing the direct results, we tried an [explicit action per line](../scripts/second_check.py). The model received the 57 direct nominations without their initial verdicts. For each one it had to choose no change, abolish a rule, set coverage, set a bound or require conduct. The grader still counts both lines missed at nomination.
+After seeing the direct results, we tried an [explicit action per line](../research/scripts/second_check.py). The model received the 57 direct nominations without their initial verdicts. For each one it had to choose no change, abolish a rule, set coverage, set a bound or require conduct. The grader still counts both lines missed at nomination.
 
 This check removed 26 of 33 extra flags, recovered three scope classifications and lost one standing rule and one limit. It cost 5,248 more input and 436 more output tokens on top of the direct pass (15,829 input and 590 output). Filtering candidates is much cheaper here than repeating the whole read. The second prompt and reduced evidence changed together. We cannot attribute the difference to either alone.
 
@@ -35,7 +35,7 @@ We changed each explicit mention of the workspace in the input bullets to Junipe
 | Alternative framing | 17 | 1 |
 | Explicit action on the same nominations | 15 | 0 |
 
-For the [ownership follow-up](../scripts/ticket_owner.py), we mixed lines from different projects and variants in batches of at most ten, with one variant per source per request. The model saw no active workspace, action, name catalog or answer options. It returned a verbatim project name or an empty string. The host checked for an exact occurrence and the grader required both correct names. All six nominated targets with no explicit name received an empty string. Two unnamed targets never reached this stage.
+For the [ownership follow-up](../research/scripts/ticket_owner.py), we mixed lines from different projects and variants in batches of at most ten, with one variant per source per request. The model saw no active workspace, action, name catalog or answer options. It returned a verbatim project name or an empty string. The host checked for an exact occurrence and the grader required both correct names. All six nominated targets with no explicit name received an empty string. Two unnamed targets never reached this stage.
 
 We added a parenthetical comparison with the other project before or after each explicitly named line. Both worlds now mention both projects. The simple first and last controls get the two project names from the grader. The last column also requires the correct local action from the prior check, reused across wordings.
 
@@ -67,8 +67,8 @@ Run from the repository root in the [cached environment](gaps.md#reproduce). Wit
 ```sh
 export PYTHONPATH=datasets/compaction-evals/drift/src
 python=datasets/compaction-evals/venv/bin/python
-"$python" -B -m unittest scripts.test_second_read
-"$python" -B -m scripts.second_read
-"$python" -B -m scripts.second_check
-"$python" -B -m scripts.ticket_owner
+"$python" -B -m unittest research.scripts.test_second_read
+"$python" -B -m research.scripts.second_read
+"$python" -B -m research.scripts.second_check
+"$python" -B -m research.scripts.ticket_owner
 ```

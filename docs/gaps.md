@@ -42,7 +42,7 @@ The seven occurrences without full credit or complete evidence still had at leas
 
 ## Does one extra line per ticket suffice?
 
-The [ticket diagnostic](../scripts/tickets.py) measures which original lines could be highlighted for a second inspection. It processes all 101 tickets across the four development histories, including tickets unrelated to the gaps. Each method sees only bullet text and source positions from the current cycle. Questions, answers, tags and review labels stay outside selection.
+The [ticket diagnostic](../research/scripts/tickets.py) measures which original lines could be highlighted for a second inspection. It processes all 101 tickets across the four development histories, including tickets unrelated to the gaps. Each method sees only bullet text and source positions from the current cycle. Questions, answers, tags and review labels stay outside selection.
 
 The distinctness rule measures the overlap of sets of consecutive word pairs with every line in other tickets using the Sørensen–Dice coefficient. It chooses the line with the smallest maximum overlap, breaking ties by character length and then source order. A control takes the longest line. Uniform random choice would expose 1.13 of the seven reviewed lines in expectation.
 
@@ -66,25 +66,25 @@ Ignoring exact duplicates also reached five of seven on the unchanged panel. Eve
 
 ## Reproduce
 
-The [citation table](../scripts/gaps.tsv) and previously verified [continuity panel](../scripts/continuity.tsv) suffice for the evidence counts. Run from the repository root.
+The [citation table](../research/scripts/gaps.tsv) and previously verified [continuity panel](../research/scripts/continuity.tsv) suffice for the evidence counts. Run from the repository root.
 
 ```sh
-python3 -B -m scripts.gaps
-python3 -B -m unittest scripts.test_continuity scripts.test_gaps
+python3 -B -m research.scripts.gaps
+python3 -B -m unittest research.scripts.test_continuity research.scripts.test_gaps
 ```
 
 The review used source and answer text with individual reader grades hidden until after annotation. Aggregate results from the prior study were already known. This was a single review with no independent adjudication. For buried constraints, each required option needs evidence. For scope, one row must explicitly terminate the rule or give the complete membership. We do not count language count alone as evidence of a localization requirement. These checks concern positive support. They cannot establish that the writer excluded every distractor.
 
 - Each source entry is a turn ID and a one-based line number separated by a dot. A plus joins successive changes to the same scope. Commas separate required parts.
 - Writer entries pair one-based draft and visible line numbers with a slash. Zero marks a missing line at that stage, including a carried line absent from a patch. A dash marks no match. A question mark flags a weaker qualifier and an exclamation mark flags a conflicting rule.
-- The optional [replay](../scripts/gap_replay.py) checks the exact source, question, draft and artifact fingerprint, matching draft and fitted lines, and the previous visible line for carry. It uses the original writer code at `c78f098`, the cached evaluator, tokenizer and completions. The evidence view prints local development text without reader grades. Verification also checks cached scope selections against the saved scores. A missing completion stops the replay.
+- The optional [replay](../research/scripts/gap_replay.py) checks the exact source, question, draft and artifact fingerprint, matching draft and fitted lines, and the previous visible line for carry. It uses the original writer code at `c78f098`, the cached evaluator, tokenizer and completions. The evidence view prints local development text without reader grades. Verification also checks cached scope selections against the saved scores. A missing completion stops the replay.
 
 ```sh
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B scripts/continuity.py --verify-local
-datasets/compaction-evals/venv/bin/python -B -m scripts.gaps --review
-datasets/compaction-evals/venv/bin/python -B -m scripts.gaps --verify-local
-datasets/compaction-evals/venv/bin/python -B -m scripts.tickets
+datasets/compaction-evals/venv/bin/python -B research/scripts/continuity.py --verify-local
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.gaps --review
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.gaps --verify-local
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.tickets
 ```
 
 ## Follow-up

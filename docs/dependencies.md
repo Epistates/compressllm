@@ -2,7 +2,7 @@
 
 ## Frozen development test
 
-The [previous comparison](revision-views.md) exposed both fields together when their meanings depended on each other. Only 1/8 coupled controls yielded the correct pair. This new [panel](../scripts/dependency_cases.py) isolates the interpretation step with supplied project scope and two public candidate names. Its [requests and scoring](../scripts/dependency.py) were frozen before inference under `3c503e7b9d9d943875319d5725e3460ea8efd889b9eea7681fd3b92be26086d4`.
+The [previous comparison](revision-views.md) exposed both fields together when their meanings depended on each other. Only 1/8 coupled controls yielded the correct pair. This new [panel](../research/scripts/dependency_cases.py) isolates the interpretation step with supplied project scope and two public candidate names. Its [requests and scoring](../research/scripts/dependency.py) were frozen before inference under `3c503e7b9d9d943875319d5725e3460ea8efd889b9eea7681fd3b92be26086d4`.
 
 The main comparison crosses two name pairs, two dependency directions, two initial values, two conditional mappings and both message orders. Each of the 32 groups has five histories. Start with an assignment and a conditional instruction. Change the independent field, reject that change, undo an accepted change or replace the conditional mapping. Each reference is live, so an earlier conditional must follow a later assignment. The 64 controls cover independent fields, missing evidence, cycles with two solutions or no solution, and cycles broken by an explicit override.
 
@@ -30,7 +30,7 @@ The primary score is about final values. A correct value can mask a mistaken sou
 
 The frozen comparison failed the decision criterion. Direct reading was more accurate than either structured approach. Of 50 distinct local requests, 39 returned “ignore”. The local arm scored zero on the 200 determinate histories. In the batch arm, none of the 148 conditional recipient labels or 120 unconditional rule labels were correct. Of its 55 correct final answers, 32 came from incorrect edit sequences. Supplying the correct conditional labels in hindsight improved batch accuracy to 120/224 and local to 112/224.
 
-We then tested three [exploratory presentation changes](../scripts/dependency_menu.py) on those same 50 distinct local inputs. First show the previously schema-only labels in the user message. Then describe each option in plain language and ask for a single letter. Lastly reverse the options assigned to A through J. The last two variants change both the display order and the letter mapping. The option descriptions were written after seeing the earlier failures and use the same domain vocabulary as the fixtures.
+We then tested three [exploratory presentation changes](../research/scripts/dependency_menu.py) on those same 50 distinct local inputs. First show the previously schema-only labels in the user message. Then describe each option in plain language and ask for a single letter. Lastly reverse the options assigned to A through J. The last two variants change both the display order and the letter mapping. The option descriptions were written after seeing the earlier failures and use the same domain vocabulary as the fixtures.
 
 | Method | Correct / 224 | Determinate / 200 | All five / 32 | False permissions | Unsupported guesses / 24 | Cold tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -47,7 +47,7 @@ Cold cost counts system and user text and canonical JSON responses in cl100k, ex
 
 ## What transferred
 
-**The perfect development result did not repeat.** We fixed a [transfer plan](../scripts/dependency_transfer.py) under `c1bc93f2120e3751fd6d1128ea723cfec61bba5ba4a3668b11188552e794212c` after seeing the two menu results. Ren and Jules replace the original candidates. All 25 source texts are new, including the order of clauses inside conditional statements. The same combination structure produces 112 histories. Only the two menu orders ran on this set, so we have no fresh direct-reader comparison.
+**The perfect development result did not repeat.** We fixed a [transfer plan](../research/scripts/dependency_transfer.py) under `c1bc93f2120e3751fd6d1128ea723cfec61bba5ba4a3668b11188552e794212c` after seeing the two menu results. Ren and Jules replace the original candidates. All 25 source texts are new, including the order of clauses inside conditional statements. The same combination structure produces 112 histories. Only the two menu orders ran on this set, so we have no fresh direct-reader comparison.
 
 | Plain-language menu | Source edits / 25 | Exact histories / 112 | All five / 16 | False permissions | Unsupported guesses |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -71,16 +71,16 @@ The [transition study](transitions.md) tested concrete starting values on fresh 
 The study made 722 local requests to four-bit `qwen/qwen4-35b-a3b` at temperature zero with reasoning off. The frozen screen used 498 distinct requests. The three local menus used 50 each. Transfer used 50 and target classification used 24. Plans and unit tests work without the data directory. Replaying requires the pinned tokenizer and local receipts. Each stage checks the request manifest and sealed responses. Report prefixes for the primary, reversed, transfer and direction stages are `b731e2773335`, `72ed4392a221`, `db6eac7a3e96` and `2f793ec2f081`.
 
 ```sh
-python3 -B -m unittest scripts.test_dependency
-python3 -B -m scripts.dependency --plan
+python3 -B -m unittest research.scripts.test_dependency
+python3 -B -m research.scripts.dependency --plan
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.dependency
-"$py" -B -m scripts.dependency --audit
+"$py" -B -m research.scripts.dependency
+"$py" -B -m research.scripts.dependency --audit
 for stage in visible letters reverse transfer direction; do
-  "$py" -B -m scripts.dependency --menu "$stage"
+  "$py" -B -m research.scripts.dependency --menu "$stage"
 done
-"$py" -B -m scripts.dependency --menu direction --audit
+"$py" -B -m research.scripts.dependency --menu direction --audit
 ```
 
 Only `--run` permits filling missing local replies for the selected stage. The two audits are offline. Transfer keeps its own manifest. The direction stage verifies the completed plain-language menus and transfer run before asking any new questions.

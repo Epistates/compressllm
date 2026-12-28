@@ -2,7 +2,7 @@
 
 A correct interpretation stored at intake beat every retrieval policy at the tightest budget. A wrong interpretation persisted even when a later amendment was read perfectly. **Keep the original evidence address and review the decisions that can still change the requested answer.** Reviewing only the amended sentence can leave a wrong predecessor untouched.
 
-This is an [offline simulation](../scripts/quote_reopen.py) on the four [quote histories](quote-chains.md), CompactBench Practice 2.0.1 seeds 26–29. It uses the same 13 tool choices, seven pasted meeting choices and ordinary records from three archived writers. No new model calls or held-out scores.
+This is an [offline simulation](../research/scripts/quote_reopen.py) on the four [quote histories](quote-chains.md), CompactBench Practice 2.0.1 seeds 26–29. It uses the same 13 tool choices, seven pasted meeting choices and ordinary records from three archived writers. No new model calls or held-out scores.
 
 ## What was compared
 
@@ -40,7 +40,7 @@ The remaining uncertainty is whether a real index finds **all** the governing wo
 Use the local caches and Git history described in the [quote study](quote-memory.md). The unit tests run without them.
 
 ```sh
-python3 -B -m unittest scripts.test_quote_reopen
+python3 -B -m unittest research.scripts.test_quote_reopen
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.quote_reopen
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.quote_reopen
 ```

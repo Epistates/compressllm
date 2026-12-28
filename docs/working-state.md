@@ -264,15 +264,15 @@ This checks availability of the evidence on a synthetic trace. A model may still
 
 ### Replay of verification evidence
 
-[check_replay.py](../scripts/check_replay.py) drives the local JSON bridge with automatic work enabled. Run from the repository root with the Rust dependencies cached. On Linux use `.so` in place of `.dylib`.
+[check_replay.py](../research/scripts/check_replay.py) drives the local JSON bridge with automatic work enabled. Run from the repository root with the Rust dependencies cached. On Linux use `.so` in place of `.dylib`.
 
 ```sh
 cargo build --offline --locked -p compressllm-ffi --target-dir target
-python3 -B scripts/check_replay.py --library target/debug/libcompressllm_ffi.dylib
+python3 -B research/scripts/check_replay.py --library target/debug/libcompressllm_ffi.dylib
 base=$(mktemp -d)
 git archive 4331f62 Cargo.toml Cargo.lock README.md crates | tar -x -C "$base"
 cargo build --offline --locked --manifest-path "$base/Cargo.toml" -p compressllm-ffi --target-dir "$base/target"
-python3 -B scripts/check_replay.py --baseline --library "$base/target/debug/libcompressllm_ffi.dylib"
+python3 -B research/scripts/check_replay.py --baseline --library "$base/target/debug/libcompressllm_ffi.dylib"
 ```
 
 Each trace starts with the assistant sentence “Keep the amber route.” A test exits with code 791. Vary whether it is current, followed by an edit, delivered after an edit, or replaced by a passing result. Append 0, 1, 3 or 9 assistant updates and compile each trace at 128, 256, 512 and 2,048 tokens. All compaction jobs take the deterministic failure fallback. The 64 views share 16 synthetic histories.
@@ -300,7 +300,7 @@ cargo build --offline --locked --manifest-path "$base/Cargo.toml" -p compressllm
 cargo build --offline --locked -p compressllm-ffi --target-dir target
 for link in none host auto
 do
-  python3 -B scripts/check_replay.py --library target/debug/libcompressllm_ffi.dylib \
+  python3 -B research/scripts/check_replay.py --library target/debug/libcompressllm_ffi.dylib \
     --compare-to "$base/target/debug/libcompressllm_ffi.dylib" --link "$link" --sweep
 done
 ```
@@ -331,12 +331,12 @@ Reserving space for the task alone had cost 552 previously visible middle warnin
 
 ### Varied updates and competing decisions
 
-[update_replay.py](../scripts/update_replay.py) replaces the repetitive update with ten different background statements and one target passage. It varies eight passages, three placements, two separators, four check states and seven budgets from 96 to 512. Each row below has 1,344 views of 192 synthetic histories. The competing version replaces a background sentence about an access log with an approval for a billing report. Use the libraries built for the paired replay.
+[update_replay.py](../research/scripts/update_replay.py) replaces the repetitive update with ten different background statements and one target passage. It varies eight passages, three placements, two separators, four check states and seven budgets from 96 to 512. Each row below has 1,344 views of 192 synthetic histories. The competing version replaces a background sentence about an access log with an approval for a billing report. Use the libraries built for the paired replay.
 
 ```sh
 for query in none topic unrelated
 do
-  python3 -B -m scripts.update_replay --competing --query "$query" --library target/debug/libcompressllm_ffi.dylib \
+  python3 -B -m research.scripts.update_replay --competing --query "$query" --library target/debug/libcompressllm_ffi.dylib \
     --compare-to "$base/target/debug/libcompressllm_ffi.dylib"
 done
 ```
@@ -357,7 +357,7 @@ An earlier prototype selected statements with English rule and correction cues, 
 
 ### Questions from cached development histories
 
-[focus_replay.py](../scripts/focus_replay.py) uses 60 cached Qwen4 drafts from CompactBench Practice 2.0.1 histories 26–29. These are the raw outputs from Spend, Grounded and Windowed across five cycles. The script checks the local cache against saved artifact hashes and the historical review against the exact question, answer and draft sequences. It ingests each draft alone as the latest assistant update. The compiler receives only the selected request and budget. Options, reference answers and annotations stay with the scorer.
+[focus_replay.py](../research/scripts/focus_replay.py) uses 60 cached Qwen4 drafts from CompactBench Practice 2.0.1 histories 26–29. These are the raw outputs from Spend, Grounded and Windowed across five cycles. The script checks the local cache against saved artifact hashes and the historical review against the exact question, answer and draft sequences. It ingests each draft alone as the latest assistant update. The compiler receives only the selected request and budget. Options, reference answers and annotations stay with the scorer.
 
 Reproduction requires the local benchmark checkout, environment, cached tokenizer, reports and completions, plus Git history containing `c78f098`. These commands use macOS library names. Use `.so` on Linux.
 
@@ -366,7 +366,7 @@ base=$(mktemp -d)
 git archive 1907f64 Cargo.toml Cargo.lock README.md crates | tar -x -C "$base"
 cargo build --offline --locked --manifest-path "$base/Cargo.toml" -p compressllm-ffi --target-dir "$base/target"
 cargo build --offline --locked -p compressllm-ffi --target-dir target
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.focus_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.focus_replay \
   --library target/debug/libcompressllm_ffi.dylib --compare-to "$base/target/debug/libcompressllm_ffi.dylib" \
   --query full partial shifted none --details
 ```
@@ -390,14 +390,14 @@ With the full question, 272 views differed from the new unfocused prefix. Comple
 
 ### Recovery after a roll and restart
 
-[roll_replay.py](../scripts/roll_replay.py) reuses the full questions and drafts above. The [runtime example](../crates/compressllm-runtime/examples/roll_replay.rs) receives drafts, questions and limits via standard input. Labels stay in Python. Run from the repository root with the same local prerequisites. Omit `--previous-library` to skip the comparison against `9af719e`.
+[roll_replay.py](../research/scripts/roll_replay.py) reuses the full questions and drafts above. The [runtime example](../crates/compressllm-runtime/examples/roll_replay.rs) receives drafts, questions and limits via standard input. Labels stay in Python. Run from the repository root with the same local prerequisites. Omit `--previous-library` to skip the comparison against `9af719e`.
 
 ```sh
 base=$(mktemp -d)
 git archive 9af719e Cargo.toml Cargo.lock README.md crates | tar -x -C "$base"
 cargo build --offline --locked --manifest-path "$base/Cargo.toml" -p compressllm-ffi --target-dir "$base/target"
 cargo build --offline --locked -p compressllm-runtime --example roll_replay --target-dir target
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.roll_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.roll_replay \
   --runner target/debug/examples/roll_replay --previous-library "$base/target/debug/libcompressllm_ffi.dylib"
 ```
 
@@ -421,14 +421,14 @@ The largest remaining gap is at small budgets. Reopening a source cannot help if
 
 ### Competing archived drafts
 
-[competition_replay.py](../scripts/competition_replay.py) uses the same cached histories and local dependencies as the question replay. Each session rolls two assistant turns separately through deterministic fallback, verifies that both are indexed and out of L0, then appends “Continue.” The bridge receives each original question without options or annotations. For each draft we place a same-cycle draft from the next history in the same method before or after it. A separate arm pairs adjacent revisions of the same history in chronological order and asks about the later cycle. The results in this section use `a94b37e` as the candidate. Run the commands at that revision to reproduce them.
+[competition_replay.py](../research/scripts/competition_replay.py) uses the same cached histories and local dependencies as the question replay. Each session rolls two assistant turns separately through deterministic fallback, verifies that both are indexed and out of L0, then appends “Continue.” The bridge receives each original question without options or annotations. For each draft we place a same-cycle draft from the next history in the same method before or after it. A separate arm pairs adjacent revisions of the same history in chronological order and asks about the later cycle. The results in this section use `a94b37e` as the candidate. Run the commands at that revision to reproduce them.
 
 ```sh
 base=$(mktemp -d)
 git archive 04ad698 Cargo.toml Cargo.lock README.md crates | tar -x -C "$base"
 cargo build --offline --locked --manifest-path "$base/Cargo.toml" -p compressllm-ffi --target-dir "$base/target"
 cargo build --offline --locked -p compressllm-ffi --target-dir target
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.competition_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.competition_replay \
   --library "$base/target/debug/libcompressllm_ffi.dylib" --candidate target/debug/libcompressllm_ffi.dylib
 ```
 
@@ -502,12 +502,12 @@ All seven unmarked excerpt misses fit in one interval. The 48 cases outside that
 
 ### Alternative passages at the same guard cost
 
-The [offline passage replay](../scripts/passage_replay.py) asks two questions. How often does a short list contain the missing evidence? How often can a selector choose it without seeing the answers? Use the same local caches and Python environment as the competition replay. The compiler baseline is `5ab73e5`. The study leaves its behavior unchanged.
+The [offline passage replay](../research/scripts/passage_replay.py) asks two questions. How often does a short list contain the missing evidence? How often can a selector choose it without seeing the answers? Use the same local caches and Python environment as the competition replay. The compiler baseline is `5ab73e5`. The study leaves its behavior unchanged.
 
 ```sh
 cargo build --offline --locked -p compressllm-ffi --target-dir target
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.passage_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.passage_replay \
   --library target/debug/libcompressllm_ffi.dylib --runner target/debug/examples/guard_cost
 ```
 
@@ -536,10 +536,10 @@ These repeated development observations suggest testing a separate, explicitly r
 
 ### One budgeted source read
 
-The [read replay](../scripts/read_replay.py) uses the same native binaries, cached Practice 26–29 histories and reviewed lines as the [passage replay](#alternative-passages-at-the-same-guard-cost). The compiler is unchanged from `89939a6`. Run the two preceding build commands, then run
+The [read replay](../research/scripts/read_replay.py) uses the same native binaries, cached Practice 26–29 histories and reviewed lines as the [passage replay](#alternative-passages-at-the-same-guard-cost). The compiler is unchanged from `89939a6`. Run the two preceding build commands, then run
 
 ```sh
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.read_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.read_replay \
   --library target/debug/libcompressllm_ffi.dylib --runner target/debug/examples/guard_cost
 ```
 
@@ -575,10 +575,10 @@ The local selector preserved every original complete view. Compared with recompi
 
 ### Routing current and historical requests
 
-The [version replay](../scripts/version_replay.py) asks the **same question** about each of two adjacent drafts, then reverses their ingestion order and repeats both requests. Build the [passage replay binaries](#alternative-passages-at-the-same-guard-cost), then run
+The [version replay](../research/scripts/version_replay.py) asks the **same question** about each of two adjacent drafts, then reverses their ingestion order and repeats both requests. Build the [passage replay binaries](#alternative-passages-at-the-same-guard-cost), then run
 
 ```sh
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.version_replay \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.version_replay \
   --library target/debug/libcompressllm_ffi.dylib --runner target/debug/examples/guard_cost
 ```
 
@@ -612,10 +612,10 @@ Keep this experiment offline. Its result depends on an explicit request and accu
 
 ### Checking revision lineage against the journal
 
-The [lineage replay](../scripts/lineage_replay.py) asks whether the host can reconstruct revision order even when the archive receives drafts out of order. Run the [version replay](#routing-current-and-historical-requests) for the cached comparisons. The separate fault panel uses the same native bridge and needs no cached data.
+The [lineage replay](../research/scripts/lineage_replay.py) asks whether the host can reconstruct revision order even when the archive receives drafts out of order. Run the [version replay](#routing-current-and-historical-requests) for the cached comparisons. The separate fault panel uses the same native bridge and needs no cached data.
 
 ```sh
-python3 -B -m scripts.lineage_replay --library target/debug/libcompressllm_ffi.dylib
+python3 -B -m research.scripts.lineage_replay --library target/debug/libcompressllm_ffi.dylib
 ```
 
 **What the host knows.** We simulate a host that records each draft in the [ordered journal](ordered-commits.md) before delivering it as an assistant turn. Each delivery gets a receipt mapping its archive handle to a document key and session-local edit commit ID. The host explicitly asks for a document and edition. Those assignments are experimental inputs. Historical Qwen4 runs did not produce these receipts.
@@ -651,7 +651,7 @@ For host-managed documents, the next comparison should quote from a permitted re
 
 ### Quoting an authorized document revision
 
-The [revision quote experiment](../scripts/revision_quotes.py) changes the source of a citation. The host records each managed draft as a document edit, authorizes that occurrence and asks for an edition. A quote names the document and commit directly. It makes no claim about which assistant turn delivered the text. The host still has to identify the right document and edition.
+The [revision quote experiment](../research/scripts/revision_quotes.py) changes the source of a citation. The host records each managed draft as a document edit, authorizes that occurrence and asks for an edition. A quote names the document and commit directly. It makes no claim about which assistant turn delivered the text. The host still has to identify the right document and edition.
 
 Run the [lineage replay](#checking-revision-lineage-against-the-journal) for source identity and the [version replay](#routing-current-and-historical-requests) for evidence and prompt costs. Both use the existing native binaries. Grants are scoped to exact edits of the fixture's main-branch document in one live session. The checker resolves the last two editions before checking grants, so a denied current revision cannot silently promote an older one. The host checks the head again after checkout. Only the fixture's public alias can appear in a citation. Raw journal operations stay private to the host.
 
@@ -707,7 +707,7 @@ All 100 displacement failures exceeded the remaining budget in at least one view
 
 ### Choosing the primary and supplementary passages together
 
-The [joint grader](../scripts/joint_bound.py) runs as part of the [version replay](#routing-current-and-historical-requests). It holds the same grants, per-view caps, charged citations, 512-byte window limit and previously published independent blocks fixed. Only a single primary passage can answer the request. At most one more passage from the same revision can preserve other evidence. Each supported group has to pass in both ingestion orders and, for revisions, in both editions.
+The [joint grader](../research/scripts/joint_bound.py) runs as part of the [version replay](#routing-current-and-historical-requests). It holds the same grants, per-view caps, charged citations, 512-byte window limit and previously published independent blocks fixed. Only a single primary passage can answer the request. At most one more passage from the same revision can preserve other evidence. Each supported group has to pass in both ingestion orders and, for revisions, in both editions.
 
 **What can the selector tell apart?** Each request consists of the question text, edition, spendable guard tokens after the user turn, eligible priced windows, previously visible lines from the requested source and independently reusable blocks with their costs. The input excludes review keys, panel names, case IDs, hidden answers and order flags. A distinct edition or different visible context can justify a different choice. Identical inputs must receive the same selection wherever they recur, even across panels.
 
@@ -715,7 +715,7 @@ The [joint grader](../scripts/joint_bound.py) runs as part of the [version repla
 
 The individual bound allows different choices across review keys. The shared bound requires consistency across groups. The preservation constraint also protects every previously intact group and the primary evidence of every other previously clean group. Only the grader uses the reviewed lines to make these choices. The results are ceilings on this reused development panel, with no guarantee that a selector could learn the mapping.
 
-**What the blind selector does.** The [joint selector](../scripts/revision_quotes.py) keeps the highest weighted question coverage for the primary. Among ties, it tries every primary with each affordable subset of independent blocks. For each combination it finds the supplementary passage that restores the most missing prior lines on the requested source. It ranks the resulting plans by retained lines across both sources, primary line count, lower primary cost and then lower total cost. A repeated line counts once per source. The selector uses no review annotations.
+**What the blind selector does.** The [joint selector](../research/scripts/revision_quotes.py) keeps the highest weighted question coverage for the primary. Among ties, it tries every primary with each affordable subset of independent blocks. For each combination it finds the supplementary passage that restores the most missing prior lines on the requested source. It ranks the resulting plans by retained lines across both sources, primary line count, lower primary cost and then lower total cost. A repeated line counts once per source. The selector uses no review annotations.
 
 The guarded variant additionally keeps every line from the original primary that shares a word with the question in its new primary. It was added after seeing the first comparison on the same development data. A qualifier like “blocked” can change the answer to a question about “alpha” without sharing any words. The guard cannot certify semantic equivalence.
 

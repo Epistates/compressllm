@@ -4,9 +4,9 @@
 
 ## Method
 
-The [replay](../scripts/search_pilot.py) keeps the reviewed drafts, authorizations, historical editions, citation prices, 512-byte windows, independent blocks and per-view caps fixed. It passes the question and the visible choice texts to the selector at read time. No labels enter ranking. Repeated requests with the same visible context receive the same plan. As before, the 948 groups with complete reviewed support come from four reused histories and three writers. Another 648 groups lack complete support.
+The [replay](../research/scripts/search_pilot.py) keeps the reviewed drafts, authorizations, historical editions, citation prices, 512-byte windows, independent blocks and per-view caps fixed. It passes the question and the visible choice texts to the selector at read time. No labels enter ranking. Repeated requests with the same visible context receive the same plan. As before, the 948 groups with complete reviewed support come from four reused histories and three writers. Another 648 groups lack complete support.
 
-The joint reference maximizes question coverage and resolves ties by retention across both sources. The old shortlist includes this reference and up to four plans anchored to the highest scoring question lines. The [guard](../scripts/context_search.py) imposes three conditions on a replacement.
+The joint reference maximizes question coverage and resolves ties by retention across both sources. The old shortlist includes this reference and up to four plans anchored to the highest scoring question lines. The [guard](../research/scripts/context_search.py) imposes three conditions on a replacement.
 
 1. Retain every adjacent word pair from the question that appeared in the reference primary. Matches count within a single source line.
 2. Keep each previously visible requested-source line that the reference retained. It can remain in the primary or move to the supplementary quote.
@@ -14,7 +14,7 @@ The joint reference maximizes question coverage and resolves ties by retention a
 
 This allows a generic question word to disappear. It also allows a phrase to survive on another line with a different meaning. A qualifier without a lexical match can still disappear.
 
-The expanded search considers **every eligible primary**. For each, the [completion routine](../scripts/revision_quotes.py) chooses a single plan under the original joint retention objective. It tests all independent block subsets. Supplementary quotes covering identical subsets of prior lines are interchangeable for that objective, so the search keeps the cheapest representative and resolves remaining ties in source order. This pruning applies only to supplementary quotes. The search ranks the resulting plans by coverage of the complete request, then the original retention and cost criteria.
+The expanded search considers **every eligible primary**. For each, the [completion routine](../research/scripts/revision_quotes.py) chooses a single plan under the original joint retention objective. It tests all independent block subsets. Supplementary quotes covering identical subsets of prior lines are interchangeable for that objective, so the search keeps the cheapest representative and resolves remaining ties in source order. This pruning applies only to supplementary quotes. The search ranks the resulting plans by coverage of the complete request, then the original retention and cost criteria.
 
 ## Development results
 
@@ -39,7 +39,7 @@ The final expansion starts from that guarded plan. It requires a strict coverage
 
 ## Free-form stress test
 
-The [handwritten panel](../scripts/freeform_reads.py) has eight scenarios outside the benchmark. Each asks the same question about two different subjects, with both rule and condition required. Each document also has a distractor about a meeting calendar. Reverse the order of the two rule blocks and repeat at two budgets. The tighter budget fits the more expensive complete rule. The second adds an independent receipt and exactly its cost. The grader verifies that every individual view has a feasible intact plan and checks the selected quotes against the source bytes.
+The [handwritten panel](../research/scripts/freeform_reads.py) has eight scenarios outside the benchmark. Each asks the same question about two different subjects, with both rule and condition required. Each document also has a distractor about a meeting calendar. Reverse the order of the two rule blocks and repeat at two budgets. The tighter budget fits the more expensive complete rule. The second adds an independent receipt and exactly its cost. The grader verifies that every individual view has a feasible intact plan and checks the selected quotes against the source bytes.
 
 A pair passes only if the selector preserves the right rule and condition, excludes the other rule, and keeps any independent receipt for **both subjects in both orders**. There are 16 such pairs and 64 views per treatment. The question-only control has identical inputs for opposite obligations, so it cannot pass a pair. This is a synthetic diagnostic. We inspected initial results on these fixtures before adding the phrase guard.
 
@@ -60,12 +60,12 @@ The free-form test needs only the native guard estimator. Run from the repositor
 
 ```sh
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
-python3 -B -m scripts.search_pilot --runner target/debug/examples/guard_cost
+python3 -B -m research.scripts.search_pilot --runner target/debug/examples/guard_cost
 ```
 
 For both panels use the [cached version replay prerequisites](working-state.md#routing-current-and-historical-requests). The lexical study needs no model files.
 
 ```sh
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.search_pilot \
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.search_pilot \
   --runner target/debug/examples/guard_cost --library target/debug/libcompressllm_ffi.dylib
 ```

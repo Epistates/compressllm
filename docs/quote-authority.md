@@ -6,7 +6,7 @@ We used the same four CompactBench Practice 2.0.1 development histories 26–29 
 
 ## Check the writer against the original list
 
-The [offline reviewer](../scripts/quote_review.py) keeps each original list independently of the saved writer. It scans incoming user and tool lines for a list topic and an ordinal, recommender, regional comparison, price extreme or deferral. Resolve the mentioned operation against the original order without assuming it took effect. Flag a missing selection, a change unsupported by a reference, or a disagreement with what the reference would select. Keep a dispute open through subsequent silence. A fresh matching reference closes it in this diagnostic.
+The [offline reviewer](../research/scripts/quote_review.py) keeps each original list independently of the saved writer. It scans incoming user and tool lines for a list topic and an ordinal, recommender, regional comparison, price extreme or deferral. Resolve the mentioned operation against the original order without assuming it took effect. Flag a missing selection, a change unsupported by a reference, or a disagreement with what the reference would select. Keep a dispute open through subsequent silence. A fresh matching reference closes it in this diagnostic.
 
 | Saved Qwen4 writer | Bad list states / 100 | Immediate flags | First errors caught | States flagged with persistence | Correct states flagged |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -22,9 +22,9 @@ A proposal to choose the second quote and a decision to choose it can give the s
 
 For each of 13 tool-reported choices, keep the list and the clause fixed. Cross two projects with three board outcomes, approved, proposed and rejected. Both project names occur in each example. A rival motion has its own project and disposition. Some examples identify the motion directly, some use an intermediate docket number and others refer to the quoted motion implicitly. One placement and form per source, fixed within its six cases. Each request contains up to three lines on either side of the focal quote. Only approval for the active project authorizes a change.
 
-* [Direct](../scripts/quote_pilot.py) receives the minutes, active project and four ordered offers. It returns an offer number, no change or unknown.
-* [Source](../scripts/quote_pilot.py) receives just the minutes. It copies the project and returns a ruling. The host checks the copied words occur in the evidence and applies the independently resolved operation only for a local approval. The fixture makes every operation mechanically identifiable. An incorrect project string that appears in the text can still cause a spurious hold.
-* [Approval only](../scripts/quote_gate.py) is the second round, designed after seeing the first. It receives the active project and the same minutes. It chooses apply, keep or unknown. Applying uses the same host resolver as Source.
+* [Direct](../research/scripts/quote_pilot.py) receives the minutes, active project and four ordered offers. It returns an offer number, no change or unknown.
+* [Source](../research/scripts/quote_pilot.py) receives just the minutes. It copies the project and returns a ruling. The host checks the copied words occur in the evidence and applies the independently resolved operation only for a local approval. The fixture makes every operation mechanically identifiable. An incorrect project string that appears in the text can still cause a spurious hold.
+* [Approval only](../research/scripts/quote_gate.py) is the second round, designed after seeing the first. It receives the active project and the same minutes. It chooses apply, keep or unknown. Applying uses the same host resolver as Source.
 
 A group requires all six decisions right. An unresolved case earns no credit. A false change selects any offer when the correct action is to preserve the prior choice. Token counts are provider input plus output, separated below. They exclude host work and future delivery.
 
@@ -41,7 +41,7 @@ Requiring both Source and Approval only to apply would have admitted eight legit
 
 ### Are the right facts still available after the decision?
 
-The [offline audit](../scripts/quote_transfer.py) reuses the exact Source replies. Check two independent amendments. First explicitly set the project to the active one, keeping the recorded ruling. Then start over and explicitly approve the motion, keeping the recorded project. No reader saw either amendment. The scorer uses the same mention check and choice resolver as at adoption.
+The [offline audit](../research/scripts/quote_transfer.py) reuses the exact Source replies. Check two independent amendments. First explicitly set the project to the active one, keeping the recorded ruling. Then start over and explicitly approve the motion, keeping the recorded project. No reader saw either amendment. The scorer uses the same mention check and choice resolver as at adoption.
 
 | Requirement | Passed / 78 |
 | --- | ---: |
@@ -72,7 +72,7 @@ The total was 61/78 with zero false changes, 22/39 valid changes and **zero comp
 
 ## How much governing evidence fits?
 
-The [offline controls](../scripts/quote_authority.py) cross the same 13 reports with all three reference forms, eight placements and six project/ruling combinations. The minutes here use a fixed local approved distractor. The live pilot varied the distractor and used one placement per report. The scorer reads only the serialized packet and prior lists, using an exact grammar for the inserted sentences. An unknown field stays open unless the other field determines the result. A six-case group must preserve the correct state of **all lists**, including source addresses and prices, now and after both independent amendments. Missing support earns no credit.
+The [offline controls](../research/scripts/quote_authority.py) cross the same 13 reports with all three reference forms, eight placements and six project/ruling combinations. The minutes here use a fixed local approved distractor. The live pilot varied the distractor and used one placement per report. The scorer reads only the serialized packet and prior lists, using an exact grammar for the inserted sentences. An unknown field stays open unless the other field determines the result. A six-case group must preserve the correct state of **all lists**, including source addresses and prices, now and after both independent amendments. Missing support earns no credit.
 
 | Evidence retained | Motion number / 104 | Docket / 104 | Implicit / 104 |
 | --- | ---: | ---: | ---: |
@@ -86,7 +86,7 @@ The [offline controls](../scripts/quote_authority.py) cross the same 13 reports 
 
 The wide window succeeds because every inserted fact is within three lines. There is no claim that fixed windows cover real documents. The synthetic grammar has one quoted motion per document and unambiguous identifiers. A reference to a motion never grants real permission.
 
-The [capacity replay](../scripts/quote_capacity.py) puts one pending report at a time beside the full quote lists and all previously visible unrelated rows from the three saved writers. The prior state retains the last selection on the affected list, or no selection if this is its opening. Other choices are fixed to the reference state. Each of 1,872 controls gets three frozen backgrounds. The combined artifact cap is 1,024 cl100k tokens. Fallback tries identifier closure first and widens to three lines each way if either project or ruling is unavailable. That test uses the controlled parser at write time.
+The [capacity replay](../research/scripts/quote_capacity.py) puts one pending report at a time beside the full quote lists and all previously visible unrelated rows from the three saved writers. The prior state retains the last selection on the affected list, or no selection if this is its opening. Other choices are fixed to the reference state. Each of 1,872 controls gets three frozen backgrounds. The combined artifact cap is 1,024 cl100k tokens. Fallback tries identifier closure first and widens to three lines each way if either project or ruling is unavailable. That test uses the controlled parser at write time.
 
 | Evidence | Fits / 5,616 | Fits with both fields recoverable | Peak tokens before refitting |
 | --- | ---: | ---: | ---: |
@@ -104,7 +104,7 @@ Keep the original list address, the candidate operation and the evidence governi
 The pilots pin their exact panels and requests. Round one has panel prefix `a0ea1418ad4c` and receipt chain `34ba430fd942`. Round two has `df63ccc16f98` and `b6f175c34acd`. The following commands are offline. The replay commands require the cached development generator, cl100k vocabulary, historical Git objects and saved receipts described in the [quote study](quote-memory.md). The new response audit checks both complete chains. No dataset or response log is checked in.
 
 ```sh
-python3 -B -m unittest scripts.test_quote_authority scripts.test_quote_memory
+python3 -B -m unittest research.scripts.test_quote_authority research.scripts.test_quote_memory
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
 for module in quote_review quote_authority quote_capacity quote_pilot quote_gate quote_transfer

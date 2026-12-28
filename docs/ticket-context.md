@@ -6,7 +6,7 @@ Two offline studies use CompactBench Practice 26–29. The first replays the [lo
 
 ## 1. What changed when other tickets changed?
 
-In the earlier project swap, explicit mentions of the active project in ticket bullets became Juniper. The active workspace stayed fixed. For this [paired audit](../scripts/ticket_context.py), exclude the **entire ticket** if any of its bullets changed. Also exclude packets with no edit. That leaves 42 of 101 tickets in 16 cycles, with 254 unchanged bullets and seven annotated rules. Their text, order and integer IDs stayed fixed. The surrounding tokens and potentially their offsets changed.
+In the earlier project swap, explicit mentions of the active project in ticket bullets became Juniper. The active workspace stayed fixed. For this [paired audit](../research/scripts/ticket_context.py), exclude the **entire ticket** if any of its bullets changed. Also exclude packets with no edit. That leaves 42 of 101 tickets in 16 cycles, with 254 unchanged bullets and seven annotated rules. Their text, order and integer IDs stayed fixed. The surrounding tokens and potentially their offsets changed.
 
 | Matched comparison | Different verdict / 254 | Different verdict on a rule / 7 | Newly correct kinds | Previously correct kinds lost |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,7 +37,7 @@ Costs include the whole input and output of every selected saved request. The or
 
 Every ticket title names the active project here, including all eight target rules without an explicit project name in their bullet. The title is absent from the original model request. Its component can be misleading. For instance, the invoice generator ticket in history 28 exempts the auth gateway. A system that inherits the project needs an independent reason to trust that association. The title alone conveys no authority.
 
-The [correction simulation](../scripts/ticket_refresh.py) distinguishes two dependencies. A response was generated from an ordered packet of addressed lines under fixed instructions, schema, model and active workspace. Applying an individual result may also depend on the ticket's current project. We simulated a project change, a correction to the first line, and both together for each ticket independently. We conservatively check the project for every line. These are dependency checks, with no assumption that corrected text always changes the answer.
+The [correction simulation](../research/scripts/ticket_refresh.py) distinguishes two dependencies. A response was generated from an ordered packet of addressed lines under fixed instructions, schema, model and active workspace. Applying an individual result may also depend on the ticket's current project. We simulated a project change, a correction to the first line, and both together for each ticket independently. We conservatively check the project for every line. These are dependency checks, with no assumption that corrected text always changes the answer.
 
 - With one packet per cycle, changing a line invalidated 6,049 row results summed over 101 independent trials. Checking just the edited row would have reused 5,948 results from changed packets. This includes negative decisions.
 - Changing just the project left the prompt unchanged in all 101 trials. A prompt-only check would have missed the changed project binding for all 619 affected rows. The old response can remain historical evidence.
@@ -65,8 +65,8 @@ The optimizer enumerates contiguous segments. A packet covering m tickets at cos
 Use the [pinned local environment](gaps.md#reproduce). Both commands block network connections. The first requires the exact 93 saved first-study receipts and checkpoint `bb5878325c2b`. The second needs only the development generator and cached tokenizer. Unit tests need no receipts or datasets.
 
 ```sh
-python3 -B -m unittest scripts.test_ticket_context
+python3 -B -m unittest research.scripts.test_ticket_context
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.ticket_context
-datasets/compaction-evals/venv/bin/python -B -m scripts.ticket_refresh
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.ticket_context
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.ticket_refresh
 ```

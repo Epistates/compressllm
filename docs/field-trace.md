@@ -6,7 +6,7 @@ We replayed Spend, Grounded and Windowed on CompactBench Practice 2.0.1 historie
 
 ## Failure locations
 
-The [replay](../scripts/field_trace.py) verified all 1,131 original probe results against the sealed reader responses and original artifact hashes. The evidence audit covers 864 of them. It excludes entity questions, abstention probes and the open-ticket enumeration. Every row below counts a writer answering one question at one cycle. A miss includes partial credit. The three right columns partition the misses.
+The [replay](../research/scripts/field_trace.py) verified all 1,131 original probe results against the sealed reader responses and original artifact hashes. The evidence audit covers 864 of them. It excludes entity questions, abstention probes and the open-ticket enumeration. Every row below counts a writer answering one question at one cycle. A miss includes partial credit. The three right columns partition the misses.
 
 | Question family | Audited | Full credit | Incomplete before packing | Dropped in packing | Visible but missed |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -41,7 +41,7 @@ Trace each writer, history and question key separately. Continue across adjacent
 
 ## Can those records coexist?
 
-The [new packing pass](../scripts/refit.py) sees the two assemblies, with no questions, answers, review labels or prior grades. Decode both lists of records. Keep the original records in order, including their multiplicities. Reinsert omitted records at the end of their sections, recomputing initials after every change to avoid ambiguous references. Try the entire set first. On overflow, try one addition at a time in uncapped assembly order or shortest body first. Reuse the [reversible table layouts](evidence.md) and recount the whole rendered text including its header. A result must decode to the intended records. This preserves the row contents and relative order of the baseline, while changing the visible notation.
+The [new packing pass](../research/scripts/refit.py) sees the two assemblies, with no questions, answers, review labels or prior grades. Decode both lists of records. Keep the original records in order, including their multiplicities. Reinsert omitted records at the end of their sections, recomputing initials after every change to avoid ambiguous references. Try the entire set first. On overflow, try one addition at a time in uncapped assembly order or shortest body first. Reuse the [reversible table layouts](evidence.md) and recount the whole rendered text including its header. A result must decode to the intended records. This preserves the row contents and relative order of the baseline, while changing the visible notation.
 
 | Packing | Complete snapshots / 60 | Extra records | Covered / 864 | Total cl100k tokens |
 | --- | ---: | ---: | ---: | ---: |
@@ -75,6 +75,6 @@ Test whether a writer can discover missing obligations at the opening and at eac
 Use the [cached development environment](gaps.md#reproduce) with Git history at `c78f098`, the pinned tokenizer and saved Qwen4 completions. The replay regenerates only four development seeds and rejects mismatched reports, changed inputs, missing cached calls and network connections. It prints aggregate counts. The tests use no dataset.
 
 ```sh
-python3 -B -m unittest scripts.test_field_trace
-PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m scripts.field_trace
+python3 -B -m unittest research.scripts.test_field_trace
+PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python -B -m research.scripts.field_trace
 ```

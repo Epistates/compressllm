@@ -2,7 +2,7 @@
 
 ## Frozen development protocol
 
-The [previous study](scoped-dispatch.md) corrected 64 false permissions after we had already seen those mistakes. This follow-up tests whether separate rule application helps on new assignments and amendments. The [fixture generator](../scripts/revision_cases.py), requests, scoring functions and reference answers were frozen before inference under `9ec9459d1362adeb2487314c1c55b3f8fe785d793dd10d69bfc3abe85bac40b8`.
+The [previous study](scoped-dispatch.md) corrected 64 false permissions after we had already seen those mistakes. This follow-up tests whether separate rule application helps on new assignments and amendments. The [fixture generator](../research/scripts/revision_cases.py), requests, scoring functions and reference answers were frozen before inference under `9ec9459d1362adeb2487314c1c55b3f8fe785d793dd10d69bfc3abe85bac40b8`.
 
 The unit of evaluation is one project history with six subsequent questions. Cross two projects with three assignments (two people unrelated to either lead and the role itself), two starting rules and six endings. Those endings are a handover alone, an amendment, a rejected amendment, an amendment followed by undo, a release-specific exemption and a new personal recipient. Each includes an unrelated project turn. The six questions vary only restriction status, including two with missing information. The answer key specifies 180 holds, 180 named recipients and 72 indeterminate outcomes. The two projects have distinct wording and exemptions. These factors are confounded.
 
@@ -52,7 +52,7 @@ Better condition recognition can expose previously hidden errors in the rule. Th
 
 ### Exploratory follow-up
 
-After inspecting the errors, we ran [60 more requests](../scripts/revision_controls.py). In one control, replace the six known person names with reversible IDs in order of appearance. Translate the resulting recipient ID back within that history only. Separately, ask for one of nine paired condition values. These were tests on the same examples.
+After inspecting the errors, we ran [60 more requests](../research/scripts/revision_controls.py). In one control, replace the six known person names with reversible IDs in order of appearance. Translate the resulting recipient ID back within that history only. Separately, ask for one of nine paired condition values. These were tests on the same examples.
 
 | Approach | Correct / 432 | All six / 72 | False permissions | Unsupported sends | Tokens |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -73,13 +73,13 @@ The main run used 1,020 loopback requests to four-bit `qwen/qwen4-35b-a3b`, temp
 The plans and tests need no receipts. Offline replay checks the local provider manifests, responses and sealed reports. Their digest prefixes are `d0f243b651b3` and `6e2175ea5436`. Only an explicit `--run` permits the corresponding stage to contact LM Studio. Controls require the completed main stage.
 
 ```sh
-python3 -B -m unittest scripts.test_revision
-python3 -B -m scripts.revision --plan
-python3 -B -m scripts.revision_controls --plan
+python3 -B -m unittest research.scripts.test_revision
+python3 -B -m research.scripts.revision --plan
+python3 -B -m research.scripts.revision_controls --plan
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.revision
-"$py" -B -m scripts.revision --audit
-"$py" -B -m scripts.revision_controls
-"$py" -B -m scripts.revision_controls --audit
+"$py" -B -m research.scripts.revision
+"$py" -B -m research.scripts.revision --audit
+"$py" -B -m research.scripts.revision_controls
+"$py" -B -m research.scripts.revision_controls --audit
 ```

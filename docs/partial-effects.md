@@ -6,7 +6,7 @@
 
 The [previous experiment](execution-traces.md#continue-the-same-session) found that a single observed value change settled every later literal write in a two-field binary grammar. With three input values, a static value of 1 and a standing mapping from inputs (0, 1, 2) to outputs (1, 1, 2) agree at the first two inputs. Observing a change from 0 to 1 cannot tell us what will happen at 2. An unchanged output does not establish that a rule expired.
 
-The [replay](../scripts/effect_study.py) varies the number of values per field. Keep only first writes changing the written value, observe the result fully and ask every possible next write. Count each program once per write sequence, with a canonical starting tuple of zeros. Independently relabeling values in each field recovers any other start and permutes the same function family. Multiplying the binary counts by four reproduces the earlier 416 questions.
+The [replay](../research/scripts/effect_study.py) varies the number of values per field. Keep only first writes changing the written value, observe the result fully and ask every possible next write. Count each program once per write sequence, with a canonical starting tuple of zeros. Independently relabeling values in each field recovers any other start and permutes the same function family. Multiplying the binary counts by four reproduces the earlier 416 questions.
 
 | Values | Answered correctly | Unresolved | Snapshot errors |
 | --- | ---: | ---: | ---: |
@@ -20,7 +20,7 @@ The snapshot treats every current value as fixed and answers every question. The
 
 The host knows the values before and immediately after one instruction. That instruction can be rejected, assign a literal, or apply a deterministic function of one other field once or continuously. There can be at most one active rule. All later edits are ordered, explicit, single-field literal writes. A write to a rule's target ends it even if the value repeats. Writes are known even when their result fields are missing.
 
-The [compact state](../scripts/partial_effects.py) retains the current values assuming no live rule, a flag for whether that interpretation is still viable, and one alternative per possible input and target. Each alternative stores only observed input-output pairs. If adoption changed a value, that field is the only possible target. An unchanged adoption leaves every direction open.
+The [compact state](../research/scripts/partial_effects.py) retains the current values assuming no live rule, a flag for whether that interpretation is still viable, and one alternative per possible input and target. Each alternative stores only observed input-output pairs. If adoption changed a value, that field is the only possible target. An unchanged adoption leaves every direction open.
 
 1. Apply the known write to the stored values. Every alternative targeting that field collapses to the static interpretation.
 2. If a trusted result field differs from the static value, discard static and every alternative with a different target. For each surviving link to the observed field, record its output at its current input. Remove inconsistent links.
@@ -62,6 +62,6 @@ The [typed reminder study](obligation-replay.md) tests which lifetime facts the 
 No model, dataset, tokenizer or third-party packages are required. Production and reserved histories are untouched.
 
 ```sh
-python3 -B -m scripts.effect_study
-python3 -B -m unittest scripts.test_partial_effects
+python3 -B -m research.scripts.effect_study
+python3 -B -m unittest research.scripts.test_partial_effects
 ```

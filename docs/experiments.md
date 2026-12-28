@@ -2,13 +2,13 @@
 
 For the latest sequence, see [ordered quotes](quote-memory.md), [authority](quote-authority.md), [disputed choices](quote-chains.md) and [selective reopening](quote-reopening.md). These are development studies. Follow each page's data requirements before trying to reproduce a cached result.
 
-Start with [which decisions survive the whole session](decision-reliability.md) for the strongest results across branches, the Qwen4 checkpoint and the next experiment. Run `python3 -B -m scripts.robustness` to replay the five-cycle comparisons without a model or dataset downloads. The [earlier synthesis](research.md) traces individual answer paths and missing evidence.
+Start with [which decisions survive the whole session](decision-reliability.md) for the strongest results across branches, the Qwen4 checkpoint and the next experiment. Run `python3 -B -m research.scripts.robustness` to replay the five-cycle comparisons without a model or dataset downloads. The [earlier synthesis](research.md) traces individual answer paths and missing evidence.
 
 The [interpretation pilot](interpretation.md) compares all eight combinations of question visibility, original evidence and fallback. Its offline audit checks which decisions become impossible when record fields disappear together.
 
 The [one-update screen](futures.md#first-experiment-with-one-update) checks decisions against full history, an opening memory plus a new event, and the rewritten memory alone. A [common reader](futures.md#reading-saved-handoffs-with-one-model) can compare saved handoffs across writers. The larger branching pilot follows four continuations through five updates.
 
-The [evidence audit](gaps.md) traces 20 persistent gaps through cached drafts, fitted summaries and reader answers. Run `python3 -B -m scripts.gaps` for the dataset-free counts. The [scope study](scope.md) separates missing rules from errors that persist even when the summary lists the right components.
+The [evidence audit](gaps.md) traces 20 persistent gaps through cached drafts, fitted summaries and reader answers. Run `python3 -B -m research.scripts.gaps` for the dataset-free counts. The [scope study](scope.md) separates missing rules from errors that persist even when the summary lists the right components.
 
 The [ticket study](obligations.md) tracks 26 obligations across two writers. Ten of twelve withdrawal events had a verified source link. Neither writer explicitly preserved an ending in its draft.
 

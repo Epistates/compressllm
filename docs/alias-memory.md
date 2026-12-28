@@ -8,7 +8,7 @@ These are offline mechanism tests. The vocabulary and grammar were written with 
 
 ## Resolve scope before choosing a rule
 
-The [resolver](../scripts/project_resolve.py) uses the current request, offered addresses and ordered reads. Its scope control recognizes a narrow grammar for a single question, excluded asides and reporting teams. It reopens the rule when a correction or alternative introduces unfamiliar wording. “The freeze, I mean the shipping pause” might be a restatement. Eliminating the first option would assume a change. A bare project correction preserves the rule.
+The [resolver](../research/scripts/project_resolve.py) uses the current request, offered addresses and ordered reads. Its scope control recognizes a narrow grammar for a single question, excluded asides and reporting teams. It reopens the rule when a correction or alternative introduces unfamiliar wording. “The freeze, I mean the shipping pause” might be a restatement. Eliminating the first option would assume a change. A bare project correction preserves the rule.
 
 The meaning control adds two required sets of words per rule, such as a small quantity and an audience. A unique match needs a word from each set. This supervised control illustrates what a semantic selector could contribute. It cannot interpret arbitrary clauses, and it missed all eight distant descriptions on the second panel.
 
@@ -20,7 +20,7 @@ The meaning control adds two required sets of words per rule, such as a small qu
 | Reopen on disagreement | 305 | 200 | 0 | 220 | 0 | 240 |
 | Reopen on any recorded name | 265 | 160 | 0 | 260 | 0 | 280 |
 
-The [second panel](../scripts/project_stress.py) uses two new projects, four rules and eight choices. It includes restatements, replacements, partial alternatives and unrelated details. In the conflict cases the same input permits the earlier alias binding or the literal meaning. In the reuse cases the earlier binding agrees with the words, but the same name can now mean any of four rules. These are constructed failure scenarios with equal weight per labeled view.
+The [second panel](../research/scripts/project_stress.py) uses two new projects, four rules and eight choices. It includes restatements, replacements, partial alternatives and unrelated details. In the conflict cases the same input permits the earlier alias binding or the literal meaning. In the reuse cases the earlier binding agrees with the words, but the same name can now mean any of four rules. These are constructed failure scenarios with equal weight per labeled view.
 
 | Stress, 160 inputs and 232 views | Exact sets | Direct correct | Wrong | Deferred | Excluded | Checks to settle all |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -34,9 +34,9 @@ One output must cover every label for its visible input. Exclusions count all om
 
 ## Compact the warning
 
-The [replay](../scripts/alias_replay.py) keeps read addresses for explicit topic transfers. It removes alias strings from the interpretation step. For each question the host can retain the proposed set or widen it to every rule on the proposed projects. Widening cannot remove a candidate or introduce a new confident decision. It cannot repair a missing project.
+The [replay](../research/scripts/alias_replay.py) keeps read addresses for explicit topic transfers. It removes alias strings from the interpretation step. For each question the host can retain the proposed set or widen it to every rule on the proposed projects. Widening cannot remove a candidate or introduce a new confident decision. It cannot repair a missing project.
 
-The [filter](../scripts/alias_memory.py) stores a one-byte header and a bit array. The header identifies the probe count, matching mode and occupied phrase lengths. The host case-folds words, ignores punctuation and indexes up to the first six tokens of each name. Queries inspect all contiguous windows of those lengths. Unindexable punctuation-only aliases cause universal deferral of the rule. An empty string means no alias. Long names can trigger on their prefix alone.
+The [filter](../research/scripts/alias_memory.py) stores a one-byte header and a bit array. The header identifies the probe count, matching mode and occupied phrase lengths. The host case-folds words, ignores punctuation and indexes up to the first six tokens of each name. Queries inspect all contiguous windows of those lengths. Unindexable punctuation-only aliases cause universal deferral of the rule. An empty string means no alias. Long names can trigger on their prefix alone.
 
 Each key sets four or eleven bit positions. Inserting other keys never clears a bit. With intact bytes and the same tokenization, an indexed phrase must trigger on an exact occurrence. Collisions cost coverage. This guarantee requires recording the original alias before eviction and keeping the warning available on the right branch. The filter has no integrity protection and is unsuitable as a permission boundary or as a way to conceal sensitive names.
 
@@ -72,13 +72,13 @@ out=$(mktemp -d)
 for panel in project_blind project_stress; do
   python3 -B -m scripts.$panel > "$out/$panel.jsonl"
   for policy in verify scope meaning agree guard; do
-    python3 -B -m scripts.project_resolve "$policy" < "$out/$panel.jsonl" > "$out/$policy.jsonl"
+    python3 -B -m research.scripts.project_resolve "$policy" < "$out/$panel.jsonl" > "$out/$policy.jsonl"
     python3 -B -m scripts.$panel --score "$out/$policy.jsonl"
   done
 done
-python3 -B -m scripts.project_stress --edits > "$out/edits.jsonl"
-python3 -B -m scripts.project_resolve guard < "$out/edits.jsonl" > "$out/guard.jsonl"
-python3 -B -m scripts.project_stress --edits --score "$out/guard.jsonl"
-python3 -B -m unittest scripts.test_project_resolve
-python3 -B -m scripts.alias_replay
+python3 -B -m research.scripts.project_stress --edits > "$out/edits.jsonl"
+python3 -B -m research.scripts.project_resolve guard < "$out/edits.jsonl" > "$out/guard.jsonl"
+python3 -B -m research.scripts.project_stress --edits --score "$out/guard.jsonl"
+python3 -B -m unittest research.scripts.test_project_resolve
+python3 -B -m research.scripts.alias_replay
 ```

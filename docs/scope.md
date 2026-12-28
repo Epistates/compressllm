@@ -18,7 +18,7 @@ We replayed all 52 conditional scope questions from CompactBench Practice 2.0.1 
 
 Across all 186 membership answers the reader added 91 components and omitted 88. With an exact list, that fell to 24 extras and six omissions across 25 wrong answers. Extra selections and missed members can coexist. Of 68 failed membership answers, **43 already lacked a single exact list**. Preserving the list and recording withdrawals explicitly remain the first priorities.
 
-The [audit](../scripts/scope.py) classifies all artifacts before reading selections. We reviewed the wording used by these writers and encoded a small set of literal patterns for six rules. The 18 component names come from the union of membership options. Exact means one positive target list matching the accepted member set with no conflicting exclusions or unqualified termination. An active list is one presented as active in the summary. It may itself be stale. Date presence checks the requested literal in common formats and does not establish uniqueness.
+The [audit](../research/scripts/scope.py) classifies all artifacts before reading selections. We reviewed the wording used by these writers and encoded a small set of literal patterns for six rules. The 18 component names come from the union of membership options. Exact means one positive target list matching the accepted member set with no conflicting exclusions or unqualified termination. An active list is one presented as active in the summary. It may itself be stale. Date presence checks the requested literal in common formats and does not establish uniqueness.
 
 The audit reproduced 196 prior positive-support judgments before counting answers. These cover all 52 questions for three writers and ten gap occurrences for four others. They check whether the required evidence was present. No independent annotation validates the roles of incorrect options.
 
@@ -45,7 +45,7 @@ Keeping each reply's extra count fixed and spreading it uniformly across its inc
 
 ## A blinded comparison ready for later
 
-**No inference has run on this comparison.** The [pilot](../scripts/scope_pilot.py) isolates a single question in the benchmark reader prompt. It takes two incorrect options appearing exactly once each, one on another active list and one in ordinary text. Swap the names in the summary and independently swap the two option positions. Every group has four requests. All preserve the target line, correct choices, name frequencies and cl100k token counts for both artifact and user prompt. Each must pass the evidence classifier again with exactly the intended role change.
+**No inference has run on this comparison.** The [pilot](../research/scripts/scope_pilot.py) isolates a single question in the benchmark reader prompt. It takes two incorrect options appearing exactly once each, one on another active list and one in ordinary text. Swap the names in the summary and independently swap the two option positions. Every group has four requests. All preserve the target line, correct choices, name frequencies and cl100k token counts for both artifact and user prompt. Each must pass the evidence classifier again with exactly the intended role change.
 
 The primary panel takes the earliest eligible cycle per answer version, breaking ties by original request hash and option indices. Eleven of 18 versions qualify across four histories. This gives 44 requests. After freezing that comparison we checked coverage against the cached answers. Its versions contain 21 of the 24 extras, but only four match the specific active name and version being tested.
 
@@ -58,11 +58,11 @@ For each group compare how often the reader picks the two distractors. The prima
 Use the same local cache, evaluator and historical writer revision as the [gap replay](gaps.md). These commands never submit requests. Missing inputs, changed summaries, score mismatches and pilot fingerprint changes stop the relevant checks.
 
 ```sh
-python3 -B -m unittest scripts.test_continuity scripts.test_gaps scripts.test_scope
+python3 -B -m unittest research.scripts.test_continuity research.scripts.test_gaps research.scripts.test_scope
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.scope
-datasets/compaction-evals/venv/bin/python -B -m scripts.scope_pilot --coverage
-datasets/compaction-evals/venv/bin/python -B -m scripts.scope_pilot --export | shasum -a 256
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.scope
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.scope_pilot --coverage
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.scope_pilot --export | shasum -a 256
 ```
 
 The JSONL export hashes to `13bd3a25db55455ff60053feb346c2dd00fd1f4db990a35010d5f095275aeb71`. Each request contains only an opaque content ID, messages and response schema. Keep it local. The default command checks the two frozen panels without opening reader replies. The optional `--score replies.jsonl` expects one row per unique ID in any order, shaped like `{"id":"<id>","response":{"Q1":["B","C"]}}`. Missing, duplicate, unknown and out-of-range answers fail validation. Keep inference paused until explicitly authorized.

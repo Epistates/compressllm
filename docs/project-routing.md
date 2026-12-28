@@ -8,7 +8,7 @@ This follows the [two-passage study](paired-reads.md). The questions and their p
 
 An address is a project and a rule. We pair Practice histories 26–29 whenever they share two reviewed rule names. Five project pairs qualify. Each pair has four valid addresses. We exchange projects and rules across the same request forms, including corrections within one question. Prior reads carry a project, a rule and sometimes a previously accepted alias. These records are supplied to the experiment. Their collection cost and reliability in real conversations are unknown.
 
-The [router](../scripts/project_route.py) sees the two catalogs, the prompt and the earlier reads in order. It sees no source text, answer options, hidden target, experiment type or indication of corrupted state. It returns a set of possible addresses. A singleton causes a read. Larger sets defer the read. Narrowing this set grants no access.
+The [router](../research/scripts/project_route.py) sees the two catalogs, the prompt and the earlier reads in order. It sees no source text, answer options, hidden target, experiment type or indication of corrupted state. It returns a set of possible addresses. A singleton causes a read. Larger sets defer the read. Narrowing this set grants no access.
 
 Three examples illustrate why the association between fields matters.
 
@@ -41,7 +41,7 @@ The independent grader computes the fewest field checks needed for exact resolut
 
 ## Does the selected project supply clean evidence?
 
-The [source trial](../scripts/project_pilot.py) separately fixes the correct address. It reads both histories through the final cycle. We added three terminal cancellations beyond the earlier question-based annotations. The test replaces each reviewed competing note with a new instruction for the other active project, removing the previous disclaimer. An assertion rejects any candidate retaining that wording. The two copied-note layouts also label the original instruction with both its subject and its recipient, reversing their order between layouts. These are derived transcripts. The experiment recomputes byte ranges and charges the native guard for each actual line, its workspace, turn, role and citation.
+The [source trial](../research/scripts/project_pilot.py) separately fixes the correct address. It reads both histories through the final cycle. We added three terminal cancellations beyond the earlier question-based annotations. The test replaces each reviewed competing note with a new instruction for the other active project, removing the previous disclaimer. An assertion rejects any candidate retaining that wording. The two copied-note layouts also label the original instruction with both its subject and its recipient, reversing their order between layouts. These are derived transcripts. The experiment recomputes byte ranges and charges the native guard for each actual line, its workspace, turn, role and citation.
 
 We search for the canonical rule name, newest lines first, and repeat with the two workspace orders reversed. A complete trail contains every reviewed instruction and amendment on its original occurrence. An isolated trail also excludes the competing line and all evidence from another workspace. Non-authoritative acknowledgments can consume budget. Each column below contains 40 views, which reuse 20 project-pair and target combinations in both orders.
 
@@ -62,7 +62,7 @@ Combining conservative routing with at most one simulated check and the subject 
 
 ## Blinded model comparison
 
-The [offline export](../scripts/project_blind.py) emits one JSON line per distinct input sorted by the digest of the visible payload. It omits labels, source occurrence IDs and fault indicators. For a future trial present the task, history, question and four choices independently. The output should be a nonempty set of plausible zero-based indices. Keep the ID outside the model exchange. Store one prediction per line with fields `id` and `indices`. The scorer rejects missing, duplicated or unknown IDs and malformed choices. The scorer never runs a model.
+The [offline export](../research/scripts/project_blind.py) emits one JSON line per distinct input sorted by the digest of the visible payload. It omits labels, source occurrence IDs and fault indicators. For a future trial present the task, history, question and four choices independently. The output should be a nonempty set of plausible zero-based indices. Keep the ID outside the model exchange. Store one prediction per line with fields `id` and `indices`. The scorer rejects missing, duplicated or unknown IDs and malformed choices. The scorer never runs a model.
 
 Measure wrong singletons and excluded targets alongside coverage. A multi-answer prediction can defer a decision while still eliminating the correct target. The conservative control reproduced 205 exact candidate sets out of 305 inputs and excluded zero targets. Its next meaningful improvement is to reduce checks without adding exclusions. Reusing these templates for training and testing would contaminate that comparison.
 
@@ -73,9 +73,9 @@ The source audit requires the [local development suite](working-state.md#routing
 ```sh
 cargo build --locked --offline -p compressllm-core --example guard_cost --target-dir target
 PYTHONPATH=datasets/compaction-evals/drift/src datasets/compaction-evals/venv/bin/python \
-  -B -m scripts.project_pilot --runner target/debug/examples/guard_cost
-python3 -B -m unittest scripts.test_project_pilot
-python3 -B -m scripts.project_blind > target/project-requests.jsonl
+  -B -m research.scripts.project_pilot --runner target/debug/examples/guard_cost
+python3 -B -m unittest research.scripts.test_project_pilot
+python3 -B -m research.scripts.project_blind > target/project-requests.jsonl
 # Once predictions exist locally
-python3 -B -m scripts.project_blind --score target/project-predictions.jsonl
+python3 -B -m research.scripts.project_blind --score target/project-predictions.jsonl
 ```

@@ -2,7 +2,7 @@
 
 **Every historical draft and every reviewed change fit together at 1,024 tokens. Nine stale assertions survived too.** Preserving evidence protects against destructive edits. A reader still has to resolve the conflict. Expanding the experiment to all reviewed obligations exposed a separate limit. Even with perfect knowledge of which lines were missing and of future budgets, the best retention schedule lost ten of 95 source occurrences.
 
-The [experiment](../scripts/evidence.py) uses cached Qwen4 handoffs from Practice 26–29. It introduces no new model responses. The two writers share four histories. The controls are synthetic and the layouts were developed on these data. Results measure storage, exact recovery and order. They say nothing about whether a model will take the correct action.
+The [experiment](../research/scripts/evidence.py) uses cached Qwen4 handoffs from Practice 26–29. It introduces no new model responses. The two writers share four histories. The controls are synthetic and the layouts were developed on these data. Results measure storage, exact recovery and order. They say nothing about whether a model will take the correct action.
 
 ## Keep the draft and expose the disagreement
 
@@ -88,5 +88,5 @@ Use the [pinned local replay](gaps.md). The driver verifies both the frozen rule
 ```sh
 python3 -B -m unittest discover -s scripts
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.evidence
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.evidence
 ```

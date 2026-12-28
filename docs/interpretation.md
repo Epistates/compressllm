@@ -20,7 +20,7 @@ The frozen compact-only arm could deliver **420/1,280** later requests. The othe
 
 ### What the saved replies reveal
 
-The [post-hoc audit](../scripts/transfer_audit.py) also inspected the five raw fields before citation validation. The stop condition was correct on 64/64, the original lead on 58, the approver on 54, the personal versus role assignment on 51 and the archivist on 39. All 25 wrong archivist predictions were Lee. The fixtures use few names and two projects. We cannot infer whether names, order or the other project's roster caused this pattern.
+The [post-hoc audit](../research/scripts/transfer_audit.py) also inspected the five raw fields before citation validation. The stop condition was correct on 64/64, the original lead on 58, the approver on 54, the personal versus role assignment on 51 and the archivist on 39. All 25 wrong archivist predictions were Lee. The fixtures use few names and two projects. We cannot infer whether names, order or the other project's roster caused this pattern.
 
 * Moving the same competing message from first to last changed at least one field in 21/32 pairs. Only five pairs had every field correct in both positions.
 * Changing only the stop condition produced the correct condition in both members of all 32 pairs but changed another field in 20.
@@ -57,9 +57,9 @@ With the original billing lead, approver and archivist supplied, two fields dete
 
 Each field alone adds 128 unambiguous decisions. Together they add 384. **The additional 128 require the combination.** For example, after a handover during a freeze, knowing that the recipient follows the role still leaves open whether sending is permitted. Knowing that sending is permitted still leaves two possible recipients. A selector that sums the value of isolated facts undervalues this pair.
 
-The direction reverses for nicknames. With the earlier binding retained, adding the later effect alone yields 240 unambiguous decisions out of 256 and adding the destination alone yields 224, up from 32. Both together reach 256. Much of the information overlaps because a destination implies a move in this grammar. The [audit](../scripts/interpret.py) checks all eight nickname subsets and all 32 transfer subsets, including each pair's interaction with every other field present.
+The direction reverses for nicknames. With the earlier binding retained, adding the later effect alone yields 240 unambiguous decisions out of 256 and adding the destination alone yields 224, up from 32. Both together reach 256. Much of the information overlaps because a destination implies a move in this grammar. The [audit](../research/scripts/interpret.py) checks all eight nickname subsets and all 32 transfer subsets, including each pair's interaction with every other field present.
 
-**Check for shortcuts before inference.** A first draft let project identity predict staffing. A second let a single staff name imply all three. The final [fixtures](../scripts/interpret_cases.py) vary each independently from a reference roster. A mention without a correction also prevents the prior binding and destination alone from implying the later effect. Every field now distinguishes at least one pair of otherwise identical requests. Yet with every field erased, hindsight can still answer 960/1,280 transfer requests correctly. A score of 75% alone is weak evidence of memory here. Only 384 of those 1,280 requests are unambiguous without the fields.
+**Check for shortcuts before inference.** A first draft let project identity predict staffing. A second let a single staff name imply all three. The final [fixtures](../research/scripts/interpret_cases.py) vary each independently from a reference roster. A mention without a correction also prevents the prior binding and destination alone from implying the later effect. Every field now distinguishes at least one pair of otherwise identical requests. Yet with every field erased, hindsight can still answer 960/1,280 transfer requests correctly. A score of 75% alone is weak evidence of memory here. Only 384 of those 1,280 requests are unambiguous without the fields.
 
 ## Frozen comparisons
 
@@ -100,17 +100,17 @@ Short workloads already favor direct reading on input cost. Transfer saves 20,22
 Use the pinned local Python environment with cached cl100k vocabulary. The first command runs tests without a dataset. The remaining commands compute the field comparisons and inspect local checkpoints. All commands below are offline.
 
 ```sh
-python3 -B -m unittest scripts.test_interpret
+python3 -B -m unittest research.scripts.test_interpret
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.interpret
-"$py" -B -m scripts.futures_local --interpret alias
-"$py" -B -m scripts.futures_local --interpret transfer
-"$py" -B -m scripts.transfer_audit
+"$py" -B -m research.scripts.interpret
+"$py" -B -m research.scripts.futures_local --interpret alias
+"$py" -B -m research.scripts.futures_local --interpret transfer
+"$py" -B -m research.scripts.transfer_audit
 ```
 
 The last command requires the original 64 responses. The preceding replay checks raw receipts against the provider requests. The interpretation checkpoint starts with `05ff903e63d5`. The post-hoc audit pins the parsed response digest independently. The local receipts remain in the ignored results directory.
 
-The [local driver](../scripts/futures_local.py) defaults to Qwen4. Only an explicit `--run blind` permits the first 64 loopback requests for the selected panel. It stops after recording interpretations and checking the reader ceiling. An invalid opening contributes no reachable answers in that screen. For example, in a synthetic test that kept every citation correct but turned every role assignment into a personal appointment, only 1,024 of 1,280 transfer decisions remained unambiguous. If a distinction is lost here, the compact-only reader cannot reliably recover it. First inspect those collisions before spending more.
+The [local driver](../research/scripts/futures_local.py) defaults to Qwen4. Only an explicit `--run blind` permits the first 64 loopback requests for the selected panel. It stops after recording interpretations and checking the reader ceiling. An invalid opening contributes no reachable answers in that screen. For example, in a synthetic test that kept every citation correct but turned every role assignment into a personal appointment, only 1,024 of 1,280 transfer decisions remained unambiguous. If a distinction is lost here, the compact-only reader cannot reliably recover it. First inspect those collisions before spending more.
 
-A separate `--run all` resumes the same panel from saved receipts. Upper bounds including the initial 64 are 1,928 distinct calls for nickname and 9,152 for transfer. These assume no reuse among candidate application requests. Exact matches and invalid records reduce the total. The [offline CLI](../scripts/interpret.py) can instead export each successive wave with `--export` and take complete JSONL response files in order. The frozen fingerprint covers the fixtures, answer keys, prompt templates and comparison rows. No CompactBench histories are generated.
+A separate `--run all` resumes the same panel from saved receipts. Upper bounds including the initial 64 are 1,928 distinct calls for nickname and 9,152 for transfer. These assume no reuse among candidate application requests. Exact matches and invalid records reduce the total. The [offline CLI](../research/scripts/interpret.py) can instead export each successive wave with `--export` and take complete JSONL response files in order. The frozen fingerprint covers the fixtures, answer keys, prompt templates and comparison rows. No CompactBench histories are generated.

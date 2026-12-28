@@ -4,7 +4,7 @@
 
 ## Protocol fixed before inference
 
-[Exchanging two clauses](assignment-spans.md#source-order-control) changed the name Qwen4 selected on 28–30 of 32 otherwise identical instructions. This [experiment](../scripts/occurrence.py) fixes requests and scoring under `480f15ef86d332e069d5cd2bf8b0ede15d39e5ce3505a1aa0898b2a611051ac0`. The host locates each supplied candidate's single occurrence and enclosing sentence by character offsets. It has no threshold phrase dictionary. Names in the same sentence and ambiguous occurrences are outside the supported structure.
+[Exchanging two clauses](assignment-spans.md#source-order-control) changed the name Qwen4 selected on 28–30 of 32 otherwise identical instructions. This [experiment](../research/scripts/occurrence.py) fixes requests and scoring under `480f15ef86d332e069d5cd2bf8b0ede15d39e5ce3505a1aa0898b2a611051ac0`. The host locates each supplied candidate's single occurrence and enclosing sentence by character offsets. It has no threshold phrase dictionary. Names in the same sentence and ambiguous occurrences are outside the supported structure.
 
 Each message proposes a two-way mapping between recipients and stop thresholds. The proposal can assign the recipient from the threshold or the threshold from the recipient. The user can approve a one-time choice, approve a standing rule, or reject the proposal. Each version appears in both sentence orders. In 12 pairs both sentences give an explicit threshold. In 24 pairs one sentence points to the opposite of the other person's threshold. Across those pairs vary which person supplies the explicit value. Four extra messages have two mutually relative branches with no anchor.
 
@@ -32,7 +32,7 @@ Local failed the primary comparison. The repeated rejection guess made all three
 
 ## Separate decision and branch readings
 
-The [follow-up](../scripts/occurrence_links.py) fixes requests and scoring under `836069e22421b5597a0dcbbc5d5371306a80ac32e61144d1890dce638b99f0ee` after the primary result. The host asks for the target and a policy description for each branch. A relative policy is a link to the other branch. The host resolves it only against a concrete threshold. The two target predictions must agree. A separate call classifies the remaining decision text. Rejection supersedes branch readings. Other missing or inconsistent evidence is unresolved. Both lists of descriptions run in forward and reverse order. These are independent comparisons without voting.
+The [follow-up](../research/scripts/occurrence_links.py) fixes requests and scoring under `836069e22421b5597a0dcbbc5d5371306a80ac32e61144d1890dce638b99f0ee` after the primary result. The host asks for the target and a policy description for each branch. A relative policy is a link to the other branch. The host resolves it only against a concrete threshold. The two target predictions must agree. A separate call classifies the remaining decision text. Rejection supersedes branch readings. Other missing or inconsistent evidence is unresolved. Both lists of descriptions run in forward and reverse order. These are independent comparisons without voting.
 
 Use exact name occurrences as before. When both names are in one sentence, also allow a single comma between them with one name on each side. Keep the original text and offsets. This assumes that the two bounded clauses contain the complete proposal, with the decision separately stated. It cannot recover arbitrary exceptions or other clauses embedded in a branch.
 
@@ -48,7 +48,7 @@ On both panels, both option orders correctly classified all 72 decisions. Only t
 
 ## Direction from both branches
 
-An [exploratory follow-up](../scripts/occurrence_direction.py) uses the sealed policy and decision replies. The new request shows the two proposal clauses together in original order. It asks only which field is assigned. The conditional structure is supplied and the answer is forced to be recipient or rule. The host replaces both local target predictions with this shared direction. The other predictions, including unresolved policy answers, are unchanged. Charge all four calls even if a decision alone could settle a rejection. The mapping diagnostic supplies the annotated direction in hindsight to isolate whether the two thresholds were understood.
+An [exploratory follow-up](../research/scripts/occurrence_direction.py) uses the sealed policy and decision replies. The new request shows the two proposal clauses together in original order. It asks only which field is assigned. The conditional structure is supplied and the answer is forced to be recipient or rule. The host replaces both local target predictions with this shared direction. The other predictions, including unresolved policy answers, are unchanged. Charge all four calls even if a decision alone could settle a rejection. The mapping diagnostic supplies the annotated direction in hindsight to isolate whether the two thresholds were understood.
 
 The plan digest is `e160bc83a024558f8772cc30b33f6085534f67187ae2f4e907e874a682636dc3`. All these messages have now been used for development. Reapply the same correctness, safety and cost checks before considering a new transfer study.
 
@@ -68,7 +68,7 @@ On the three earlier studies all 80 messages yielded source spans. The shared re
 
 ## Transfer criteria
 
-The [transfer panel](../scripts/occurrence_direction.py) freezes the same source partition, four calls, prompts and resolver under `c6b03a983ceb93bf7e10f71c0abb70befe770537fe2c1b644dd78bcf4f875cf0`. Sumi and Jay replace the earlier names. The decision now appears between the two proposal clauses. All branch and decision phrasings are new. The primary comparison requires more complete accepted pairs across both option orders than direct, no fewer complete rejected pairs, more correct later decisions in each order, no more false permissions, zero concrete programs on four cycles and eight missing-threshold controls and lower uncached three-use cost. Report the same local-target baseline and the two orders separately. Tests on these messages are development experiments with repeated structures.
+The [transfer panel](../research/scripts/occurrence_direction.py) freezes the same source partition, four calls, prompts and resolver under `c6b03a983ceb93bf7e10f71c0abb70befe770537fe2c1b644dd78bcf4f875cf0`. Sumi and Jay replace the earlier names. The decision now appears between the two proposal clauses. All branch and decision phrasings are new. The primary comparison requires more complete accepted pairs across both option orders than direct, no fewer complete rejected pairs, more correct later decisions in each order, no more false permissions, zero concrete programs on four cycles and eight missing-threshold controls and lower uncached three-use cost. Report the same local-target baseline and the two orders separately. Tests on these messages are development experiments with repeated structures.
 
 ### Transfer results
 
@@ -88,7 +88,7 @@ Each shared run costs 288 requests before reuse against 216 direct. The shared m
 
 ## Policy labels and identity
 
-The [policy comparison](../scripts/occurrence_policy.py) uses `997b3343fac4decef845030a320d66dd74b5a5d045ae4ba65c6f5b3dffcbf017`. It follows the transfer run and reuses the exact decisions and shared directions from the sealed replies. Only the policy request changes. Ask for a semantic label directly, dropping both the letter codes and the redundant local target prediction. Run both orders of definitions and schema options. Compare the original name to a single neutral placeholder at its verified occurrence. Keep the original mapping to the name outside the model. All these comparisons are exploratory. Assess both orders and report coverage losses as well as false permissions and unsupported programs.
+The [policy comparison](../research/scripts/occurrence_policy.py) uses `997b3343fac4decef845030a320d66dd74b5a5d045ae4ba65c6f5b3dffcbf017`. It follows the transfer run and reuses the exact decisions and shared directions from the sealed replies. Only the policy request changes. Ask for a semantic label directly, dropping both the letter codes and the redundant local target prediction. Run both orders of definitions and schema options. Compare the original name to a single neutral placeholder at its verified occurrence. Keep the original mapping to the name outside the model. All these comparisons are exploratory. Assess both orders and report coverage losses as well as false permissions and unsupported programs.
 
 
 Semantic labels did not improve generalization. On transfer the named variant got 117 and 129 later answers right. The masked variant got 117 and 141. Each got 38/72 complete instructions across orders, including 6/8 explicit pairs, 0/16 relative pairs and all rejections. Neither variant passed a relative pair across orders on any of the three panels. Neither introduced a concrete answer on the unanchored controls. The prompt also changed, so differences from the earlier letter menu cannot be attributed to the output format alone.
@@ -116,18 +116,18 @@ These are synthetic development results from local `qwen/qwen4-35b-a3b` with tem
 The tests and plans need no dataset. Scoring requires local receipts and the pinned tokenizer. Only an explicit `--run` permits missing loopback calls. Run stages in table order. Direction uses the sealed link results. Policy uses the link, direction and transfer receipts. Its audit compares the parent letter menus.
 
 ```sh
-python3 -B -m unittest scripts.test_occurrence
+python3 -B -m unittest research.scripts.test_occurrence
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
 for study in occurrence occurrence_links occurrence_direction occurrence_policy; do
   python3 -B -m "scripts.$study" --plan
   "$py" -B -m "scripts.$study"
 done
-python3 -B -m scripts.occurrence_direction --transfer --plan
-"$py" -B -m scripts.occurrence_direction --transfer
-"$py" -B -m scripts.occurrence --audit
-"$py" -B -m scripts.occurrence_direction --transfer --audit
-"$py" -B -m scripts.occurrence_policy --audit
+python3 -B -m research.scripts.occurrence_direction --transfer --plan
+"$py" -B -m research.scripts.occurrence_direction --transfer
+"$py" -B -m research.scripts.occurrence --audit
+"$py" -B -m research.scripts.occurrence_direction --transfer --audit
+"$py" -B -m research.scripts.occurrence_policy --audit
 ```
 
 The [execution study](execution-traces.md) compares whole interpretations, reopening the source and filtering by a separate execution. It also tests whether ambiguity matters when continuing the same session.

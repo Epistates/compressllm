@@ -6,7 +6,7 @@ The [earlier evidence](research.md) showed that choosing among six completed rol
 
 ## First experiment with one update
 
-Start with the [smaller screen](../scripts/future_screen.py). Its ceiling is **216 requests** compared with 2,484 in the larger dry run. It asks where decisions first go wrong. Each run tests a single model for one update. The [common reader comparison](#reading-saved-handoffs-with-one-model) can then compare writers using the saved handoffs.
+Start with the [smaller screen](../research/scripts/future_screen.py). Its ceiling is **216 requests** compared with 2,484 in the larger dry run. It asks where decisions first go wrong. Each run tests a single model for one update. The [common reader comparison](#reading-saved-handoffs-with-one-model) can then compare writers using the saved handoffs.
 
 Each of the 12 histories also appears with the three names, routes or print runs permuted consistently. The questions and sorted choices stay identical. One ordinary 80-token opening must serve two possible futures, an effective change and the same wording quoted in a rejected proposal. Both futures start from the exact same opening. The writer never sees the questions, future outcomes or reader answers.
 
@@ -20,7 +20,7 @@ Each of the 12 histories also appears with the three names, routes or print runs
 
 Each read has **144 decisions** across 48 cases and three questions. These are paired observations from six scenario groups. A group passes `perfect_primary` only if all eight first answers are correct across both histories, both events and both name assignments. Also check false permissions, unrelated errors and both answers on the 46 pairs whose required label changes. Always responding HOLD can be perfectly consistent under renaming while missing every changed pair.
 
-**Offline checks.** Repeating each answer across name assignments caps any reader at 98/144. With all other reader inputs fixed, four groups require six different three-answer vectors after rewriting and two require four. A memory with just four possible states cannot solve the whole panel. A [hand-coded control](../scripts/future_control.py) extracts bindings from these exact templates, applies the event and answers in a known question order. It passes 144/144 at each read with a maximum of 21 cl100k memory tokens. This establishes feasibility only for this grammar. A lookup table with more states could also succeed.
+**Offline checks.** Repeating each answer across name assignments caps any reader at 98/144. With all other reader inputs fixed, four groups require six different three-answer vectors after rewriting and two require four. A memory with just four possible states cannot solve the whole panel. A [hand-coded control](../research/scripts/future_control.py) extracts bindings from these exact templates, applies the event and answers in a known question order. It passes 144/144 at each read with a maximum of 21 cl100k memory tokens. This establishes feasibility only for this grammar. A lookup table with more states could also succeed.
 
 Read `trajectories` in history, before, after order. A digit means correct (1) or wrong (0). A dash means an invalid reply or missing memory. All failures stay in the denominator. Identical requests share a reply. The `collision_floor` counts unavoidable errors where a single available request needs conflicting answers, by question. Missing requests are excluded from that bound.
 
@@ -33,16 +33,16 @@ Use the [cached tokenizer environment](gaps.md). These commands stay offline.
 
 ```sh
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.future_screen
-datasets/compaction-evals/venv/bin/python -B -m scripts.future_screen --export | shasum -a 256
-datasets/compaction-evals/venv/bin/python -B -m scripts.futures_local --screen
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.future_screen
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.future_screen --export | shasum -a 256
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.futures_local --screen
 ```
 
-The opening export hashes to `e93404be2f6032318df87e619a90987b3bd750a634b00cedd3db981f91eba039`. The [local runner](#local-execution-and-recovery) keeps each model under `results/futures/32d7d3654e9c/` in the evaluation workspace. Keep `--screen` on every invocation for this experiment. The [manual interface](#manual-file-interface) also works with `scripts.future_screen`. The private trace links every case to its request IDs and targets. Never pass the trace to a model.
+The opening export hashes to `e93404be2f6032318df87e619a90987b3bd750a634b00cedd3db981f91eba039`. The [local runner](#local-execution-and-recovery) keeps each model under `results/futures/32d7d3654e9c/` in the evaluation workspace. Keep `--screen` on every invocation for this experiment. The [manual interface](#manual-file-interface) also works with `research.scripts.future_screen`. The private trace links every case to its request IDs and targets. Never pass the trace to a model.
 
 ### What an aggregate score can hide
 
-**132/144 is compatible with losing every distinction between twins.** For each assignment of names and each event, always return the answers for the first twin. This reproduces all controls and all rejected proposals. It fails one primary answer on each of the 12 applied pairs. The [regression test](../scripts/test_future_screen.py) constructs exactly this failure.
+**132/144 is compatible with losing every distinction between twins.** For each assignment of names and each event, always return the answers for the first twin. This reproduces all controls and all rejected proposals. It fails one primary answer on each of the 12 applied pairs. The [regression test](../research/scripts/test_future_screen.py) constructs exactly this failure.
 
 For each restricted view, `shortcut_ceilings` groups identical inputs by question position and awards the most frequent target in each group. These are hindsight bounds for consistent answers on these fixtures. The final row grants the original or renamed assignment as side information. The real reader never sees that label.
 
@@ -68,12 +68,12 @@ The [eight-row mechanism design](mechanisms.md) varies opening length, opening c
 
 ### Reading saved handoffs with one model
 
-The [transfer experiment](../scripts/future_transfer.py) holds the reader fixed while varying the writer. First complete the ordinary screen separately for each writer. Choose the readers and writers before inspecting results when possible. Selecting finalists based on their own reading scores can exclude good writers.
+The [transfer experiment](../research/scripts/future_transfer.py) holds the reader fixed while varying the writer. First complete the ordinary screen separately for each writer. Choose the readers and writers before inspecting results when possible. Selecting finalists based on their own reading scores can exclude good writers.
 
 The following command only checks or replays local files. It requires complete saved screens for the listed writers.
 
 ```sh
-datasets/compaction-evals/venv/bin/python -B -m scripts.futures_local --screen \
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.futures_local --screen \
   --model qwen/qwen4-35b-a3b --writers qwen/qwen4-35b-a3b meta/muse-glimmer-1.5
 ```
 
@@ -87,11 +87,11 @@ For two writers an independent reader needs at most **240** requests, comprising
 - Inspect `pairwise` for changes from the named baseline to the candidate. IDs are ordered lexically, independent of score. Check `four_gained` and `four_lost` out of 12 matched comparisons alongside new false permissions and invalid replies. Equal totals can hide different failures.
 - Inspect `versus_self` to see how changing only the reader affected the same writer's handoffs. A reversal across readers means the result depends on the writer and reader combination. One common reader cannot establish general transfer.
 
-**Offline validation only.** In the [synthetic regression test](../scripts/test_future_transfer.py), writer A preserves the rule and answers HOLD for every standalone rewrite. Writer B drops the distinguishing rule and reads its remaining bindings accurately. Their own post-rewrite scores are 36/144 and 132/144. A third template-specific reader scores the same handoffs 144/144 and 132/144. Switching from A to B loses all 12 complete four-decision comparisons. Of 288 logical reads, 144 are distinct. Readers A, B and the third reader respectively require 0, 48 and 144 additional reads. These are deliberately constructed examples. No language model has been evaluated here.
+**Offline validation only.** In the [synthetic regression test](../research/scripts/test_future_transfer.py), writer A preserves the rule and answers HOLD for every standalone rewrite. Writer B drops the distinguishing rule and reads its remaining bindings accurately. Their own post-rewrite scores are 36/144 and 132/144. A third template-specific reader scores the same handoffs 144/144 and 132/144. Switching from A to B loses all 12 complete four-decision comparisons. Of 288 logical reads, 144 are distinct. Readers A, B and the third reader respectively require 0, 48 and 144 additional reads. These are deliberately constructed examples. No language model has been evaluated here.
 
 ## When to rewrite
 
-The [event buffer](../scripts/future_buffer.py) keeps the current summary and exact ordered events together while their complete JSON representation fits in 80 cl100k tokens. It charges the wrapper, roles and escaping. On overflow the writer receives the previous summary and **all** pending events in order, including the new one. A valid replacement clears the buffer. The cap applies to the next handoff. Writer inputs can be longer.
+The [event buffer](../research/scripts/future_buffer.py) keeps the current summary and exact ordered events together while their complete JSON representation fits in 80 cl100k tokens. It charges the wrapper, roles and escaping. On overflow the writer receives the previous summary and **all** pending events in order, including the new one. A valid replacement clears the buffer. The cap applies to the next handoff. Writer inputs can be longer.
 
 This policy needs **zero additional requests** in the one-update screen. Before receiving any reader or updater reply, the harness selects `before` if the combined record fits and `after` otherwise. It still measures both alternatives. An invalid selected response fails even if the other one succeeded.
 
@@ -101,7 +101,7 @@ Opening size matters. The grammar control plus the first event used 34–54 toke
 
 ### Five-step offline control
 
-The same audit replays all four continuations of all 24 openings with a deterministic [template-specific writer and reader](../scripts/future_control.py). They know the grammar and question order. Each continuation starts from its opening and carries only the bounded handoff. Every update gets one read with three questions. The final row requires the writer to fold any pending events into a standalone summary before the fifth read.
+The same audit replays all four continuations of all 24 openings with a deterministic [template-specific writer and reader](../research/scripts/future_control.py). They know the grammar and question order. Each continuation starts from its opening and carries only the bounded handoff. Every update gets one read with three questions. The final row requires the writer to fold any pending events into a standalone summary before the fifth read.
 
 | Policy | Writes | Peak handoff | Write tokens | Read tokens | Total tokens | Correct |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -115,7 +115,7 @@ With one read per event, buffering saved **24.9%** overall, or **17.0%** with th
 
 ## What the larger offline audit found
 
-The [fixtures](../scripts/future_cases.py) contain six pairs of histories. Both members of a pair have identical correct answers today. They disagree about a rule that a future update can expose. At one desk, for example, the pager is assigned personally to the current worker. In the other history it follows whoever works the desk. The same later appointment requires different paging decisions.
+The [fixtures](../research/scripts/future_cases.py) contain six pairs of histories. Both members of a pair have identical correct answers today. They disagree about a rule that a future update can expose. At one desk, for example, the pager is assigned personally to the current worker. In the other history it follows whoever works the desk. The same later appointment requires different paging decisions.
 
 Each history has 207–219 cl100k tokens as a JSON turn list. The three operational records fit verbatim in 65–75 tokens with speaker labels. I chose an 80-token memory budget to make the initial distinction feasible and put pressure on repeated updates. Half the histories place these records first and half last. The names also vary with placement, so the design cannot isolate a placement effect.
 
@@ -134,7 +134,7 @@ A reader returning the same answer for an identical input can get **at most 4 of
 
 ### Where does the distinction disappear?
 
-For each decisive pair the [credit analysis](../scripts/future_credit.py) looks back to the start of the current run of byte-identical memories. Of the 50 suffix collisions, **27 began at the opening, six during routine updates before the change, seven at the change and ten after it**. An early loss can count several times. When the updater receives identical memory and identical future turns, reusing the same reply prevents it from recovering the distinction.
+For each decisive pair the [credit analysis](../research/scripts/future_credit.py) looks back to the start of the current run of byte-identical memories. Of the 50 suffix collisions, **27 began at the opening, six during routine updates before the change, seven at the change and ten after it**. An early loss can count several times. When the updater receives identical memory and identical future turns, reusing the same reply prevents it from recovering the distinction.
 
 Keeping the opening verbatim can pass a check for distinct memories while ignoring every future event. To catch this, each decisive comparison now also requires the right first answer for **both histories after a rejected proposal** at the same depth. Each of the 54 comparisons therefore requires four correct decisions. Some rejection decisions appear in several comparisons. An identical reader input requiring two different answers makes a comparison impossible. Distinct inputs leave the result open.
 
@@ -203,15 +203,15 @@ Use the [cached tokenizer environment](gaps.md). The driver does not access mode
 ```sh
 python3 -B -m unittest discover -s scripts
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.futures
-datasets/compaction-evals/venv/bin/python -B -m scripts.futures --export | shasum -a 256
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.futures
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.futures --export | shasum -a 256
 ```
 
 The 36 opening requests hash to `bc2fbd7a51537f8ebd2f75f3efbab9118335b528295ef124b86a449191565905`. A local dry run with distinct synthetic memory strings exercised 2,484 unique requests in eight waves. Actual counts depend on duplicate and invalid replies. The cost report counts system and user message content plus reserialized response JSON under cl100k. It excludes schema, transport, reasoning and provider framing.
 
 ## Local execution and recovery
 
-The [local runner](../scripts/futures_local.py) defaults to read-only replay. With the environment above, run `datasets/compaction-evals/venv/bin/python -B -m scripts.futures_local` to inspect progress or reproduce a completed report. No local service is needed for replay.
+The [local runner](../research/scripts/futures_local.py) defaults to read-only replay. With the environment above, run `datasets/compaction-evals/venv/bin/python -B -m research.scripts.futures_local` to inspect progress or reproduce a completed report. No local service is needed for replay.
 
 Only after authorization, append `--run roots` for the opening wave alone or `--run all` for the entire pilot. The runner uses only LM Studio on `127.0.0.1:1234`. The default is `qwen/qwen4-35b-a3b`. Supply `--model ID` on every invocation to select another exact model ID. The protocol requests temperature zero, reasoning disabled, a 256-token generation limit and the frozen JSON schemas. The 80-token memory limit is checked separately. Each request has an independent conversation. Provider token usage appears separately from the cl100k accounting. A model ID alone cannot identify a changed quantization or server configuration. Record those externally and keep the deployment fixed during a run.
 

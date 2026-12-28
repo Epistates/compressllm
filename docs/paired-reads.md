@@ -8,7 +8,7 @@ Both experiments use four reused CompactBench development histories from Practic
 
 ## Choosing two passages
 
-The [selector](../scripts/paired_reads.py) receives the current question, visible choice texts, authorized priced windows, original budget and previous guarded plan. It receives no answer key, question family, reviewed rows or writer identity. The [replay](../scripts/paired_replay.py) makes one selection for each of 1,690 distinct inputs. A group passes only across every applicable edition and ingestion order.
+The [selector](../research/scripts/paired_reads.py) receives the current question, visible choice texts, authorized priced windows, original budget and previous guarded plan. It receives no answer key, question family, reviewed rows or writer identity. The [replay](../research/scripts/paired_replay.py) makes one selection for each of 1,690 distinct inputs. A group passes only across every applicable edition and ingestion order.
 
 - Keep independent source blocks unchanged and retain every previously kept prior line on its original source. Each window must come from the same authorized revision and fit the original 512-byte limit. Both citations and independent blocks count toward the cap.
 - Match words and adjacent pairs within each input field and each source line. Weight each feature by inverse row frequency, with double weight for pairs. A replacement must keep every previously covered feature and add at least one. A second occurrence of an existing match adds no credit.
@@ -34,7 +34,7 @@ The primary-only and joint metrics answer different questions. The six-group dif
 
 ## Identifying rules from unfamiliar wording
 
-The [rule study](../scripts/rule_resolution.py) uses the 52 scope and expiry requests and the independently annotated original source trails from the [turn audit](record-replay.md#original-instructions-and-amendments). Its catalog holds five canonical names and the five descriptions from that earlier study. Each name gets two new handwritten variants, one close and one indirect. We also place an explicitly obsolete competing rule before or after the close question, or strip the name entirely. The same variants repeat across cycles. The 52 views are not independent language samples.
+The [rule study](../research/scripts/rule_resolution.py) uses the 52 scope and expiry requests and the independently annotated original source trails from the [turn audit](record-replay.md#original-instructions-and-amendments). Its catalog holds five canonical names and the five descriptions from that earlier study. Each name gets two new handwritten variants, one close and one indirect. We also place an explicitly obsolete competing rule before or after the close question, or strip the name entirely. The same variants repeat across cycles. The 52 views are not independent language samples.
 
 A label gets one vote for a matching word unique to that catalog entry and two for a unique adjacent pair. Ties or zero votes produce abstention. Raw voting credited common words such as “a” for the canary rule and “on” for the freeze. It appeared to resolve 37 indirect requests correctly but got ten wrong. We therefore removed a short list of function words and pairs containing them. The focus control uses the single question clause when punctuation identifies one. The expanded control adds vocabulary from visible source lines mentioning each canonical name before counting distinctiveness.
 
@@ -67,9 +67,9 @@ Use the [cached version replay prerequisites](working-state.md#routing-current-a
 cargo build --offline --locked -p compressllm-ffi --target-dir target
 cargo build --offline --locked -p compressllm-core --example guard_cost --target-dir target
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
-datasets/compaction-evals/venv/bin/python -B -m scripts.paired_replay \
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.paired_replay \
   --runner target/debug/examples/guard_cost --library target/debug/libcompressllm_ffi.dylib
-datasets/compaction-evals/venv/bin/python -B -m scripts.rule_resolution \
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.rule_resolution \
   --runner target/debug/examples/guard_cost
-python3 -B -m unittest scripts.test_paired_reads
+python3 -B -m unittest research.scripts.test_paired_reads
 ```

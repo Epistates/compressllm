@@ -6,7 +6,7 @@ This is a diagnostic of cached `qwen/qwen4-35b-a3b` runs on the four previously 
 
 ## All ticket bullets at arrival
 
-We reviewed all 619 bullets in 101 tickets. The [annotations](../scripts/obligations.tsv) identify 26 main-project instructions about behavior, numeric limits, scope and withdrawals. The other 593 include ordinary project work, assignments, vendor choices, version pins, identifiers, dates, estimates and comparisons with other projects. Some matter for other tasks. Every ticket happens to contain one line outside ten recurring kinds of routine status updates. We did not use that regularity for selection.
+We reviewed all 619 bullets in 101 tickets. The [annotations](../research/scripts/obligations.tsv) identify 26 main-project instructions about behavior, numeric limits, scope and withdrawals. The other 593 include ordinary project work, assignments, vendor choices, version pins, identifiers, dates, estimates and comparisons with other projects. Some matter for other tasks. Every ticket happens to contain one line outside ten recurring kinds of routine status updates. We did not use that regularity for selection.
 
 Grounded extracts from the full filtered input. Windowed splits the opening into smaller requests. Both then rewrite the memory from the prior handoff, numbered turns and any accepted index. We replayed the historical writers and verified that every bullet reached both extraction and writing. An index link requires an accepted verbatim excerpt within one unique bullet of the resolved turn. It does not certify the interpretation. Eighteen Windowed control bullets fell in a malformed extraction window.
 
@@ -32,7 +32,7 @@ Two other cached writers provide a useful control. Grouped and Template each sta
 
 ## How much review would it take?
 
-The [offline audit](../scripts/obligations.py) prices a second pass over a proposed fitted handoff and selected source bullets. The selector sees the original bullets, source positions and linked model effects. It never sees the annotations, questions or grades. Token counts include review instructions, the entire fitted handoff and selected bullets with addresses, serialized once per nonempty cycle. They exclude transport, generated replies, follow-up reads and the original extraction and rewrite costs. The packet is suitable for flagging candidates only. It lacks the full context for checking authority.
+The [offline audit](../research/scripts/obligations.py) prices a second pass over a proposed fitted handoff and selected source bullets. The selector sees the original bullets, source positions and linked model effects. It never sees the annotations, questions or grades. Token counts include review instructions, the entire fitted handoff and selected bullets with addresses, serialized once per nonempty cycle. They exclude transport, generated replies, follow-up reads and the original extraction and rewrite costs. The packet is suitable for flagging candidates only. It lacks the full context for checking authority.
 
 | Candidate queue | Grounded flags | Incomplete handoffs reached / 14 | Extra input tokens | Windowed flags | Incomplete handoffs reached / 13 | Extra input tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -66,7 +66,7 @@ Use the local inputs from the [gap study](gaps.md). The replay checks the origin
 ```sh
 python3 -B -m unittest discover -s scripts
 export PYTHONPATH=datasets/compaction-evals/drift/src
-datasets/compaction-evals/venv/bin/python -B -m scripts.obligations
+datasets/compaction-evals/venv/bin/python -B -m research.scripts.obligations
 ```
 
 Each annotation uses a turn and one-based source line. Writer cells give draft/visible line numbers, with zero for lost text, a dash for absence, a question mark for incomplete support and an exclamation mark for stale content. A plus joins required parts. For withdrawals the sequence after the colon gives active-rule line numbers from the previous cycle through the last, with zero for absence. The alternative ending citations in `END_LINES` start at arrival and count only explicit endings.

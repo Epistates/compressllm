@@ -8,7 +8,7 @@ This is an offline development diagnostic on four reused CompactBench Practice 2
 
 We regenerated those four seeds with and without the generator's 20-probe subsampling. All turns in all 20 cycles matched exactly. For scoring, the full generator supplies a vendor and price for every active list and a no-selection check for each parked list. We checked the complete source interpreter against all 180 of these answers. The packer receives neither questions nor answers.
 
-The [replay](../scripts/quote_replay.py) verifies the original artifact hashes and decodes the actual stored lists. A hit requires the exact original ordered offers, the right topic and the right selected position or an explicit deferral. A question about either price or vendor puts that active list in the sampled column. On these seeds the two sampled topics per history stay fixed across five cycles.
+The [replay](../research/scripts/quote_replay.py) verifies the original artifact hashes and decodes the actual stored lists. A hit requires the exact original ordered offers, the right topic and the right selected position or an explicit deferral. A question about either price or vendor puts that active list in the sampled column. On these seeds the two sampled topics per history stay fixed across five cycles.
 
 | Saved writer | Sampled active / 40 | Other active / 40 | Parked / 20 | Whole five-cycle paths / 20 |
 | --- | ---: | ---: | ---: | ---: |
@@ -34,7 +34,7 @@ Removing the 12 parked user decisions leaves 53/57 correct active user events. A
 
 ## A budget for future changes
 
-The [experimental allocator](../scripts/quote_memory.py) tests what can be kept once a source is understood. The [study](../scripts/quote_study.py) uses a narrow grammar for these development messages. It supplies scope, event identity, source role, authorized changes, original order and exact integer USD/year amounts. Each reference selects once. A replacement supersedes the old pick even when the new referent is unresolved. The phrase naming the dropped vendor is descriptive here. It is never used to recover missing data. A synthetic branch also permits standing minimum-price instructions and absolute corrections by original position.
+The [experimental allocator](../research/scripts/quote_memory.py) tests what can be kept once a source is understood. The [study](../research/scripts/quote_study.py) uses a narrow grammar for these development messages. It supplies scope, event identity, source role, authorized changes, original order and exact integer USD/year amounts. Each reference selects once. A replacement supersedes the old pick even when the new referent is unresolved. The phrase naming the dropped vendor is descriptive here. It is never used to recover missing data. A synthetic branch also permits standing minimum-price instructions and absolute corrections by original position.
 
 Serialize the project and units once. Each list stores its subject, list source, decision source, lifetime, selected original position and ordered slots. A retained corrected amount includes the correction source. A slot can contain a vendor and price with either, both or neither of region and recommender. Additional options are an empty slot and, in some arms, a price without a vendor. All methods protect the current selected vendor and price. Only decoded text survives to the next update. No original list, lookup, previous plan or outcome label is available to recover erased fields.
 
@@ -95,9 +95,9 @@ Keep the full ordered source list whenever it fits. Use the selective experiment
 The tests use standard Python. Both studies require the pinned local Practice generator and cl100k vocabulary. Replay also needs Git revision `c78f098` and the sealed development caches from the [field audit](field-trace.md). The scripts reject network connections. The timing lines include Python enumeration, tokenization and cached plan reuse. On this checkout Proof took about 3.8 seconds across the synthetic sweep and 0.8 seconds across the isolated development sweep. These are local experimental runtimes. There were zero new model calls.
 
 ```sh
-python3 -B -m unittest scripts.test_quote_memory
+python3 -B -m unittest research.scripts.test_quote_memory
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.quote_study
-"$py" -B -m scripts.quote_replay
+"$py" -B -m research.scripts.quote_study
+"$py" -B -m research.scripts.quote_replay
 ```

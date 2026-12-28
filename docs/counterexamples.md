@@ -2,7 +2,7 @@
 
 **Use a counterexample to select a decision for review.** In this replay an independently verified pair recovered two distinct Qwen errors without introducing a new one. An unverified pair made new errors. When a reliable check was available, checking the current decision worked at least as well as checking the remembered example.
 
-This is an offline replay of the [four development amendments](mechanisms.md#can-a-host-catch-a-mistake-that-survives-three-readings). Run `python3 -B -m scripts.counterexamples` and `python3 -B -m unittest scripts.test_counterexamples`. Use `python3 -B -m scripts.amendments --verify-local` to verify the saved answers against local reports. No inference, reserved cases or changes to the runtime.
+This is an offline replay of the [four development amendments](mechanisms.md#can-a-host-catch-a-mistake-that-survives-three-readings). Run `python3 -B -m research.scripts.counterexamples` and `python3 -B -m unittest research.scripts.test_counterexamples`. Use `python3 -B -m research.scripts.amendments --verify-local` to verify the saved answers against local reports. No inference, reserved cases or changes to the runtime.
 
 ## What to remember
 
@@ -21,7 +21,7 @@ When multiple flags differ, at least one of them matters. The exclusion transfer
 
 ## Bounded replay
 
-The [streaming selector](../scripts/counterexamples.py) retains at most two example records per policy. Each holds a job mask, earlier and later answers, and an optional correction flag. After each observation it keeps the contrasting pair with the fewest differing flags among the surviving records and the new one. Ties follow retained order. Until a pair exists it keeps the latest distinct transition types. A discarded example cannot be recovered by this selector. The archive controls can reread earlier observations.
+The [streaming selector](../research/scripts/counterexamples.py) retains at most two example records per policy. Each holds a job mask, earlier and later answers, and an optional correction flag. After each observation it keeps the contrasting pair with the fewest differing flags among the surviving records and the new one. Ties follow retained order. Until a pair exists it keeps the latest distinct transition types. A discarded example cannot be recovered by this selector. The archive controls can reread earlier observations.
 
 The scorer enumerates all 24 orders of four jobs for each of 12 starting rules. This produces 1,152 repeated decisions from **48 distinct queries**. Each job is scored before its outcomes become available to the selector. A veto preserves the previous Qwen answer for that job. The ordinary fallback is the saved amended source answer. Feedback always describes the original saved run, so these comparisons cannot measure how a changed answer would affect later model behavior.
 
@@ -66,7 +66,7 @@ The separate revision sweep starts with all jobs blocked, grants a conditional e
 
 **No consistent advantage.** On four jobs the contrast chose exactly the same target as a simpler timing rule whenever both spent a check. All 24 contrast checks concerned the merge amendment. Changes in error structure reversed the ranking in a separate synthetic sweep.
 
-Run `python3 -B -m scripts.verification` and `python3 -B -m unittest scripts.test_verification`. The [selector](../scripts/verification.py) only learns a correction after deciding whether to check the current job. Each policy gets one check per sequence at most. A check finds an error if the saved decision was wrong. The replay assumes a perfect check and never feeds the result back to the selector.
+Run `python3 -B -m research.scripts.verification` and `python3 -B -m unittest research.scripts.test_verification`. The [selector](../research/scripts/verification.py) only learns a correction after deciding whether to check the current job. Each policy gets one check per sequence at most. A check finds an error if the saved decision was wrong. The replay assumes a perfect check and never feeds the result back to the selector.
 
 - **Flip** checks the first proposed change after a correction.
 - **Neighbor** waits for a proposed change one flag away from the corrected job.

@@ -2,7 +2,7 @@
 
 **Keep the deterministic selector.** On cached Practice 26–29, the best observed selector kept 799 of 948 supported groups intact. The learned selector using frozen model scores gained ten groups and lost eighteen. A useful candidate can still receive a low relevance score when the answer depends on a second line, an exception or a prior commitment.
 
-This [local pilot](../scripts/semantic_pilot.py) reuses the [joint selection experiment](working-state.md#choosing-the-primary-and-supplementary-passages-together). The host already chose the authorized document and edition. The models see a question and source text. No model chooses permissions, invents evidence or generates an answer. The same 512-byte windows, citation prices, independent blocks and per-view guard caps apply. The scores measure **evidence retention**. Reader accuracy, the quality of the original drafts and end-to-end latency remain unmeasured.
+This [local pilot](../research/scripts/semantic_pilot.py) reuses the [joint selection experiment](working-state.md#choosing-the-primary-and-supplementary-passages-together). The host already chose the authorized document and edition. The models see a question and source text. No model chooses permissions, invents evidence or generates an answer. The same 512-byte windows, citation prices, independent blocks and per-view guard caps apply. The scores measure **evidence retention**. Reader accuracy, the quality of the original drafts and end-to-end latency remain unmeasured.
 
 ## What was measured
 
@@ -28,7 +28,7 @@ For a line choice, require the primary to contain that line and apply the existi
 
 ## Is there anything worth learning?
 
-The [grader](../scripts/semantic_grade.py) can use review labels to choose among proposed plans, subject to making **one consistent choice per observable request**. These are upper bounds. Every shortlist includes the original joint plan.
+The [grader](../research/scripts/semantic_grade.py) can use review labels to choose among proposed plans, subject to making **one consistent choice per observable request**. These are upper bounds. Every shortlist includes the original joint plan.
 
 | Extra line proposals | Maximum intact groups |
 | --- | ---: |
@@ -69,8 +69,8 @@ envdir=$(mktemp -d)
 uv venv --python "$replay" "$envdir/pilot"
 uv pip install --python "$envdir/pilot/bin/python" numpy==2.5.5 onnxruntime==1.32.0 tokenizers==0.22.2 safetensors==0.8.0
 TOKENIZERS_PARALLELISM=false PYTHONPATH="datasets/compaction-evals/drift/src:$envdir/pilot/lib/python3.13/site-packages" \
-  "$replay" -B -m scripts.semantic_pilot --models /path/to/models \
+  "$replay" -B -m research.scripts.semantic_pilot --models /path/to/models \
   --library target/debug/libcompressllm_ffi.dylib --runner target/debug/examples/guard_cost
 ```
 
-The [scorer](../scripts/semantic_scores.py) uses normalized 768-dimensional question-answering embeddings and applies Ettin's CLS scoring head after its transformer export. The run scored 1,126 distinct embedding inputs, 7,954 question-line pairs across cached drafts and 2,400 distinct question-passage pairs. Quantization and the short, tagged drafts limit how far these results generalize.
+The [scorer](../research/scripts/semantic_scores.py) uses normalized 768-dimensional question-answering embeddings and applies Ettin's CLS scoring head after its transformer export. The run scored 1,126 distinct embedding inputs, 7,954 question-line pairs across cached drafts and 2,400 distinct question-passage pairs. Quantization and the short, tagged drafts limit how far these results generalize.

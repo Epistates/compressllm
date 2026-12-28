@@ -4,7 +4,7 @@
 
 The [transition study](transitions.md) assumed that every conditional remained live. Here the user can also make a one-time decision. A standing assignment reads the current input. A one-time assignment remembers the result at adoption. Either can be replaced explicitly. The host knows the starting pair and later replacement. Interpretation of the intervening message is the only unknown.
 
-The [frozen panel and scorer](../scripts/lifetime.py) use digest `3ca2c1e488f4fea477fe6c8887c6f4d4da0019afcf03bd9b15ca452631c1be35`. Cross two new name pairs and two wording styles with all 13 behaviors. Each block includes four literal assignments, a rejection, and four conditional mappings each expressed as a standing rule and a one-time choice. The resulting 16 pairs of conditional instructions have identical immediate answers for every possible starting state.
+The [frozen panel and scorer](../research/scripts/lifetime.py) use digest `3ca2c1e488f4fea477fe6c8887c6f4d4da0019afcf03bd9b15ca452631c1be35`. Cross two new name pairs and two wording styles with all 13 behaviors. Each block includes four literal assignments, a rejection, and four conditional mappings each expressed as a standing rule and a one-time choice. The resulting 16 pairs of conditional instructions have identical immediate answers for every possible starting state.
 
 Each instruction faces three independent tests. Each observes the initial result and the result of a subsequent explicit assignment to one field. The [minimal distinguishing triple](transitions.md#what-todays-answers-cannot-identify) is reflected across fields and values to balance the four blocks. All three tests together distinguish the 13 behaviors. On 24 one-time and 24 live cases the later assignment changes the input to a conditional, which is where timing matters.
 
@@ -46,13 +46,13 @@ The primary run used `qwen/qwen4-35b-a3b` at temperature zero with reasoning off
 
 ## How small can the state be after adoption?
 
-A separate [offline audit](../scripts/lifetime_state.py) checks what must remain in memory once a starting pair is known. Store the current pair and one of three possibilities for the field still governed by a standing rule. It can be the recipient, the stop rule or neither. Keep the original instruction separately for evidence and correction.
+A separate [offline audit](../research/scripts/lifetime_state.py) checks what must remain in memory once a starting pair is known. Store the current pair and one of three possibilities for the field still governed by a standing rule. It can be the recipient, the stop rule or neither. Keep the original instruction separately for evidence and correction.
 
 * Replacing the governed field severs the dependency, even if the written value is identical.
 * Changing the input to a standing rule flips its output. Every nonconstant mapping on this binary domain is a bijection. Repeating the same input leaves the output alone.
 * With no standing rule, replace only the named value.
 
-The 13 behaviors on four starting pairs reach **12 states**. Every pair of distinct states differs in its current values or the values after one of the four possible literal writes. The transition stays within this set. The [tests](../scripts/test_lifetime.py) compare every reachable transition against a reference that retains the full mapping. Thus the 12 states are necessary and sufficient for the current pair and arbitrary sequences of literal replacements. Undo, missing evidence, new conditional assignments, larger domains and questions about provenance are outside this result.
+The 13 behaviors on four starting pairs reach **12 states**. Every pair of distinct states differs in its current values or the values after one of the four possible literal writes. The transition stays within this set. The [tests](../research/scripts/test_lifetime.py) compare every reachable transition against a reference that retains the full mapping. Thus the 12 states are necessary and sufficient for the current pair and arbitrary sequences of literal replacements. Undo, missing evidence, new conditional assignments, larger domains and questions about provenance are outside this result.
 
 For example, a standing rule currently assigns Mina. Explicitly assigning Mina again can remove that rule without changing either visible value. When the policy changes later, Mina remains the recipient. A memory that drops an edit whenever both current values stay the same misses that distinction.
 
@@ -65,17 +65,17 @@ With the true starting result supplied, the joint menu's predicted dependency yi
 The tests and plan run without a model. Replay requires the local receipts and pinned tokenizer. Only the explicit `--run` flag permits missing requests to LM Studio over loopback. The offline audit verifies the sealed primary result first.
 
 ```sh
-python3 -B -m unittest scripts.test_lifetime
-python3 -B -m scripts.lifetime --plan
+python3 -B -m unittest research.scripts.test_lifetime
+python3 -B -m research.scripts.lifetime --plan
 export PYTHONPATH="$PWD:$PWD/datasets/compaction-evals/drift/src"
 py=datasets/compaction-evals/venv/bin/python
-"$py" -B -m scripts.lifetime
-"$py" -B -m scripts.lifetime --audit
+"$py" -B -m research.scripts.lifetime
+"$py" -B -m research.scripts.lifetime --audit
 ```
 
 ## Follow-up on the same messages
 
-After the primary result we fixed a [clause comparison](../scripts/lifetime_clauses.py) under `3b1a54dcb322cbb9d95f780377e872f490fde353dd6baa6d0639fd197acb8bff`. Both approaches ask a separate question about timing. Hold that answer, the effect prompt and the option order fixed. Compare the effect of reading the full instruction against reading only the assignment sentences. Cross both assignment orders with both timing orders. Compare complete instructions, complete pairs and worst false permissions over all layouts. Charge every occurrence and report exact request reuse separately.
+After the primary result we fixed a [clause comparison](../research/scripts/lifetime_clauses.py) under `3b1a54dcb322cbb9d95f780377e872f490fde353dd6baa6d0639fd197acb8bff`. Both approaches ask a separate question about timing. Hold that answer, the effect prompt and the option order fixed. Compare the effect of reading the full instruction against reading only the assignment sentences. Cross both assignment orders with both timing orders. Compare complete instructions, complete pairs and worst false permissions over all layouts. Charge every occurrence and report exact request reuse separately.
 
 This is an exploratory test of interference. The splitter relies on this panel's wording. When both candidate names appear, each sentence containing a candidate describes the assignment and the rest specify timing. Otherwise read the whole message without a timing call. An inferred conditional with no timing is unresolved. A name mentioned in a timing exception or a mapping expressed through pronouns could violate this convention.
 
@@ -103,9 +103,9 @@ No alternative recovered either timing of two mappings. One sets the stop rule t
 The [assignment study](assignment-spans.md) tested explicit source spans, a field reader and source name selection. Exchanging two complete clauses changed the selected name on 28–30 of 32 messages without changing their meaning.
 
 ```sh
-python3 -B -m scripts.lifetime_clauses --plan
-"$py" -B -m scripts.lifetime_clauses
-"$py" -B -m scripts.lifetime_clauses --audit
+python3 -B -m research.scripts.lifetime_clauses --plan
+"$py" -B -m research.scripts.lifetime_clauses
+"$py" -B -m research.scripts.lifetime_clauses --audit
 ```
 
 The final command verifies both parent reports. Its audit digest starts with `e81068319b93`.
