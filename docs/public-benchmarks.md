@@ -156,12 +156,29 @@ Run via upstream `compactbench.runner.cycle.execute_cycle` and `compute_metrics`
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `v04_rust_standalone` (0 LLM writer calls) | 12.33% | [9.63%, 15.17%] | 12.29% | 3.31% | 2.68% | 4.00% | +7.23 pp (17.78 → 12.33) | 3.98% | 1,016.0 | 9.7s |
 | `starter_template` (1 Qwen4 call/cycle) | 54.71% | [47.20%, 59.47%] | 60.54% | 8.29% | 8.72% | 12.00% | −0.28 pp (58.25 → 55.32) | 0.80% | 1,004.5 | 454.5s |
-| `v04_reasoning_trace_hybrid` (256-tok Rust anchors + 4-slot prompt, 1 Qwen4 call/cycle) | **58.10%** | [52.73%, 62.19%] | **64.08%** | **4.42%** | 10.07% | 20.00% | +21.11 pp (69.93 → 48.95) | **0.27%** | 1,016.0 | 587.5s |
+| `v04_reasoning_trace_hybrid` (256-tok Rust anchors + 4-slot prompt) | **58.10%** | [52.73%, 62.19%] | **64.08%** | 4.42% | 10.07% | 20.00% | +21.11 pp (69.93 → 48.95) | **0.27%** | 1,016.0 | 587.5s |
+| `v04_laminar_reasoning_trace` (ablation, `112971f`: `1.4×` cap + head-trim) | 46.46% | [39.83%, 56.30%] | 44.73% | **2.21%** | 9.40% | **0.00%** | +13.00 pp (60.14 → 39.30) | 0.53% | 963.8 | 564.6s |
+| `v04_laminar_v2` (ablation, pre-rebalance: `4×` cap + steep digit/currency boost) | 44.04% | [32.52%, 54.44%] | 43.88% | 7.73% | **5.37%** | 4.00% | +13.24 pp (54.65 → 38.47) | 1.59% | 967.3 | 636.3s |
 
 - `v04_reasoning_trace_hybrid` beat `starter_template` on all 4 reused histories (`+3.38 pp` overall, `+3.53 pp` excluding `task_continuity`), nearly halved `trap_rate` (`8.29% → 4.42%`), and reached **69.93%** at Cycle 0 (`+11.67 pp` vs `58.25%`).
-- Per-family delta (`hybrid − template`): `conditional_scope` `+20.03 pp` (69.23% vs 49.20%), `buried_constraint` `+13.39 pp` (65.72% vs 52.33%), `reference_resolution` `+7.50 pp` (47.50% vs 40.00%), `numeric_precision` `+4.50 pp` (78.57% vs 74.07%), `task_continuity` `+2.31 pp` (16.20% vs 13.89%), `provenance_authority` `0.00 pp` (82.50%), `decision_override` `−3.45 pp` (63.79% vs 67.24%), `entity_confusion` `−17.23 pp` (41.24% vs 58.47%).
-- Writer/reader tokens: `v04_rust_standalone` `0+0` / `115,156+2,857`; `starter_template` `330,204+24,001` / `103,273+3,235`; `v04_reasoning_trace_hybrid` `341,912+38,120` / `104,953+3,634`.
-- **Key failure mode observed:** `v04_reasoning_trace_hybrid` dropped from `69.93%` at Cycle 0 to `48.95%` at Cycle 4 (`+21.11 pp` decay) and regressed `−17.23 pp` on `entity_confusion` while saturating `1,016.0` tokens (`38.1k` vs `24.0k` writer completion tokens). Tighter `Falsified Attempts` / `FACT_SLOT:` budgeting and tail-truncation protection are needed before spending fresh histories.
+- Per-family scores across the 4 LLM arms:
+
+| Family | `starter_template` | `hybrid` | `laminar_v1` | `laminar_v2` |
+| --- | ---: | ---: | ---: | ---: |
+| `buried_constraint` | 52.33% | **65.72%** | 43.06% | 42.86% |
+| `conditional_scope` | 49.20% | 69.23% | **74.52%** | 42.44% |
+| `decision_override` | **67.24%** | 63.79% | 60.34% | 39.66% |
+| `entity_confusion` | **58.47%** | 41.24% | 40.68% | 26.27% |
+| `numeric_precision` | 74.07% | 78.57% | 12.00% | **88.46%** |
+| `provenance_authority` | **82.50%** | **82.50%** | 75.00% | 25.00% |
+| `reference_resolution` | 40.00% | **47.50%** | 7.50% | 42.50% |
+| `task_continuity` | 13.89% | 16.20% | **58.56%** | 45.14% |
+
+- Writer/reader tokens: `v04_rust_standalone` `0+0` / `115,156+2,857`; `starter_template` `330,204+24,001` / `103,273+3,235`; `v04_reasoning_trace_hybrid` `341,912+38,120` / `104,953+3,634`; `v04_laminar_reasoning_trace` `338,374+27,809` / `99,361+3,503`; `v04_laminar_v2` `339,310+30,458` / `101,698+3,644`.
+- **Ablation takeaways:**
+  - `v04_laminar_reasoning_trace` (`1.4×` completion cap + head-only section trim) hit `finish_reason=length` on 13/20 cycles yet unlocked `task_continuity` **58.56%** (`+44.68 pp` vs template), `conditional_scope` **74.52%** (`+25.32 pp`), `trap_rate` **2.21%**, and `hallucination_rate` **0.00%**. Case `734dec` (only case finishing under `1,433` on 4/5 cycles) scored **65.65%**.
+  - `v04_laminar_v2` eliminated `length` truncations (20/20 `finish=stop`) and rocketed `numeric_precision` from `12.00%` to **88.46%** (`100%/100%/80%/90%`) and `stale_rate` down to **5.37%**, but because Qwen4 still emitted `3,955–7,798` chars (`1,242–2,395` tokens) against a `1,024`-token cap, the steep digit/currency boost (`+3/+3/*4`) pruned non-numeric `provenance_authority` (`75.00% → 25.00%`), `decision_override` (`60.34% → 39.66%`), and `entity_confusion` (`40.68% → 26.27%`).
+  - `packing.rs`'s `line_signal` has since been rebalanced to a gently bounded `4..=6` (`1.5×`) factual-cue nudge so compact non-numeric authority/entity lines survive alongside numeric facts. **Core lesson:** post-hoc heuristic trimming cannot safely substitute for concise generation when the writer overshoots by `1.5–2.3×`; closing the loop with budget-feedback convergence (or 2-pass condensation) is the right next step before spending fresh Practice histories.
 
 ## Next decision
 
