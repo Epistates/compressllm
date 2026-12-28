@@ -61,3 +61,7 @@ test = true
 [[example]]
 name = "work_sync"
 test = true
+
+[[example]]
+name = "v04_comparator"
+required-features = ["bpe"]
