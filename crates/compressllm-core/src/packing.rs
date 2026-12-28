@@ -866,35 +866,44 @@ fn has_numeric_or_kv_fact(line: &str) -> bool {
         || line.contains(": ")
 }
 
-fn line_signal(line: &str) -> u64 {
-    let has_cue = structural_signal_score(line) > 0 || has_numeric_or_kv_fact(line);
-    let has_multi_cue = structural_signal_score(line) >= 2
-        || (line.bytes().any(|b| b.is_ascii_digit())
-            && (line.contains('$')
-                || line.contains('€')
-                || line.contains('£')
-                || line.contains('%')));
-    4 + u64::from(has_cue) + u64::from(has_multi_cue)
-}
-
-fn line_density(line: &str, tok: u64) -> u64 {
-    line_signal(line).saturating_mul(1000) / tok.max(1)
-}
-
-/// Computes a domain-agnostic information-density weight for a section body.
-///
-/// Combines structural cue density (`structural_signal_score` plus numeric/currency/key-value
-/// fact cues per token, without biasing toward markdown `|` formatting) with sublinear
-/// `sqrt(body_tokens)` scaling so verbose prose cannot crowd out compact factual sections.
-fn adaptive_section_weight(body: &[&str], body_tokens: u64) -> u64 {
-    let mut sig_sum = 0u64;
-    for line in body {
-        let sig = u64::from(structural_signal_score(line)) + u64::from(has_numeric_or_kv_fact(line));
-        sig_sum = sig_sum.saturating_add(sig);
+fn has_proper_noun_binding(line: &str) -> bool {
+    let mut cap_count = 0usize;
+    for word in line.split_whitespace().skip(1) {
+        let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && trimmed.len() >= 2
+        {
+            cap_count += 1;
+            if cap_count >= 2 {
+                return true;
+            }
+        }
     }
-    let density_bps = (sig_sum.saturating_mul(1000) / body_tokens.max(1)).min(150);
-    let concise_scale = integer_sqrt(body_tokens.max(1)).min(30);
-    ((10 + concise_scale) * (100 + density_bps) / 100).clamp(10, 80)
+    false
+}
+
+/// Returns true for lines carrying concrete factual structure: domain-agnostic structural cues,
+/// numeric/currency/key-value facts, pipe-delimited records, or multi-entity proper-noun bindings.
+fn has_factual_cue(line: &str) -> bool {
+    structural_signal_score(line) > 0
+        || has_numeric_or_kv_fact(line)
+        || line.contains('|')
+        || has_proper_noun_binding(line)
+}
+
+/// Computes a fair, entity-aware information-density weight for a section body.
+///
+/// Treats entity/role/org records and conditional scope rules on equal footing with numeric
+/// sections and bounds the weight ratio to roughly `2×` (`10..=40`) so no active factual section
+/// is starved by a sibling.
+fn adaptive_section_weight(body: &[&str], body_tokens: u64) -> u64 {
+    let sig_sum: u64 = body.iter().map(|l| u64::from(has_factual_cue(l))).sum();
+    let density_bps = (sig_sum.saturating_mul(1000) / body_tokens.max(1)).min(60);
+    let concise_scale = integer_sqrt(body_tokens.max(1)).min(20);
+    ((10 + concise_scale) * (100 + density_bps) / 100).clamp(10, 40)
 }
 
 fn match_explicit_section_weight(heading: Option<&str>, weights: &[(&str, u32)]) -> Option<u64> {
@@ -1029,7 +1038,7 @@ pub fn pack_markdown_sections_with_weights(
         .iter()
         .map(|s| {
             s.heading
-                .map(|h| estimator.estimate(h).estimated.saturating_add(1))
+                .map(|h| estimator.estimate(h).estimated)
                 .unwrap_or(0)
         })
         .collect();
@@ -1044,12 +1053,9 @@ pub fn pack_markdown_sections_with_weights(
         })
         .collect();
 
-    // Reserve header costs and inter-section blank-line separators.
-    let sep_cost = u64::try_from(n.saturating_sub(1)).unwrap_or(0);
-    let reserved = header_costs
-        .iter()
-        .copied()
-        .fold(sep_cost, u64::saturating_add);
+    // Reserve exact heading token costs (no phantom newline padding; exact safety loop below
+    // guarantees <= max_tokens).
+    let reserved = header_costs.iter().copied().fold(0u64, u64::saturating_add);
     let mut remaining = max_tokens.saturating_sub(reserved);
 
     // Weighted water-filling over section bodies.
@@ -1114,12 +1120,12 @@ pub fn pack_markdown_sections_with_weights(
         }
     }
 
-    // Select lines inside each over-quota section by coordinate-optimal factual density
-    // (descending density, ties broken by original index), then re-sort ascending so document
-    // order is preserved.
+    // Two-tier order-preserving selection inside each over-quota section:
+    // - Tier 1: lines carrying factual cues (structural, numeric/KV, pipe record, or >=2 entities).
+    // - Tier 2: low-signal prose lines.
+    // Avoids any `1 / token` penalty so rich multi-attribute entity/scope lines survive cleanly.
     let mut owned_clips: Vec<Option<String>> = vec![None; n];
     let mut kept_bodies: Vec<Vec<usize>> = Vec::with_capacity(n);
-    let mut line_costs_all: Vec<Vec<u64>> = Vec::with_capacity(n);
     for (i, sec) in sections.iter().enumerate() {
         let costs: Vec<u64> = sec
             .body
@@ -1130,38 +1136,80 @@ pub fn pack_markdown_sections_with_weights(
         if body_costs[i] <= alloc[i] {
             kept.extend(0..sec.body.len());
         } else if alloc[i] > 0 {
-            let mut ranked: Vec<(u64, usize)> = sec
-                .body
-                .iter()
-                .enumerate()
-                .map(|(li, line)| (line_density(line, costs[li]), li))
-                .collect();
-            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut used = 0u64;
-            for (_, li) in ranked {
-                let line_cost = costs[li].saturating_add(u64::from(!kept.is_empty()));
-                if used.saturating_add(line_cost) <= alloc[i] {
-                    kept.push(li);
-                    used = used.saturating_add(line_cost);
+            let mut tier1: Vec<usize> = Vec::new();
+            let mut tier2: Vec<usize> = Vec::new();
+            for (li, line) in sec.body.iter().enumerate() {
+                if has_factual_cue(line) {
+                    tier1.push(li);
+                } else {
+                    tier2.push(li);
+                }
+            }
+
+            let tier1_total: u64 = tier1.iter().map(|&li| costs[li]).sum();
+
+            if tier1_total <= alloc[i] {
+                kept.extend(tier1.iter().copied());
+                let mut used = tier1_total;
+                for li in tier2 {
+                    let c = costs[li];
+                    if used.saturating_add(c) <= alloc[i] {
+                        kept.push(li);
+                        used = used.saturating_add(c);
+                    }
+                }
+            } else {
+                // Balanced head (70%) + tail (30%) of Tier 1 in original order, then fill any
+                // leftover budget from remaining Tier-1 lines front-to-back.
+                let head_budget = alloc[i].saturating_mul(70) / 100;
+                let mut head: Vec<usize> = Vec::new();
+                let mut head_used = 0u64;
+                let mut tail_start = 0usize;
+                for (pos, &li) in tier1.iter().enumerate() {
+                    let c = costs[li];
+                    if head_used.saturating_add(c) <= head_budget {
+                        head.push(li);
+                        head_used = head_used.saturating_add(c);
+                        tail_start = pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let rem_budget = alloc[i].saturating_sub(head_used);
+                let mut tail: Vec<usize> = Vec::new();
+                let mut tail_used = 0u64;
+                for &li in tier1[tail_start..].iter().rev() {
+                    let c = costs[li];
+                    if tail_used.saturating_add(c) <= rem_budget {
+                        tail.push(li);
+                        tail_used = tail_used.saturating_add(c);
+                    }
+                }
+                tail.reverse();
+                kept.extend(head);
+                kept.extend(tail);
+                let mut total_used = head_used.saturating_add(tail_used);
+                for &li in &tier1 {
+                    if kept.contains(&li) {
+                        continue;
+                    }
+                    let c = costs[li];
+                    if total_used.saturating_add(c) <= alloc[i] {
+                        kept.push(li);
+                        total_used = total_used.saturating_add(c);
+                    }
                 }
             }
             kept.sort_unstable();
             if kept.is_empty() && !sec.body.is_empty() && alloc[i] >= 4 {
-                let best_li = sec
-                    .body
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(li, line)| (line_density(line, costs[*li]), std::cmp::Reverse(*li)))
-                    .map(|(li, _)| li)
-                    .unwrap_or(0);
-                let clipped = clip_str_to_tokens(sec.body[best_li], alloc[i], estimator);
+                let first_li = tier1.first().copied().unwrap_or(0);
+                let clipped = clip_str_to_tokens(sec.body[first_li], alloc[i], estimator);
                 if !clipped.is_empty() {
                     owned_clips[i] = Some(clipped);
-                    kept.push(best_li);
+                    kept.push(first_li);
                 }
             }
         }
-        line_costs_all.push(costs);
         kept_bodies.push(kept);
     }
 
@@ -1188,9 +1236,9 @@ pub fn pack_markdown_sections_with_weights(
         blocks.join("\n\n")
     };
 
-    // Deterministic overshoot safety loop: drop the lowest-density line (ties broken by last
-    // index) from whichever section currently uses the most body tokens (preferring sections
-    // with >1 line before touching 1-line sections).
+    // Exact-token safety loop: drop Tier-2 lines first from the largest multi-line section;
+    // if only Tier-1 lines remain, drop an interior line just before the tail (keeping leading
+    // definitions and trailing updates intact) or the last line when len <= 2.
     let mut rendered = build_rendered(&kept_bodies, &owned_clips);
     while estimator.estimate(&rendered).estimated > max_tokens {
         let body_tok = |i: usize| -> u64 {
@@ -1208,10 +1256,18 @@ pub fn pack_markdown_sections_with_weights(
             estimator.estimate(&joined).estimated
         };
 
+        let pick_tier2 = (0..n)
+            .filter(|&i| {
+                kept_bodies[i].len() > 1
+                    && kept_bodies[i]
+                        .iter()
+                        .any(|&li| !has_factual_cue(sections[i].body[li]))
+            })
+            .max_by_key(|&i| (body_tok(i), kept_bodies[i].len()));
         let pick_multi = (0..n)
             .filter(|&i| kept_bodies[i].len() > 1)
             .max_by_key(|&i| (body_tok(i), kept_bodies[i].len()));
-        let pick = pick_multi.or_else(|| {
+        let pick = pick_tier2.or(pick_multi).or_else(|| {
             (0..n)
                 .filter(|&i| !kept_bodies[i].is_empty())
                 .max_by_key(|&i| body_tok(i))
@@ -1219,18 +1275,13 @@ pub fn pack_markdown_sections_with_weights(
 
         match pick {
             Some(idx) => {
-                if kept_bodies[idx].len() > 1 {
-                    let drop_pos = kept_bodies[idx]
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(_, &li)| {
-                            (
-                                line_density(sections[idx].body[li], line_costs_all[idx][li]),
-                                std::cmp::Reverse(li),
-                            )
-                        })
-                        .map(|(pos, _)| pos)
-                        .unwrap_or(kept_bodies[idx].len() - 1);
+                if let Some(t2_pos) = kept_bodies[idx]
+                    .iter()
+                    .rposition(|&li| !has_factual_cue(sections[idx].body[li]))
+                {
+                    kept_bodies[idx].remove(t2_pos);
+                } else if kept_bodies[idx].len() > 2 {
+                    let drop_pos = kept_bodies[idx].len() - 2;
                     kept_bodies[idx].remove(drop_pos);
                 } else {
                     kept_bodies[idx].pop();
@@ -1242,6 +1293,40 @@ pub fn pack_markdown_sections_with_weights(
             }
             None => {
                 return clip_str_to_tokens(&rendered, max_tokens, estimator);
+            }
+        }
+    }
+
+    // Exact-token greedy round-robin refill pass: reclaim any slack under `max_tokens` by
+    // re-adding unselected Tier-1 lines first (then Tier-2) without exceeding `max_tokens`.
+    for want_tier1 in [true, false] {
+        loop {
+            let mut added_any = false;
+            for i in 0..n {
+                if owned_clips[i].is_some() {
+                    continue;
+                }
+                let next_li = (0..sections[i].body.len()).find(|&li| {
+                    !kept_bodies[i].contains(&li)
+                        && has_factual_cue(sections[i].body[li]) == want_tier1
+                });
+                let Some(li) = next_li else {
+                    continue;
+                };
+                let insert_pos = kept_bodies[i]
+                    .binary_search(&li)
+                    .unwrap_or_else(|pos| pos);
+                kept_bodies[i].insert(insert_pos, li);
+                let cand = build_rendered(&kept_bodies, &owned_clips);
+                if estimator.estimate(&cand).estimated <= max_tokens {
+                    rendered = cand;
+                    added_any = true;
+                } else {
+                    kept_bodies[i].remove(insert_pos);
+                }
+            }
+            if !added_any {
+                break;
             }
         }
     }

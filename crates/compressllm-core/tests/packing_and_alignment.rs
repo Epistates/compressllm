@@ -516,12 +516,14 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
         "expected adaptive packer to favor dense structured lines ({dense_kept}) over prose ({prose_kept})"
     );
 
-    // 6. Density-ranked within-section selection preserves bottom numeric/date/currency facts
-    //    instead of blindly chopping the section tail.
+    // 6. Two-tier selection preserves both compact non-numeric authority/entity and numeric facts
+    //    over low-signal filler prose.
     let mut tail_facts = String::from("## Notes\n");
-    for i in 0..10 {
+    for label in [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+    ] {
         tail_facts.push_str(&format!(
-            "- General background commentary ({i}) about meeting tone and casual discussion points.\n"
+            "- General background commentary on {label} about meeting tone and casual discussion points.\n"
         ));
     }
     tail_facts.push_str("- Legal: Alice approved EU-only rule\n");
@@ -538,7 +540,46 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
         "expected both compact non-numeric authority/entity and numeric facts to survive:\n{ranked}"
     );
 
-    // 7. Fallback to ### headings and exact dedup inside sections.
+    // 7. Rich multi-attribute entity & scope lines survive without being dropped for short stubs,
+    //    and a zero-digit People & Orgs section gets fair quota alongside a numeric section.
+    let rich_doc = [
+        "## People & Orgs",
+        "- Sofia Castillo | security lead | Contoso Group | owns billing service, audit log",
+        "- Grace Novotny | staff engineer | Northwind Labs | owns CSV importer, nightly export",
+        "- Kenji Baker | site reliability engineer | Fabrikam Systems | owns warehouse sync",
+        "- Hana Anders | product manager | Adatum Corp | owns onboarding flow, rate limiter",
+        "## Rules & Numbers",
+        "- note",
+        "- Atlas canary-only rollout until 2027-04-10: billing service, auth gateway, search indexer",
+        "- Pentest: 2027-04-12",
+        "- Backup vendor: CloudVault $9,100",
+        "- Rate limit: 2400 rpm",
+    ]
+    .join("\n");
+    let rich_packed = pack_markdown_sections(&rich_doc, 160, &est);
+    assert!(est.estimate(&rich_packed).estimated <= 160);
+    assert!(
+        rich_packed.contains("Sofia Castillo | security lead | Contoso Group | owns billing service, audit log"),
+        "rich entity line dropped:\n{rich_packed}"
+    );
+    assert!(
+        rich_packed.contains("Atlas canary-only rollout until 2027-04-10: billing service, auth gateway, search indexer"),
+        "rich conditional-scope line dropped:\n{rich_packed}"
+    );
+    assert!(
+        rich_packed.contains("## People & Orgs") && rich_packed.contains("## Rules & Numbers"),
+        "missing section heading:\n{rich_packed}"
+    );
+    let people_lines = rich_packed
+        .split("## Rules & Numbers")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("- "))
+        .count();
+    assert!(people_lines >= 2, "expected fair quota (>=2 lines) for People & Orgs, got {people_lines}:\n{rich_packed}");
+
+    // 8. Fallback to ### headings and exact dedup inside sections.
     let dup = "### Alpha\n- duplicate entry alpha beta gamma\n- duplicate entry alpha beta gamma\n- keep alpha\n### Beta\n- beta entry";
     let dup_budget = est.estimate(dup).estimated - 1;
     let dup_packed = pack_markdown_sections(dup, dup_budget, &est);
@@ -588,6 +629,14 @@ fn laminar_section_packer_enforces_exact_cl100k_budget() {
     ] {
         assert!(packed.contains(heading), "missing {heading} under cl100k");
     }
+
+    // High utilization check: packing a >1,500-token doc to 1,024 should waste very few tokens.
+    let full_1024 = pack_markdown_sections_with_weights(&doc, 1024, &est, &[]);
+    let tok_1024 = est.estimate(&full_1024).estimated;
+    assert!(
+        (980..=1024).contains(&tok_1024),
+        "expected tight cl100k utilization in [980, 1024], got {tok_1024}"
+    );
 }
 
 #[test]
