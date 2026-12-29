@@ -241,6 +241,37 @@ End-to-end paired QA pass over contexts exported from `SqliteStore` (`longmemeva
   - `oracle_ceiling - sqlite_bm25_2048`: `+13.08 pp` (95% CI `[+4.67, +22.43]`), showing `sqlite_bm25_2048` already captures **83.9%** of the oracle reader ceiling while leaving clear multi-hop headroom on `multi-session` (`12/25` vs `18/25`) and `temporal-reasoning` (`16/24` vs `21/24`).
 - Totals: reader `713,570 + 21,897` tokens, judge `87,315 + 856` tokens, wall time `1,153.1s`.
 
+#### LongMemEval-S archive-backed QA — v0.4.1 compact packing + thinking reader (`c49d849`, `qwen/qwen4-35b-a3b`)
+
+Paired rerun on the exact same `107` held-out non-abstention questions (`52,964` turns, `~122,556` est. raw haystack tokens/case) and loaded `qwen/qwen4-35b-a3b` (`context_length=100,306`, `parallel=4`). Reader enabled thinking (`reasoning_effort="low"`, `temperature=0.6`, `top_p=0.95`, `max_tokens=1024`), while the category-aware judge stayed identical to the `573a06b` run (`reasoning_effort="none"`, `temperature=0.0`, `max_tokens=16`). `734.6s` total wall time, `0` HTTP errors, `0` malformed judge verdicts, `0` length truncations, `0` judge reasoning tokens, `0` budget violations. **Local self-judge on the 107-question held-out split — not GPT-4o and not an official 500-question leaderboard run.**
+
+| Arm | Budget (`cl100k`) | Judge Acc | 95% Wilson CI | Det Match (non-pref) | Ctx Hit / Complete | Mean Ctx Tok | Compress | Reader RTok |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `sqlite_bm25_2048` (v0.4 `450/450` packer) | 2,048 | 81/107 (75.70%) | [66.78%, 82.84%] | 61/96 (63.54%) | 99/107 / 77/107 | 2,015.7 | 60.8x | 7,486 |
+| `bm25_compact_1024` (v0.4.1 `180/120` packer) | 1,024 | 76/107 (71.03%) | [61.82%, 78.78%] | 65/96 (67.71%) | 98/107 / 74/107 | **997.0** | **122.9x** | 7,986 |
+| `bm25_compact_2048` (v0.4.1 `180/120` packer) | 2,048 | **82/107 (76.64%)** | [67.78%, 83.64%] | **66/96 (68.75%)** | **103/107 / 91/107** | 2,009.4 | 61.0x | 9,157 |
+| `oracle_ceiling` (100% retrieval) | 4,096 | 88/107 (82.24%) | [73.92%, 88.33%] | 65/96 (67.71%) | 107/107 / 107/107 | 705.3 | 173.8x | 8,283 |
+
+- Per-category judge accuracy (all 6 LongMemEval categories):
+
+| Question Type | n | `sqlite_bm25_2048` | `bm25_compact_1024` | `bm25_compact_2048` | `oracle_ceiling` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `knowledge-update` | 19 | **19/19 (100.0%)** | 17/19 (89.5%) | 17/19 (89.5%) | 15/19 (78.9%) |
+| `multi-session` | 25 | 12/25 (48.0%) | 12/25 (48.0%) | **16/25 (64.0%)** | 18/25 (72.0%) |
+| `single-session-assistant` | 11 | **10/11 (90.9%)** | **10/11 (90.9%)** | 9/11 (81.8%) | 9/11 (81.8%) |
+| `single-session-preference` | 11 | **7/11 (63.6%)** | 5/11 (45.5%) | 6/11 (54.5%) | 8/11 (72.7%) |
+| `single-session-user` | 17 | 16/17 (94.1%) | 16/17 (94.1%) | 16/17 (94.1%) | 17/17 (100.0%) |
+| `temporal-reasoning` | 24 | 17/24 (70.8%) | 16/24 (66.7%) | **18/24 (75.0%)** | 21/24 (87.5%) |
+
+- Paired bootstrap deltas (`5,000` draws, `seed=1729`):
+  - `bm25_compact_1024 - sqlite_bm25_2048`: `−4.67 pp` (95% CI `[-10.28, +0.93]`) at half the budget (`122.9×` compression; `+4.17 pp` on deterministic match, `65/96` vs `61/96`).
+  - `bm25_compact_2048 - sqlite_bm25_2048`: `+0.93 pp` (95% CI `[-4.67, +7.48]`; **`+5.21 pp`** deterministic match, **`+16.0 pp` on `multi-session`**, `12/25 → 16/25`).
+  - `bm25_compact_2048 - bm25_compact_1024`: `+5.61 pp` (95% CI `[+0.00, +12.15]`).
+  - `oracle_ceiling - bm25_compact_2048`: **`+5.61 pp`** (95% CI **`[-2.80, +14.95]`**) — `bm25_compact_2048` captures **93.2%** of the oracle reader ceiling at `61.0×` compression, and **beats `oracle_ceiling` on model-free deterministic match (`66/96` vs `65/96`)**.
+- Direct comparison vs the `573a06b` `reasoning_effort="none"` run on the exact same `sqlite_bm25_2048` context: **`73/107 (68.22%) → 81/107 (75.70%)` (`+7.48 pp`)**; overall top arm **`73/107 (68.22%) → 82/107 (76.64%)` (`+8.42 pp`)**, with `knowledge-update` hitting **`19/19 (100%)`** and `temporal-reasoning` reaching **`18/24 (75.0%)`**.
+- Totals: reader `724,705 + 53,887` tokens (including `32,912` reader reasoning tokens across `428` calls), judge `85,973 + 856` tokens, wall time `734.6s`.
+- *(Note: An initial probe on `qwen4-35b-a3b-press-36g-v19-ultra-mtp-mlx` ignored `reasoning_effort="none"`, causing judge truncation at `max_tokens=16` despite `15/15` reader Det Match; switching to the user-requested original `qwen/qwen4-35b-a3b` resolved it cleanly.)*
+
 ## Next decision
 
 For a standalone candidate, first require a repeatable gain outside task continuity on already used Practice histories, with no increase in trap selections. Freeze the writer before spending fresh cases. For the harness, prioritize E1 task preservation and the cost of resuming work. The new transport only matters to that outcome if the host can identify the right work or recover it from unlabelled history. No official submission or held-out run was made in this pass.
