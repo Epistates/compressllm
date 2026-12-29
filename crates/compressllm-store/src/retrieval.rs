@@ -293,6 +293,58 @@ pub fn rank_temporal_candidates(
         .collect()
 }
 
+/// Ranks candidate turns `(turn_seq, blob_id, atom_id, date, text, cos_sim)` whose date falls
+/// inside `window` and whose neural cosine similarity is positive.
+///
+/// Combines normalized Gregorian date proximity (`0.35`) with semantic cosine similarity (`0.65`)
+/// so paraphrase matches jump to the top even when dozens of distractor sessions share the same
+/// calendar day with zero lexical overlap.
+pub fn rank_temporal_semantic_candidates(
+    candidates: &[(u64, BlobId, AtomId, CalendarDate, String, f32)],
+    window: &TemporalWindow,
+    query_text: Option<&str>,
+    max_samples: usize,
+) -> Vec<QueryMatch> {
+    if candidates.is_empty() || max_samples == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u32, u64, QueryMatch)> = Vec::new();
+
+    for (turn_seq, blob_id, atom_id, date, text, cos_sim) in candidates {
+        let date_score = score_date_in_window(*date, window);
+        if date_score == 0 || !cos_sim.is_finite() || *cos_sim <= 0.0 {
+            continue;
+        }
+        let date_norm = f64::from(date_score) / 10_000.0;
+        let sim_norm = f64::from(cos_sim.clamp(0.0, 1.0));
+        let combined = ((0.35 * date_norm + 0.65 * sim_norm) * 10_000.0).round() as u32;
+        let combined = combined.clamp(1, 10_000);
+        let byte_end = text.len().max(1) as u64;
+        let Ok(span) = SourceSpan::new(*blob_id, 0..byte_end, 1..2, Some(*atom_id)) else {
+            continue;
+        };
+        scored.push((
+            combined,
+            *turn_seq,
+            QueryMatch {
+                blob_id: *blob_id,
+                atom_id: *atom_id,
+                turn_seq: *turn_seq,
+                span,
+                excerpt: build_query_excerpt(text, query_text, 400),
+                score_bps: combined,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    scored
+        .into_iter()
+        .take(max_samples)
+        .map(|(_, _, m)| m)
+        .collect()
+}
+
 fn same_session_partner(seq: u64, turns: &BTreeMap<u64, RetrievedTurn>) -> Option<u64> {
     let t = turns.get(&seq)?;
     let cand = if t.role == "assistant" {
@@ -570,5 +622,58 @@ mod tests {
             &est,
         );
         assert!(bloated.selected_turn_seqs.len() < compact.selected_turn_seqs.len());
+    }
+
+    #[test]
+    fn temporal_semantic_ranker_picks_paraphrase_out_of_same_day_crowd() {
+        let target = CalendarDate::from_ymd(2022, 4, 10).unwrap();
+        let window = TemporalWindow {
+            start: target.add_days(-2),
+            end: target.add_days(1),
+            target,
+            exact_anchor: true,
+        };
+        let cands = vec![
+            (
+                1,
+                BlobId([1; 32]),
+                AtomId(1),
+                CalendarDate::from_ymd(2022, 4, 1).unwrap(), // outside window despite high sim
+                "I baked a chocolate cake.".to_owned(),
+                0.95,
+            ),
+            (
+                2,
+                BlobId([2; 32]),
+                AtomId(2),
+                target,
+                "Debugging a Python asyncio deadlock.".to_owned(),
+                0.12,
+            ),
+            (
+                3,
+                BlobId([3; 32]),
+                AtomId(3),
+                target, // zero lexical overlap, high semantic similarity
+                "Trying croissants and banana bread for the dinner party.".to_owned(),
+                0.78,
+            ),
+            (
+                4,
+                BlobId([4; 32]),
+                AtomId(4),
+                target, // non-positive similarity dropped
+                "Unrelated note.".to_owned(),
+                -0.05,
+            ),
+        ];
+        let ranked = rank_temporal_semantic_candidates(
+            &cands,
+            &window,
+            Some("cooking something for my friend a couple of days ago"),
+            10,
+        );
+        let seqs: Vec<u64> = ranked.iter().map(|m| m.turn_seq).collect();
+        assert_eq!(seqs, vec![3, 2]);
     }
 }

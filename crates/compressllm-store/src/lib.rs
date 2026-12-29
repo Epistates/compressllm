@@ -27,6 +27,7 @@ pub use memory::InMemoryStore;
 pub use retrieval::{
     CompactPackConfig, PackedContext, RetrievedTurn, WeightedRetrievalConfig,
     extract_entity_subqueries, pack_retrieved_turns, rank_temporal_candidates,
+    rank_temporal_semantic_candidates,
 };
 pub use sqlite::{
     SqliteStore, fuse_rrf_lists, fuse_rrf_matches, fuse_weighted_rrf_lists,
