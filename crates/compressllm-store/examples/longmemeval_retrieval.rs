@@ -21,7 +21,7 @@ use compressllm_store::sqlite::fuse_rrf_lists;
 use compressllm_store::{
     CalendarDate, CtxQueryRequest, DurabilityMode, FtsIndex, QueryMatch, QueryMode, SqliteStore,
     WeightedRetrievalConfig, extract_entity_subqueries, fuse_weighted_rrf_lists_with_k,
-    parse_temporal_window, rank_temporal_candidates,
+    parse_temporal_window, rank_temporal_candidates, rank_temporal_semantic_candidates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -80,10 +80,75 @@ struct ExportedCase {
     v041_ms: f64,
     v041_hit5: bool,
     v041_rank_turns: Vec<RankedTurnExport>,
+    v042_ms: f64,
+    v042_hit5: bool,
+    v042_rank_turns: Vec<RankedTurnExport>,
     oracle_turns: Vec<u64>,
     tail_turns: Vec<u64>,
     hydrated_turn_atoms: usize,
     turns: BTreeMap<u64, ExportedTurn>,
+}
+
+struct NeuralEmbeddings {
+    dims: usize,
+    queries: Vec<Vec<f32>>,
+    docs: Vec<Vec<Vec<f32>>>,
+}
+
+fn read_u32_le(bytes: &[u8], off: &mut usize) -> Result<u32, Box<dyn std::error::Error>> {
+    let end = off.checked_add(4).ok_or("CLME truncated")?;
+    let slice = bytes.get(*off..end).ok_or("CLME EOF")?;
+    *off = end;
+    Ok(u32::from_le_bytes(slice.try_into()?))
+}
+
+fn read_vec_f32(
+    bytes: &[u8],
+    off: &mut usize,
+    dims: usize,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let byte_len = dims.checked_mul(4).ok_or("CLME size overflow")?;
+    let end = off.checked_add(byte_len).ok_or("CLME truncated")?;
+    let slice = bytes.get(*off..end).ok_or("CLME EOF")?;
+    *off = end;
+    let mut out = Vec::with_capacity(dims);
+    for chunk in slice.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    Ok(out)
+}
+
+fn load_embeddings_bin(path: &str) -> Result<NeuralEmbeddings, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.get(0..4) != Some(b"CLME") {
+        return Err("invalid CLME header".into());
+    }
+    let mut off = 4usize;
+    let dims = read_u32_le(&bytes, &mut off)? as usize;
+    let num_cases = read_u32_le(&bytes, &mut off)? as usize;
+    let _total_turns = read_u32_le(&bytes, &mut off)? as usize;
+    let mut queries = Vec::with_capacity(num_cases);
+    for _ in 0..num_cases {
+        queries.push(read_vec_f32(&bytes, &mut off, dims)?);
+    }
+    let mut docs = Vec::with_capacity(num_cases);
+    for _ in 0..num_cases {
+        let count = read_u32_le(&bytes, &mut off)? as usize;
+        let mut case_docs = Vec::with_capacity(count);
+        for _ in 0..count {
+            case_docs.push(read_vec_f32(&bytes, &mut off, dims)?);
+        }
+        docs.push(case_docs);
+    }
+    Ok(NeuralEmbeddings {
+        dims,
+        queries,
+        docs,
+    })
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn value_to_answer_string(v: &serde_json::Value) -> String {
@@ -350,6 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut json_mode = false;
     let mut limit: Option<usize> = None;
     let mut export_contexts: Option<String> = None;
+    let mut embeddings_bin: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -363,6 +429,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .next()
                 .ok_or("--export-contexts requires an output file path")?;
             export_contexts = Some(val);
+        } else if arg == "--embeddings-bin" {
+            let val = args
+                .next()
+                .ok_or("--embeddings-bin requires a CLME binary path")?;
+            embeddings_bin = Some(val);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag: {arg}").into());
         } else {
@@ -401,6 +472,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "expected 52,964 turns across held-out cases, got {total_turns}"
         );
     }
+
+    let neural = match embeddings_bin.as_deref() {
+        Some(path) => {
+            let loaded = load_embeddings_bin(path)?;
+            assert_eq!(
+                loaded.queries.len(),
+                cases.len(),
+                "CLME case count mismatch"
+            );
+            Some(loaded)
+        }
+        None => None,
+    };
+    let active_dims = neural.as_ref().map_or(EMBED_DIMS, |n| n.dims);
 
     let tmp = tempfile::NamedTempFile::new()?;
     let store = SqliteStore::open(tmp.path(), DurabilityMode::Normal)?;
@@ -445,7 +530,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 store
                     .index_atoms(&tenant, branch, seq, blob_id, &[atom])
                     .await?;
-                let emb = embed_text(&turn.content);
+                let emb = match neural.as_ref() {
+                    Some(n) => n.docs[ci][(seq - 1) as usize].clone(),
+                    None => embed_text(&turn.content),
+                };
                 store
                     .index_atom_embeddings(&tenant, branch, seq, blob_id, &[(AtomId(seq), emb)])
                     .await?;
@@ -456,7 +544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let index_elapsed_sec = index_start.elapsed().as_secs_f64();
 
-    // Evaluate all 6 zero-LLM arms on the exact same held-out cases.
+    // Evaluate all zero-LLM (plus optional cached neural-embedding) arms on the exact same held-out cases.
     let mut arm_bm25 = ArmAccum::new("fts5_bm25", cases.len());
     let mut arm_bm25_ppr = ArmAccum::new("bm25_plus_ppr", cases.len());
     let mut arm_vec = ArmAccum::new("lsh_vector", cases.len());
@@ -464,6 +552,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arm_hybrid_ranker = ArmAccum::new("hybrid_plus_ranker", cases.len());
     let mut arm_weighted_v041 = ArmAccum::new("weighted_rrf_v041", cases.len());
     let mut arm_temporal_v041 = ArmAccum::new("weighted_temporal_v041", cases.len());
+    let mut arm_neural_v042 = ArmAccum::new("bm25_plus_neural_v042", cases.len());
+    let mut arm_neural_temp_v042 = ArmAccum::new("bm25_neural_temporal_v042", cases.len());
     let mut arm_ref = ArmAccum::new("full_scan_ranker_ref", cases.len());
     let fusion_cfg = WeightedRetrievalConfig::default();
     let mut exported_cases: Vec<ExportedCase> = Vec::new();
@@ -518,7 +608,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // 3. Pure-Rust multi-probe LSH BranchVectorIndex (128-dim deterministic hash projection)
         let t_vec_start = Instant::now();
-        let q_vec = embed_text(&case.question);
+        let q_vec = match neural.as_ref() {
+            Some(n) => n.queries[ci].clone(),
+            None => embed_text(&case.question),
+        };
         let vec_samples = store
             .vector_query(
                 &tenant,
@@ -664,13 +757,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 fusion_cfg.temporal_range_weight
             };
-            let mut with_temp = weighted_inputs;
+            let mut with_temp = weighted_inputs.clone();
             with_temp.push((temp_matches.as_slice(), temp_weight));
             fuse_weighted_rrf_lists_with_k(&with_temp, fusion_cfg.rrf_k, CANDIDATE_LIMIT)
         };
         let temp_ms = t_temp_start.elapsed().as_secs_f64() * 1000.0;
         let v041_total_ms = bm25_ms + base_ppr_ms + base_vec_ms + w_ms + temp_ms;
         arm_temporal_v041.record(&turns_of(&temporal_v041), relevant, v041_total_ms);
+
+        // 5d. v0.4.2 neural-hybrid fusion (BM25 1.0 + BranchVectorIndex 0.75 + norm entity 0.35 + sparse PPR)
+        let (neural_v042, neural_temp_v042, v042_total_ms) = if let Some(n) = neural.as_ref() {
+            let t_n_start = Instant::now();
+            let mut n_inputs: Vec<(&[QueryMatch], f64)> = Vec::new();
+            n_inputs.push((bm25_samples.as_slice(), 1.0));
+            n_inputs.push((vec_samples.as_slice(), 0.75));
+            let n_sub_w = if active_sub_count > 0 {
+                0.35 / active_sub_count as f64
+            } else {
+                0.0
+            };
+            for sr in &sub_results {
+                if !sr.is_empty() {
+                    n_inputs.push((sr.as_slice(), n_sub_w));
+                }
+            }
+            if used_ppr_fallback {
+                n_inputs.push((ppr_samples.as_slice(), fusion_cfg.ppr_fallback_weight));
+            }
+            let fused_neural =
+                fuse_weighted_rrf_lists_with_k(&n_inputs, fusion_cfg.rrf_k, CANDIDATE_LIMIT);
+            let n_ms = t_n_start.elapsed().as_secs_f64() * 1000.0;
+            arm_neural_v042.record(
+                &turns_of(&fused_neural),
+                relevant,
+                bm25_ms + vec_ms + base_ppr_ms + w_ms + n_ms,
+            );
+
+            let t_nt_start = Instant::now();
+            let fused_nt = if let Some(window) = temp_window {
+                let ts_cands: Vec<(u64, BlobId, AtomId, CalendarDate, String, f32)> = flat
+                    .iter()
+                    .filter_map(|&(s, _, sd, t)| {
+                        if t.content.is_empty() {
+                            return None;
+                        }
+                        let d = CalendarDate::parse_prefix(sd)?;
+                        let bid =
+                            BlobId(*blake3::hash(format!("c{ci}:t{s}").as_bytes()).as_bytes());
+                        let sim = dot_f32(&q_vec, &n.docs[ci][(s - 1) as usize]);
+                        Some((s, bid, AtomId(s), d, t.content.clone(), sim))
+                    })
+                    .collect();
+                let ts_matches = rank_temporal_semantic_candidates(
+                    &ts_cands,
+                    &window,
+                    Some(&case.question),
+                    CANDIDATE_LIMIT,
+                );
+                if ts_matches.is_empty() {
+                    fused_neural.clone()
+                } else {
+                    let tw = if window.exact_anchor { 0.70 } else { 0.25 };
+                    n_inputs.push((ts_matches.as_slice(), tw));
+                    fuse_weighted_rrf_lists_with_k(&n_inputs, fusion_cfg.rrf_k, CANDIDATE_LIMIT)
+                }
+            } else {
+                fused_neural.clone()
+            };
+            let nt_ms = t_nt_start.elapsed().as_secs_f64() * 1000.0;
+            let total_v042 = bm25_ms + vec_ms + base_ppr_ms + w_ms + n_ms + nt_ms;
+            arm_neural_temp_v042.record(&turns_of(&fused_nt), relevant, total_v042);
+            (fused_neural, fused_nt, total_v042)
+        } else {
+            (Vec::new(), temporal_v041.clone(), v041_total_ms)
+        };
+        let _ = neural_v042;
 
         // 6. Full-scan EvidenceRanker parity reference (matches fit_ranker.rs verbatim)
         let t_ref_start = Instant::now();
@@ -726,6 +887,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     excerpt: m.excerpt.clone(),
                 })
                 .collect();
+            let v042_rank_turns: Vec<RankedTurnExport> = neural_temp_v042
+                .iter()
+                .take(CANDIDATE_LIMIT)
+                .map(|m| RankedTurnExport {
+                    turn_seq: m.turn_seq,
+                    excerpt: m.excerpt.clone(),
+                })
+                .collect();
             let mut oracle_turns: Vec<u64> = relevant.iter().copied().collect();
             oracle_turns.sort_unstable();
             let tail_start = flat.len().saturating_sub(24);
@@ -737,6 +906,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .chain(oracle_turns.iter())
                 .chain(tail_turns.iter())
                 .chain(temporal_v041.iter().take(CANDIDATE_LIMIT).map(|m| &m.turn_seq))
+                .chain(neural_temp_v042.iter().take(CANDIDATE_LIMIT).map(|m| &m.turn_seq))
             {
                 keep_seqs.insert(s);
                 if let Some(p) = same_session_partner(s, &meta_by_seq) {
@@ -771,6 +941,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .take(5)
                 .any(|m| relevant.contains(&m.turn_seq));
+            let v042_hit5 = neural_temp_v042
+                .iter()
+                .take(5)
+                .any(|m| relevant.contains(&m.turn_seq));
 
             exported_cases.push(ExportedCase {
                 question_id: case.question_id.clone(),
@@ -789,6 +963,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 v041_ms: round3(v041_total_ms),
                 v041_hit5,
                 v041_rank_turns,
+                v042_ms: round3(v042_total_ms),
+                v042_hit5,
+                v042_rank_turns,
                 oracle_turns,
                 tail_turns,
                 hydrated_turn_atoms: hydrated_atoms.len(),
@@ -807,25 +984,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let mut arms_out = vec![
+        arm_bm25.finish(),
+        arm_bm25_ppr.finish(),
+        arm_vec.finish(),
+        arm_hybrid.finish(),
+        arm_hybrid_ranker.finish(),
+        arm_weighted_v041.finish(),
+        arm_temporal_v041.finish(),
+    ];
+    if neural.is_some() {
+        arms_out.push(arm_neural_v042.finish());
+        arms_out.push(arm_neural_temp_v042.finish());
+    }
+    arms_out.push(arm_ref.finish());
+
     let report = BenchmarkReport {
         dataset: dataset_path,
         cases: cases.len(),
         total_turns,
         mean_turns_per_case: round2(total_turns as f64 / cases.len() as f64),
-        embed_dims: EMBED_DIMS,
+        embed_dims: active_dims,
         read_pool_size,
         durability: "Normal".to_owned(),
         index_elapsed_sec: round3(index_elapsed_sec),
-        arms: vec![
-            arm_bm25.finish(),
-            arm_bm25_ppr.finish(),
-            arm_vec.finish(),
-            arm_hybrid.finish(),
-            arm_hybrid_ranker.finish(),
-            arm_weighted_v041.finish(),
-            arm_temporal_v041.finish(),
-            arm_ref.finish(),
-        ],
+        arms: arms_out,
     };
 
     if json_mode {
