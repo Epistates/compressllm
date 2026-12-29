@@ -2697,23 +2697,32 @@ pub fn build_fts5_bm25_or_expr(raw: &str) -> Option<String> {
     }
 }
 
-/// Reciprocal Rank Fusion (`K = 60`) combining arbitrary sparse/dense/sub-query match lists,
-/// preserving turn diversification across up to `max_samples` distinct results.
-pub fn fuse_rrf_lists(lists: &[&[QueryMatch]], max_samples: usize) -> Vec<QueryMatch> {
-    let non_empty: Vec<&[QueryMatch]> = lists.iter().copied().filter(|l| !l.is_empty()).collect();
-    if non_empty.is_empty() {
+/// Weighted Reciprocal Rank Fusion with configurable smoothing constant `k` combining arbitrary
+/// sparse/dense/temporal/sub-query match lists, ignoring empty lists and non-finite or non-positive
+/// weights. Preserves turn diversification across up to `max_samples` distinct results.
+pub fn fuse_weighted_rrf_lists_with_k(
+    lists: &[(&[QueryMatch], f64)],
+    k: f64,
+    max_samples: usize,
+) -> Vec<QueryMatch> {
+    let active: Vec<(&[QueryMatch], f64)> = lists
+        .iter()
+        .copied()
+        .filter(|(l, w)| !l.is_empty() && w.is_finite() && *w > 0.0)
+        .collect();
+    if active.is_empty() {
         return Vec::new();
     }
-    if non_empty.len() == 1 {
-        return diversify_matches_by_turn(non_empty[0].to_vec(), max_samples.max(1));
+    if active.len() == 1 {
+        return diversify_matches_by_turn(active[0].0.to_vec(), max_samples.max(1));
     }
 
-    const K: f64 = 60.0;
+    let k_eff = if k.is_finite() && k > 0.0 { k } else { 60.0 };
     let mut fused: BTreeMap<(BlobId, u64, AtomId), (f64, QueryMatch)> = BTreeMap::new();
 
-    for list in non_empty {
+    for (list, weight) in active {
         for (rank, m) in list.iter().enumerate() {
-            let contrib = 1.0 / (K + rank as f64 + 1.0);
+            let contrib = weight / (k_eff + rank as f64 + 1.0);
             fused
                 .entry((m.blob_id, m.turn_seq, m.atom_id))
                 .and_modify(|(score, existing)| {
@@ -2742,6 +2751,22 @@ pub fn fuse_rrf_lists(lists: &[&[QueryMatch]], max_samples: usize) -> Vec<QueryM
 
     let ordered: Vec<QueryMatch> = ranked.into_iter().map(|(_, m)| m).collect();
     diversify_matches_by_turn(ordered, max_samples.max(1))
+}
+
+/// Weighted Reciprocal Rank Fusion (`K = 60`) combining arbitrary sparse/dense/temporal/sub-query
+/// match lists, ignoring empty lists and non-finite or non-positive weights.
+pub fn fuse_weighted_rrf_lists(
+    lists: &[(&[QueryMatch], f64)],
+    max_samples: usize,
+) -> Vec<QueryMatch> {
+    fuse_weighted_rrf_lists_with_k(lists, 60.0, max_samples)
+}
+
+/// Reciprocal Rank Fusion (`K = 60`) combining arbitrary sparse/dense/sub-query match lists,
+/// preserving turn diversification across up to `max_samples` distinct results.
+pub fn fuse_rrf_lists(lists: &[&[QueryMatch]], max_samples: usize) -> Vec<QueryMatch> {
+    let weighted: Vec<(&[QueryMatch], f64)> = lists.iter().copied().map(|l| (l, 1.0)).collect();
+    fuse_weighted_rrf_lists(&weighted, max_samples)
 }
 
 /// Reciprocal Rank Fusion (`K = 60`) combining sparse BM25 and dense vector matches,
@@ -3933,5 +3958,36 @@ mod tests {
                 .unwrap();
             assert_eq!(res.total_matches, 0);
         }
+    }
+
+    #[test]
+    fn weighted_rrf_preserves_primary_bm25_while_lifting_consensus() {
+        let mk = |seq: u64| QueryMatch {
+            blob_id: BlobId([seq as u8; 32]),
+            atom_id: AtomId(seq),
+            turn_seq: seq,
+            span: SourceSpan::new(BlobId([seq as u8; 32]), 0..4, 1..2, Some(AtomId(seq))).unwrap(),
+            excerpt: format!("turn {seq}"),
+            score_bps: 100,
+        };
+        let bm25 = [mk(10), mk(20), mk(30)];
+        let noisy = [mk(99), mk(20), mk(88)];
+        let fused = fuse_weighted_rrf_lists(
+            &[
+                (&bm25, 1.0),
+                (&noisy, 0.15),
+                (&noisy, 0.0),
+                (&noisy, -1.0),
+                (&noisy, f64::NAN),
+                (&noisy, f64::INFINITY),
+            ],
+            5,
+        );
+        // Primary BM25 #1 (10) beats noisy #1 (99), while consensus turn 20 overtakes turn 10.
+        let seqs: Vec<u64> = fused.iter().map(|m| m.turn_seq).collect();
+        assert_eq!(seqs[0], 20, "{seqs:?}");
+        assert_eq!(seqs[1], 10, "{seqs:?}");
+        assert_eq!(seqs[2], 30, "{seqs:?}");
+        assert!(seqs.iter().position(|&s| s == 30) < seqs.iter().position(|&s| s == 99));
     }
 }
