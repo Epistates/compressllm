@@ -19,7 +19,9 @@ use compressllm_core::segment::LogicalAtom;
 use compressllm_core::{AtomId, BlobId, BranchId, SourceSpan, TenantKey};
 use compressllm_store::sqlite::fuse_rrf_lists;
 use compressllm_store::{
-    CtxQueryRequest, DurabilityMode, FtsIndex, QueryMatch, QueryMode, SqliteStore,
+    CalendarDate, CtxQueryRequest, DurabilityMode, FtsIndex, QueryMatch, QueryMode, SqliteStore,
+    WeightedRetrievalConfig, extract_entity_subqueries, fuse_weighted_rrf_lists_with_k,
+    parse_temporal_window, rank_temporal_candidates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +77,9 @@ struct ExportedCase {
     ranker_ms: f64,
     ranker_hit5: bool,
     ranker_rank_turns: Vec<u64>,
+    v041_ms: f64,
+    v041_hit5: bool,
+    v041_rank_turns: Vec<RankedTurnExport>,
     oracle_turns: Vec<u64>,
     tail_turns: Vec<u64>,
     hydrated_turn_atoms: usize,
@@ -457,7 +462,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arm_vec = ArmAccum::new("lsh_vector", cases.len());
     let mut arm_hybrid = ArmAccum::new("hybrid_rrf", cases.len());
     let mut arm_hybrid_ranker = ArmAccum::new("hybrid_plus_ranker", cases.len());
+    let mut arm_weighted_v041 = ArmAccum::new("weighted_rrf_v041", cases.len());
+    let mut arm_temporal_v041 = ArmAccum::new("weighted_temporal_v041", cases.len());
     let mut arm_ref = ArmAccum::new("full_scan_ranker_ref", cases.len());
+    let fusion_cfg = WeightedRetrievalConfig::default();
     let mut exported_cases: Vec<ExportedCase> = Vec::new();
     if export_contexts.is_some() {
         exported_cases.reserve(cases.len());
@@ -566,6 +574,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bm25_ms + ppr_ms + vec_ms + rrf_ms + rerank_ms,
         );
 
+        // 5b. v0.4.1 BM25-primary weighted RRF + normalized multi-entity decomposition + sparse-only PPR fallback
+        let t_w_start = Instant::now();
+        let entity_subqueries = extract_entity_subqueries(&case.question);
+        let mut sub_results: Vec<Vec<QueryMatch>> = Vec::with_capacity(entity_subqueries.len());
+        for sub_q in &entity_subqueries {
+            let res = store
+                .ctx_query(
+                    &tenant,
+                    &CtxQueryRequest {
+                        branch_id: branch,
+                        mode: QueryMode::Bm25 {
+                            text: sub_q.clone(),
+                        },
+                        max_samples: CANDIDATE_LIMIT,
+                        page_token_limit: 512,
+                    },
+                )
+                .await?;
+            sub_results.push(res.samples);
+        }
+        let active_sub_count = sub_results.iter().filter(|r| !r.is_empty()).count();
+        let per_sub_weight = if active_sub_count > 0 {
+            fusion_cfg.entity_subquery_total_weight / active_sub_count as f64
+        } else {
+            0.0
+        };
+        let mut weighted_inputs: Vec<(&[QueryMatch], f64)> = Vec::new();
+        weighted_inputs.push((bm25_samples.as_slice(), fusion_cfg.bm25_weight));
+        for sr in &sub_results {
+            if !sr.is_empty() {
+                weighted_inputs.push((sr.as_slice(), per_sub_weight));
+            }
+        }
+        // Only engage PPR (which excludes seeds) when primary BM25 is sparse (< 5 hits).
+        let used_ppr_fallback = bm25_samples.len() < 5;
+        if used_ppr_fallback {
+            weighted_inputs.push((ppr_samples.as_slice(), fusion_cfg.ppr_fallback_weight));
+        }
+        if fusion_cfg.vector_weight > 0.0 {
+            weighted_inputs.push((vec_samples.as_slice(), fusion_cfg.vector_weight));
+        }
+        let weighted_v041 =
+            fuse_weighted_rrf_lists_with_k(&weighted_inputs, fusion_cfg.rrf_k, CANDIDATE_LIMIT);
+        let w_ms = t_w_start.elapsed().as_secs_f64() * 1000.0;
+        let base_ppr_ms = if used_ppr_fallback { ppr_ms } else { 0.0 };
+        let base_vec_ms = if fusion_cfg.vector_weight > 0.0 {
+            vec_ms
+        } else {
+            0.0
+        };
+        arm_weighted_v041.record(
+            &turns_of(&weighted_v041),
+            relevant,
+            bm25_ms + base_ppr_ms + base_vec_ms + w_ms,
+        );
+
+        // 5c. v0.4.1 weighted RRF + lexical-gated pure-Rust Gregorian temporal channel
+        let t_temp_start = Instant::now();
+        let temp_window = CalendarDate::parse_prefix(&case.question_date)
+            .and_then(|ref_date| parse_temporal_window(&case.question, ref_date));
+        let temp_matches: Vec<QueryMatch> = if let Some(window) = temp_window {
+            let temp_cands: Vec<(u64, BlobId, AtomId, CalendarDate, String)> = flat
+                .iter()
+                .filter_map(|&(s, _, sd, t)| {
+                    if t.content.is_empty() {
+                        return None;
+                    }
+                    let d = CalendarDate::parse_prefix(sd)?;
+                    let bid = BlobId(*blake3::hash(format!("c{ci}:t{s}").as_bytes()).as_bytes());
+                    Some((s, bid, AtomId(s), d, t.content.clone()))
+                })
+                .collect();
+            rank_temporal_candidates(
+                &temp_cands,
+                &window,
+                Some(&case.question),
+                CANDIDATE_LIMIT,
+            )
+        } else {
+            Vec::new()
+        };
+        let temporal_v041 = if temp_matches.is_empty() {
+            weighted_v041.clone()
+        } else {
+            let window = temp_window.expect("checked");
+            let temp_weight = if window.exact_anchor {
+                fusion_cfg.temporal_exact_weight
+            } else {
+                fusion_cfg.temporal_range_weight
+            };
+            let mut with_temp = weighted_inputs;
+            with_temp.push((temp_matches.as_slice(), temp_weight));
+            fuse_weighted_rrf_lists_with_k(&with_temp, fusion_cfg.rrf_k, CANDIDATE_LIMIT)
+        };
+        let temp_ms = t_temp_start.elapsed().as_secs_f64() * 1000.0;
+        let v041_total_ms = bm25_ms + base_ppr_ms + base_vec_ms + w_ms + temp_ms;
+        arm_temporal_v041.record(&turns_of(&temporal_v041), relevant, v041_total_ms);
+
         // 6. Full-scan EvidenceRanker parity reference (matches fit_ranker.rs verbatim)
         let t_ref_start = Instant::now();
         let mut ref_scored: Vec<(i32, usize)> = flat
@@ -612,6 +718,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             let ranker_rank_turns: Vec<u64> =
                 ref_turns.iter().copied().take(CANDIDATE_LIMIT).collect();
+            let v041_rank_turns: Vec<RankedTurnExport> = temporal_v041
+                .iter()
+                .take(CANDIDATE_LIMIT)
+                .map(|m| RankedTurnExport {
+                    turn_seq: m.turn_seq,
+                    excerpt: m.excerpt.clone(),
+                })
+                .collect();
             let mut oracle_turns: Vec<u64> = relevant.iter().copied().collect();
             oracle_turns.sort_unstable();
             let tail_start = flat.len().saturating_sub(24);
@@ -622,6 +736,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .chain(oracle_turns.iter())
                 .chain(tail_turns.iter())
+                .chain(temporal_v041.iter().take(CANDIDATE_LIMIT).map(|m| &m.turn_seq))
             {
                 keep_seqs.insert(s);
                 if let Some(p) = same_session_partner(s, &meta_by_seq) {
@@ -652,6 +767,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .take(5)
                 .any(|m| relevant.contains(&m.turn_seq));
             let ranker_hit5 = ref_turns.iter().take(5).any(|s| relevant.contains(s));
+            let v041_hit5 = temporal_v041
+                .iter()
+                .take(5)
+                .any(|m| relevant.contains(&m.turn_seq));
 
             exported_cases.push(ExportedCase {
                 question_id: case.question_id.clone(),
@@ -667,6 +786,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ranker_ms: round3(ref_ms),
                 ranker_hit5,
                 ranker_rank_turns,
+                v041_ms: round3(v041_total_ms),
+                v041_hit5,
+                v041_rank_turns,
                 oracle_turns,
                 tail_turns,
                 hydrated_turn_atoms: hydrated_atoms.len(),
@@ -700,6 +822,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             arm_vec.finish(),
             arm_hybrid.finish(),
             arm_hybrid_ranker.finish(),
+            arm_weighted_v041.finish(),
+            arm_temporal_v041.finish(),
             arm_ref.finish(),
         ],
     };
