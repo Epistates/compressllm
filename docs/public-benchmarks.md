@@ -152,6 +152,34 @@ Measured on the exact same `107` held-out questions (`52,964` turns, mean `495.0
 cargo run --release --offline --locked -p compressllm-store --example longmemeval_retrieval -- datasets/longmemeval_s_cleaned.json
 ```
 
+#### v0.4.2 real neural embeddings (`text-embedding-nomic-embed-text-v1.5`, 768-dim)
+
+Measured at commit `d0f0052` on the exact same `107` held-out questions (`52,964` turns, mean `495.0`/case) using `SqliteStore::open` (`DurabilityMode::Normal`, `read_pool_size=4`, `SCHEMA_VERSION=4`), L2-normalized 768-dim `nomic-embed-text-v1.5` vectors (`search_query` / `search_document` prefixes), and release mode (`--offline --locked`, `index=17.08s` unloaded):
+
+| Arm | hit@5 | complete@5 | hit@10 | MRR@5 | p50 ms | p95 ms | mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fts5_bm25` | **92/107 (85.98%)** | **71/107 (66.36%)** | **100/107 (93.46%)** | 0.6561 | 11.203 | 20.215 | 11.624 |
+| `bm25_plus_ppr` | 51/107 (47.66%) | 31/107 (28.97%) | 83/107 (77.57%) | 0.1618 | 16.527 | 27.403 | 17.255 |
+| `lsh_vector` (768-d multi-probe LSH) | 86/107 (80.37%) | 65/107 (60.75%) | 97/107 (90.65%) | 0.6154 | 13.366 | 14.609 | 13.383 |
+| `hybrid_rrf` | 74/107 (69.16%) | 49/107 (45.79%) | 97/107 (90.65%) | 0.3422 | 29.743 | 42.347 | 30.653 |
+| `hybrid_plus_ranker` | 80/107 (74.77%) | 53/107 (49.53%) | 95/107 (88.79%) | 0.5500 | 29.806 | 42.415 | 30.725 |
+| `weighted_rrf_v041` | **92/107 (85.98%)** | 70/107 (65.42%) | 99/107 (92.52%) | 0.6421 | 12.602 | 43.244 | 16.265 |
+| `weighted_temporal_v041` | **92/107 (85.98%)** | 69/107 (64.49%) | 98/107 (91.59%) | 0.6374 | 12.664 | 43.248 | 16.329 |
+| `bm25_plus_neural_v042` | **92/107 (85.98%)** | **71/107 (66.36%)** | **100/107 (93.46%)** | **0.6665** | 26.140 | 55.940 | 29.655 |
+| `bm25_neural_temporal_v042` | **92/107 (85.98%)** | **71/107 (66.36%)** | **100/107 (93.46%)** | **0.6665** | 26.163 | 55.940 | 29.815 |
+| `full_scan_ranker_ref` | 69/107 (64.49%) | 34/107 (31.78%) | 72/107 (67.29%) | 0.5033 | 0.923 | 1.121 | 0.932 |
+
+- **Zero LSH recall loss:** Pure-Rust multi-probe LSH (`BranchVectorIndex` inside `SqliteStore::vector_query`, mean `495` live vectors/branch > `BRUTE_FORCE_THRESHOLD = 256`) lifted `lsh_vector` from `46/107` / `23/107` / `55/107` (128-d hashed n-grams) to **`86/107 (80.37%)` hit@5 / `65/107 (60.75%)` complete@5 / `97/107 (90.65%)` hit@10** at `13.366 ms` p50 — matching an exact 768-d brute-force cosine scan (`86/107` hit@5, `64/107` complete@5, `97/107` hit@10) with zero recall drop.
+- **Fusion & temporal-semantic ranking:** `bm25_plus_neural_v042` and `bm25_neural_temporal_v042` reached **`MRR@5 = 0.6665`** (up from `0.6561` `fts5_bm25` and `0.6421` `weighted_rrf_v041`) at `26.14–26.16 ms` p50. `rank_temporal_semantic_candidates` matched `bm25_plus_neural_v042` on the 3 remaining same-day paraphrase misses (`9a707b82`, `eac54add`, `gpt4_1e4a8aec`), reflecting the 137M embedding model's within-day semantic ceiling rather than a ranking bug.
+- **Offline `cl100k_base` compact-packed (`180/120`) coverage (zero budget overflows):**
+  - `@1,024` tokens: `v042_compact_1024` `96/107 (89.7%)` hit / **`78/107 (72.9%)` complete** (vs `bm25_compact_1024` `98/107` / `74/107`, v0.4 `sqlite_bm25_1024` `95/107` / `68/107`).
+  - `@2,048` tokens: `v042_compact_2048` **`104/107 (97.2%)` hit / `95/107 (88.8%)` complete** (vs `bm25_compact_2048` `103/107` / `91/107`, v0.4 `sqlite_bm25_2048` `99/107` / `77/107` — **`+16.8 pp` complete** over v0.4).
+  - *Note:* These are offline retrieval/context-coverage metrics, not 500-question QA accuracy.
+
+```sh
+cargo run --release --offline --locked -p compressllm-store --example longmemeval_retrieval -- datasets/longmemeval_s_cleaned.json --embeddings-bin /path/to/longmemeval_107_nomic_f32.bin
+```
+
 ### Offline `v04_comparator` (`--features bpe -- --json`, 115 ms) and AptLLM challenges
 
 | Suite | Arm / Check | Result |
@@ -271,6 +299,36 @@ Paired rerun on the exact same `107` held-out non-abstention questions (`52,964`
 - Direct comparison vs the `573a06b` `reasoning_effort="none"` run on the exact same `sqlite_bm25_2048` context: **`73/107 (68.22%) → 81/107 (75.70%)` (`+7.48 pp`)**; overall top arm **`73/107 (68.22%) → 82/107 (76.64%)` (`+8.42 pp`)**, with `knowledge-update` hitting **`19/19 (100%)`** and `temporal-reasoning` reaching **`18/24 (75.0%)`**.
 - Totals: reader `724,705 + 53,887` tokens (including `32,912` reader reasoning tokens across `428` calls), judge `85,973 + 856` tokens, wall time `734.6s`.
 - *(Note: An initial probe on `qwen4-35b-a3b-press-36g-v19-ultra-mtp-mlx` ignored `reasoning_effort="none"`, causing judge truncation at `max_tokens=16` despite `15/15` reader Det Match; switching to the user-requested original `qwen/qwen4-35b-a3b` resolved it cleanly.)*
+
+#### LongMemEval-S archive-backed QA — v0.4.2 neural-hybrid LSH + compact packing + thinking reader (`d0f0052`, `qwen/qwen4-35b-a3b`)
+
+Paired 4-arm QA pass at code commit `d0f0052` (with `rank_temporal_semantic_candidates` added in `2720c84`) over the exact same `107` held-out non-abstention questions (`52,964` turns, mean `~122,556` est. raw haystack tokens/case) using loaded `qwen/qwen4-35b-a3b` (`context_length=100,306`, `parallel=4`) and 768-dim `text-embedding-nomic-embed-text-v1.5` embeddings indexed in `SqliteStore`'s pure-Rust `BranchVectorIndex`. Reader used `reasoning_effort="low"`, `temperature=0.6`, `top_p=0.95`, `max_tokens=1024`; the category-aware judge stayed identical (`reasoning_effort="none"`, `temperature=0.0`, `max_tokens=16`). `502.0s` total wall time, `0` HTTP errors, `0` malformed judge verdicts, `0` length truncations, `0` judge reasoning tokens, `0` budget violations. **Local self-judge on the 107-question held-out split — not GPT-4o and not an official 500-question LongMemEval leaderboard run.**
+
+| Arm | Budget (`cl100k`) | Judge Acc | 95% Wilson CI | Det Match (non-pref) | Ctx Hit / Complete | Mean Ctx Tok | Compress | Reader RTok |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `bm25_compact_2048` (v0.4.1 lexical `180/120`) | 2,048 | 84/107 (78.50%) | [69.81%, 85.23%] | 66/96 (68.75%) | 103/107 / 91/107 | 2,009.4 | 61.0x | 8,694 |
+| `v042_compact_1024` (neural-hybrid `180/120`) | 1,024 | 77/107 (71.96%) | [62.80%, 79.60%] | 65/96 (67.71%) | 96/107 / 78/107 | **995.8** | **123.1x** | 8,803 |
+| `v042_compact_2048` (neural-hybrid `180/120`) | 2,048 | **88/107 (82.24%)** | [73.92%, 88.33%] | **68/96 (70.83%)** | **104/107 / 95/107** | 2,016.5 | 60.8x | 9,853 |
+| `oracle_ceiling` (100% retrieval) | 4,096 | 92/107 (85.98%) | [78.15%, 91.32%] | 67/96 (69.79%) | 107/107 / 107/107 | 705.3 | 173.8x | 8,261 |
+
+- Per-category judge accuracy (all 6 LongMemEval categories):
+
+| Question Type | n | `bm25_compact_2048` | `v042_compact_1024` | `v042_compact_2048` | `oracle_ceiling` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `knowledge-update` | 19 | 17/19 (89.5%) | 14/19 (73.7%) | **18/19 (94.7%)** | **18/19 (94.7%)** |
+| `multi-session` | 25 | **17/25 (68.0%)** | 15/25 (60.0%) | **17/25 (68.0%)** | **17/25 (68.0%)** |
+| `single-session-assistant` | 11 | 10/11 (90.9%) | 10/11 (90.9%) | **11/11 (100.0%)** | 10/11 (90.9%) |
+| `single-session-preference` | 11 | 6/11 (54.5%) | 4/11 (36.4%) | **7/11 (63.6%)** | **7/11 (63.6%)** |
+| `single-session-user` | 17 | 16/17 (94.1%) | **17/17 (100.0%)** | 16/17 (94.1%) | **17/17 (100.0%)** |
+| `temporal-reasoning` | 24 | 18/24 (75.0%) | 17/24 (70.8%) | **19/24 (79.2%)** | 23/24 (95.8%) |
+
+- Paired bootstrap deltas (`5,000` draws, `seed=1729`):
+  - `v042_compact_1024 - bm25_compact_2048`: `−6.54 pp` (95% CI `[-13.08, +0.00]`) at half the context budget (`123.1×` compression).
+  - `v042_compact_2048 - bm25_compact_2048`: **`+3.74 pp`** (95% CI **`[+0.00, +8.41]`**; **5 wins vs 1 loss**: recovered `eaca4986` where BM25 had `hit=False`, plus wins on `afdc33df`, `e4e14d04`, `f9e8c073`, and `gpt4_59c863d7`; the sole loss `a11281a2` had `hit=True, all=True` in both arms).
+  - `v042_compact_2048 - v042_compact_1024`: **`+10.28 pp`** (95% CI **`[+4.67, +16.82]`**).
+  - `oracle_ceiling - v042_compact_2048`: **`+3.74 pp`** (95% CI **`[-3.74, +11.21]`**) — `v042_compact_2048` captures **95.7%** of the oracle reader ceiling at `60.8×` compression, ties `oracle_ceiling` on `knowledge-update`, `multi-session`, and `single-session-preference`, and exceeds it on `single-session-assistant` (`11/11` vs `10/11`) and model-free deterministic match (`68/96` vs `67/96`).
+- Because the thinking reader samples at `temperature=0.6`, absolute scores shift slightly between runs (`oracle_ceiling` `92/107` here vs `88/107` at `c49d849`, `bm25_compact_2048` `84/107` vs `82/107`); use the paired within-run delta (`88` vs `84`, `+3.74 pp`) for the lexical-vs-neural comparison. The remaining `4`-question gap to oracle is concentrated in `temporal-reasoning` (`19/24` vs `23/24`).
+- Totals: reader `731,224 + 56,706` tokens (including `35,611` reader reasoning tokens across `428` calls), judge `86,097 + 856` tokens, wall time `502.0s`.
 
 ## Next decision
 
