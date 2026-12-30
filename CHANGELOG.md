@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 (2026-12-29)
+
+CompressLLM 0.4 adds prefix-stable rendering, neural-hybrid SQLite retrieval with pure-Rust multi-probe LSH, lossless verified folding receipts, and workload-adaptive laminar packing.
+
+- **Prefix-cache stability & runtime surface (`compressllm-core`, `compressllm-runtime`):** Add `StrictAppendOnly` prefix policy, `PrefixCacheScheduler`, provider wire renderers (`render_for_profile`), and `ContextSession` `ctx_map` / `subtrajectory_fold` APIs.
+- **Archive-backed retrieval (`compressllm-store`):** Add a SQLite WAL read pool, pure-Rust multi-probe LSH `BranchVectorIndex`, thin-tree PPR graph sparsification, weighted RRF (`fuse_weighted_rrf_lists[_with_k]`), pure-Rust Gregorian temporal query parsing (`parse_temporal_window`), multi-entity subquery decomposition, `rank_temporal_semantic_candidates`, compact query-centered context packing (`pack_retrieved_turns`), and eliminate quadratic tenant scans in scoped `index_atoms` purge.
+- **Verified folding, receipts & adaptive packing (`compressllm-core`, `compressllm-compactors`, `compressllm-ffi`):** Add typed `FoldControllerReceipt` bridged losslessly to kernel `Verification` / `WorkUpdate`, factored local-triangle ECC (`LocalTriangleEccStage`), workload-adaptive laminar section packing (`packing` module and FFI `pack_sections`), `BudgetFeedbackController`, and modularized `kernel/` submodules.
+- **Benchmarks ([`docs/public-benchmarks.md`](docs/public-benchmarks.md)):** Offline LongMemEval-S retrieval reached `92/107` hit@5 / `100/107` hit@10 (`MRR@5 = 0.6665`) with zero multi-probe LSH recall loss on 768-dim `text-embedding-nomic-embed-text-v1.5`. Paired local `qwen/qwen4-35b-a3b` held-out 107-question QA reached `88/107` (`82.24%`) at `2,048` tokens vs `92/107` oracle (local self-judge, not GPT-4o or an official 500-question leaderboard run). Compact-Bench E2 standalone handoff recall measured `35.82%` / `46.72%` at `1,024` / `4,096` tokens. CompressLLM has no verified public leaderboard rank.
+
+Rust 1.101 remains the minimum supported version. Storage and wire formats are unchanged from 0.3 (`SNAPSHOT_VERSION = 9`, SQLite `SCHEMA_VERSION = 4`, canonical `WIRE_VERSION = 3`). Public Rust API additions are backwards-compatible with 0.3.x; rebuild the native FFI library and bindings together for `pack_sections` and the updated `ctx_version()`.
+
 ## 0.3.2 (2026-12-26)
 
 - Update the workspace to async-trait 0.1.95 and refresh proc-macro2 to 1.0.112 in the lockfile.

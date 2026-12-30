@@ -307,7 +307,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "compressllm-compactors"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "compressllm-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "hex",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "compressllm-ffi"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "compressllm-core",
  "hex",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "compressllm-runtime"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "compressllm-store"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",

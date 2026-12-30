@@ -18,7 +18,13 @@ The Rust core runs synchronously in memory without filesystem or network access.
 
 ## Make a bounded handoff in Rust
 
-Use Rust 1.101 or newer. In a new binary project, run `cargo add compressllm-core@0.3`, put this in `src/main.rs` and run `cargo run`.
+| Release | Compatibility |
+| --- | --- |
+| CompressLLM 0.4.0 | Rust 1.101, Tree-sitter 0.27 |
+
+Rust 1.101 is the minimum supported version. The compactors use Tree-sitter. The core crate runs without it.
+
+In a new binary project, run `cargo add compressllm-core@0.4`, put this in `src/main.rs` and run `cargo run`.
 
 ```rust
 use compressllm_core::{DefaultHeuristicEstimator, TokenEstimator, TurnRole, compact_handoff};
@@ -110,7 +116,7 @@ with CompressLlmSession(config) as session:
 
 The runtime and FFI enable `bpe` by default. Provider integration through `connectllm` is optional on the runtime and compactors.
 
-**Upgrading from 0.2** requires a fresh session and store. Back up the old store and keys together. Version 0.3 uses snapshot 9, SQLite schema 4 and wire format 3. See the [breaking changes](CHANGELOG.md#breaking-changes).
+**Upgrading from 0.2** requires a fresh session and store. Back up the old store and keys together. Versions 0.3 and 0.4 use snapshot 9, SQLite schema 4 and wire format 3. See the [breaking changes](CHANGELOG.md#breaking-changes).
 
 ## What the evidence shows
 
