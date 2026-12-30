@@ -321,9 +321,8 @@ pub fn plan_atomic_cut(groups: &[AtomicUnit], budget_tokens: u64) -> AtomicCutPl
             .label
             .as_deref()
             .map_or(String::new(), |l| format!(" at={l}"));
-        let protected_note = first_protected.map_or(String::new(), |fp| {
-            format!(" protected_from={fp}")
-        });
+        let protected_note =
+            first_protected.map_or(String::new(), |fp| format!(" protected_from={fp}"));
         return AtomicCutPlan {
             cut_index: cut,
             retained_tokens,

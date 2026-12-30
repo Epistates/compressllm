@@ -202,7 +202,12 @@ pub fn decode_receipt_work_key(key: &str) -> Option<(ToolOutcomeKind, String, St
         return None;
     }
     let outcome = parse_outcome_tag(tag)?;
-    Some((outcome, scope.to_owned(), call_id.to_owned(), path.to_owned()))
+    Some((
+        outcome,
+        scope.to_owned(),
+        call_id.to_owned(),
+        path.to_owned(),
+    ))
 }
 
 /// Host-recorded outcome of a tool call. Never inferred from model prose or stdout text.
@@ -813,7 +818,8 @@ impl WorkNotes {
             .recorded_events
             .get(&event.event_id)
             .is_some_and(|prev| {
-                prev.outcome != ToolOutcomeKind::Success && event.outcome == ToolOutcomeKind::Success
+                prev.outcome != ToolOutcomeKind::Success
+                    && event.outcome == ToolOutcomeKind::Success
             });
         if !preserve_existing && !event.event_id.is_empty() {
             self.recorded_events.insert(

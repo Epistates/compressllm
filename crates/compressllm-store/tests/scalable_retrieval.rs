@@ -201,13 +201,7 @@ async fn concurrent_wal_reads_and_writes_stay_consistent() {
         );
         assert!(
             store
-                .vector_query(
-                    &t,
-                    BranchId::MAIN,
-                    &deterministic_unit_vec(1, 16),
-                    None,
-                    5
-                )
+                .vector_query(&t, BranchId::MAIN, &deterministic_unit_vec(1, 16), None, 5)
                 .await
                 .unwrap()
                 .is_empty()
@@ -385,7 +379,8 @@ async fn two_thousand_vector_ann_recall_and_sqlite_lifecycle_consistency() {
                 .then_with(|| a.0.turn_seq.cmp(&b.0.turn_seq))
                 .then_with(|| a.0.atom_id.0.cmp(&b.0.atom_id.0))
         });
-        let exact_top10: BTreeSet<VectorEntryKey> = exact.iter().take(10).map(|(k, _)| *k).collect();
+        let exact_top10: BTreeSet<VectorEntryKey> =
+            exact.iter().take(10).map(|(k, _)| *k).collect();
 
         let (ann, stats) = idx.query_with_stats(&q, 10);
         assert!(!stats.used_brute_force);

@@ -2185,7 +2185,8 @@ fn expand_two_hop_entity_graph(
             if edges.len() >= hop1_edge_budget {
                 break;
             }
-            let mut rows = stmt.query(params![ns.as_slice(), bid_i64, ent.as_str(), per_ent_cap])?;
+            let mut rows =
+                stmt.query(params![ns.as_slice(), bid_i64, ent.as_str(), per_ent_cap])?;
             while let Some(r) = rows.next()? {
                 if edges.len() >= hop1_edge_budget {
                     break;
@@ -2371,12 +2372,8 @@ fn purge_blob_fts_in_tx(
                     "SELECT row_id, text FROM atoms_meta
                      WHERE tenant_ns = ?1 AND branch_id = ?2 AND turn_seq = ?3 AND blob_id = ?4",
                 )?;
-                let mut rows = stmt.query(params![
-                    ns.as_slice(),
-                    branch,
-                    turn,
-                    blob_id.0.as_slice(),
-                ])?;
+                let mut rows =
+                    stmt.query(params![ns.as_slice(), branch, turn, blob_id.0.as_slice(),])?;
                 while let Some(r) = rows.next()? {
                     to_delete.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
                 }
@@ -3861,7 +3858,12 @@ mod tests {
                 for sql in queries {
                     let mut stmt = conn.prepare(sql)?;
                     let dummy_ns = [0u8; 32];
-                    let mut rows = stmt.query(params![dummy_ns.as_slice(), 1i64, 1i64, dummy_ns.as_slice()])?;
+                    let mut rows = stmt.query(params![
+                        dummy_ns.as_slice(),
+                        1i64,
+                        1i64,
+                        dummy_ns.as_slice()
+                    ])?;
                     let mut detail = String::new();
                     while let Some(r) = rows.next()? {
                         let d: String = r.get(3)?;
@@ -3877,7 +3879,8 @@ mod tests {
 
         for (i, plan) in plans.iter().enumerate() {
             assert!(
-                plan.contains("SEARCH") && (plan.contains("USING INDEX") || plan.contains("USING PRIMARY KEY")),
+                plan.contains("SEARCH")
+                    && (plan.contains("USING INDEX") || plan.contains("USING PRIMARY KEY")),
                 "query {i} did not use indexed seek: {plan}"
             );
             assert!(

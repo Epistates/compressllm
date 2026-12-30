@@ -46,7 +46,9 @@ fn periodic_cycle_folding_handles_all_periods_1_through_8_and_preserves_boundari
         let repeats = if period == 1 { 6 } else { 4 };
         for _ in 0..repeats {
             for offset in 0..period {
-                lines.push(format!("step_{period}_{offset}: retrying connection to node-1"));
+                lines.push(format!(
+                    "step_{period}_{offset}: retrying connection to node-1"
+                ));
             }
         }
         // Trailing partial cycle when period >= 2 must be preserved verbatim.
@@ -71,7 +73,9 @@ fn periodic_cycle_folding_handles_all_periods_1_through_8_and_preserves_boundari
             "FOOTER: final error=ECONNRESET exit=1"
         );
         assert!(
-            rendered.iter().any(|l| l.contains(&format!("[repeated ×{repeats}]"))),
+            rendered
+                .iter()
+                .any(|l| l.contains(&format!("[repeated ×{repeats}]"))),
             "period {period} missing repetition marker: {rendered:?}"
         );
         assert!(
@@ -107,7 +111,10 @@ fn compact_handoff_folds_periodic_retry_loops_preserving_endpoints() {
     // Force packing below raw size so periodic folding kicks in.
     let packed = compact_handoff("", turns, 120, &est);
     assert!(est.estimate(&packed).estimated <= 120);
-    assert!(packed.contains("exit=1"), "missing final outcome:\n{packed}");
+    assert!(
+        packed.contains("exit=1"),
+        "missing final outcome:\n{packed}"
+    );
     assert!(
         packed.contains("repeated ×8") || packed.contains("attempting reconnect"),
         "expected folded loop or preserved endpoint:\n{packed}"
@@ -156,12 +163,20 @@ fn overlap_graph_merges_losslessly_and_respects_order_and_budget() {
     let scs = pack_overlapping_spans(unordered.clone(), &scs_cfg);
     assert_eq!(scs.len(), 1);
     for u in &unordered {
-        assert!(scs[0].text.contains(&u.text), "missing {} in {}", u.text, scs[0].text);
+        assert!(
+            scs[0].text.contains(&u.text),
+            "missing {} in {}",
+            u.text,
+            scs[0].text
+        );
     }
     assert_eq!(scs[0].text, "alpha_beta_gamma_delta_epsilon");
 
     // 3. UTF-8 overlap boundary safety.
-    assert_eq!(suffix_prefix_overlap("エラー: 接続失敗", "接続失敗 (exit=1)"), "接続失敗".len());
+    assert_eq!(
+        suffix_prefix_overlap("エラー: 接続失敗", "接続失敗 (exit=1)"),
+        "接続失敗".len()
+    );
 
     // 4. Budgeted packing strictly stays within token limit.
     let many = vec![
@@ -221,7 +236,10 @@ fn laminar_matroid_quotas_prevent_single_topic_flood_from_starving_others() {
             format!("NOISY-1 is in progress step {i} awaiting mirror sync check."),
         ));
     }
-    turns.push((TurnRole::User, "QUIET-2 is blocked on schema migration.".to_owned()));
+    turns.push((
+        TurnRole::User,
+        "QUIET-2 is blocked on schema migration.".to_owned(),
+    ));
     let refs: Vec<(TurnRole, &str)> = turns.iter().map(|(r, s)| (*r, s.as_str())).collect();
     let packed = compact_handoff("", refs, 160, &est);
     assert!(est.estimate(&packed).estimated <= 160);
@@ -252,9 +270,15 @@ fn non_english_structural_records_retain_priority_over_chatter() {
         let sig = detect_structural_signals(text);
         let score = structural_signal_score(text);
         if expect_structural {
-            assert!(sig.any() && score > 0, "missed structural signal in: {text}");
+            assert!(
+                sig.any() && score > 0,
+                "missed structural signal in: {text}"
+            );
         } else {
-            assert!(!sig.any() && score == 0, "false positive structural signal in: {text}");
+            assert!(
+                !sig.any() && score == 0,
+                "false positive structural signal in: {text}"
+            );
         }
     }
 
@@ -264,7 +288,10 @@ fn non_english_structural_records_retain_priority_over_chatter() {
     for i in 0..15 {
         turns.push((TurnRole::Tool, "確認中です少々お待ちください"));
         if i == 7 {
-            turns.push((TurnRole::Tool, "失敗 src/gateway/retry.rs:118 RETRY_LIMIT=3 exit=2"));
+            turns.push((
+                TurnRole::Tool,
+                "失敗 src/gateway/retry.rs:118 RETRY_LIMIT=3 exit=2",
+            ));
         }
     }
     let packed = compact_handoff("", turns, 80, &est);
@@ -399,7 +426,12 @@ fn causal_overlay_multivalued_attrs_are_configurable_and_domain_general() {
         piece: p2,
         turn_seq: 4,
     });
-    assert!(overlay.entity_dossier("svc", 8).join("\n").contains("[was: us-east-1]"));
+    assert!(
+        overlay
+            .entity_dossier("svc", 8)
+            .join("\n")
+            .contains("[was: us-east-1]")
+    );
 
     overlay.register_multivalued_attr("replica_zone");
     assert!(overlay.is_multivalued_attr("REPLICA_ZONE"));
@@ -458,22 +490,28 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
         "## Decisions & Facts",
         "## Tasks & Frontier",
     ] {
-        assert!(packed.contains(heading), "missing heading {heading} in:\n{packed}");
+        assert!(
+            packed.contains(heading),
+            "missing heading {heading} in:\n{packed}"
+        );
     }
     for prefix in ["PPL-00", "RUL-00", "DEC-00", "TSK-00"] {
-        assert!(packed.contains(prefix), "missing entry {prefix} in:\n{packed}");
+        assert!(
+            packed.contains(prefix),
+            "missing entry {prefix} in:\n{packed}"
+        );
     }
 
     // 3. Water-filling redistributes surplus from a tiny section to larger sections.
-    let unbalanced = format!(
-        "## Tiny\n- one\n\n{}",
-        make_section("Big", "BIG", 30)
-    );
+    let unbalanced = format!("## Tiny\n- one\n\n{}", make_section("Big", "BIG", 30));
     let wb = pack_markdown_sections(&unbalanced, 400, &est);
     assert!(est.estimate(&wb).estimated <= 400);
     assert!(wb.contains("- one"));
     let big_lines = wb.lines().filter(|l| l.starts_with("- BIG-")).count();
-    assert!(big_lines > 10, "expected surplus to fund >10 BIG lines, got {big_lines}");
+    assert!(
+        big_lines > 10,
+        "expected surplus to fund >10 BIG lines, got {big_lines}"
+    );
 
     // 4. Custom weights allocate proportionally more lines to higher-weighted sections.
     let weighted_doc = [
@@ -510,7 +548,10 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
     let adaptive = pack_markdown_sections(&mixed, 300, &est);
     assert!(est.estimate(&adaptive).estimated <= 300);
     let dense_kept = adaptive.lines().filter(|l| l.starts_with("- ID-")).count();
-    let prose_kept = adaptive.lines().filter(|l| l.contains("discussed general ideas")).count();
+    let prose_kept = adaptive
+        .lines()
+        .filter(|l| l.contains("discussed general ideas"))
+        .count();
     assert!(
         dense_kept > prose_kept,
         "expected adaptive packer to favor dense structured lines ({dense_kept}) over prose ({prose_kept})"
@@ -559,7 +600,9 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
     let rich_packed = pack_markdown_sections(&rich_doc, 160, &est);
     assert!(est.estimate(&rich_packed).estimated <= 160);
     assert!(
-        rich_packed.contains("Sofia Castillo | security lead | Contoso Group | owns billing service, audit log"),
+        rich_packed.contains(
+            "Sofia Castillo | security lead | Contoso Group | owns billing service, audit log"
+        ),
         "rich entity line dropped:\n{rich_packed}"
     );
     assert!(
@@ -577,14 +620,22 @@ fn laminar_section_packer_preserves_all_sections_and_enforces_budget() {
         .lines()
         .filter(|l| l.starts_with("- "))
         .count();
-    assert!(people_lines >= 2, "expected fair quota (>=2 lines) for People & Orgs, got {people_lines}:\n{rich_packed}");
+    assert!(
+        people_lines >= 2,
+        "expected fair quota (>=2 lines) for People & Orgs, got {people_lines}:\n{rich_packed}"
+    );
 
     // 8. Fallback to ### headings and exact dedup inside sections.
     let dup = "### Alpha\n- duplicate entry alpha beta gamma\n- duplicate entry alpha beta gamma\n- keep alpha\n### Beta\n- beta entry";
     let dup_budget = est.estimate(dup).estimated - 1;
     let dup_packed = pack_markdown_sections(dup, dup_budget, &est);
     assert!(est.estimate(&dup_packed).estimated <= dup_budget);
-    assert_eq!(dup_packed.matches("- duplicate entry alpha beta gamma").count(), 1);
+    assert_eq!(
+        dup_packed
+            .matches("- duplicate entry alpha beta gamma")
+            .count(),
+        1
+    );
     assert!(dup_packed.contains("- keep alpha") && dup_packed.contains("- beta entry"));
     let dup_tight = pack_markdown_sections(dup, 10, &est);
     assert!(est.estimate(&dup_tight).estimated <= 10);
@@ -617,7 +668,12 @@ fn laminar_section_packer_enforces_exact_cl100k_budget() {
         &doc,
         512,
         &est,
-        &[("People", 20), ("Rules", 25), ("Decisions", 30), ("Tasks", 25)],
+        &[
+            ("People", 20),
+            ("Rules", 25),
+            ("Decisions", 30),
+            ("Tasks", 25),
+        ],
     );
     let tok = est.estimate(&packed).estimated;
     assert!(tok <= 512, "cl100k overshoot: {tok}");

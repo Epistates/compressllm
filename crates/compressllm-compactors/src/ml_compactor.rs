@@ -60,10 +60,7 @@ impl std::fmt::Debug for Tier0CompactorStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tier0CompactorStage")
             .field("engine", &self.engine)
-            .field(
-                "estimator",
-                &self.estimator.as_ref().map(|e| e.id()),
-            )
+            .field("estimator", &self.estimator.as_ref().map(|e| e.id()))
             .finish()
     }
 }
@@ -88,7 +85,9 @@ impl CompactorStage for Tier0CompactorStage {
 
     async fn compact(&self, job: &CompactionJob) -> Result<CompactionDraft, CompactionFailure> {
         let draft = match &self.estimator {
-            Some(est) => self.engine.compact_job_deterministic_with(job, est.as_ref()),
+            Some(est) => self
+                .engine
+                .compact_job_deterministic_with(job, est.as_ref()),
             None => self.engine.compact_job_deterministic(job),
         };
         Ok(draft)
@@ -294,12 +293,8 @@ impl<C: LlmCaller + 'static> CompactorStage for PromptCompactorStage<C> {
                 if observed <= job.budget_tokens {
                     break;
                 }
-                let prompt = build_condensation_prompt(
-                    &draft.text,
-                    observed,
-                    job.budget_tokens,
-                    target,
-                );
+                let prompt =
+                    build_condensation_prompt(&draft.text, observed, job.budget_tokens, target);
                 let Ok(condensed_raw) = self
                     .caller
                     .complete(CONDENSE_SYSTEM_PROMPT, &prompt, condense_cap)
@@ -615,16 +610,35 @@ mod tests {
         let large_draft = stage.compact(&large_job).await.unwrap();
         assert_eq!(*caller.seen_max_tokens.lock().unwrap(), Some(8192));
         assert!(caller.seen_system.lock().unwrap().contains("8192 tokens"));
-        assert!(DefaultHeuristicEstimator.estimate(&large_draft.text).estimated <= 8192);
+        assert!(
+            DefaultHeuristicEstimator
+                .estimate(&large_draft.text)
+                .estimated
+                <= 8192
+        );
 
         // Overshoot at tight budget packs all 4 sections without losing fact slots.
         let mut tight_job = base_job;
         tight_job.budget_tokens = 180;
         let tight_draft = stage.compact(&tight_job).await.unwrap();
         assert_eq!(*caller.seen_max_tokens.lock().unwrap(), Some(180));
-        assert!(DefaultHeuristicEstimator.estimate(&tight_draft.text).estimated <= 180);
-        for h in ["## Contract", "## Active State", "## Falsified", "## Open Frontier"] {
-            assert!(tight_draft.text.contains(h), "missing {h} in:\n{}", tight_draft.text);
+        assert!(
+            DefaultHeuristicEstimator
+                .estimate(&tight_draft.text)
+                .estimated
+                <= 180
+        );
+        for h in [
+            "## Contract",
+            "## Active State",
+            "## Falsified",
+            "## Open Frontier",
+        ] {
+            assert!(
+                tight_draft.text.contains(h),
+                "missing {h} in:\n{}",
+                tight_draft.text
+            );
         }
         assert_eq!(
             tight_draft.fact_slot_updates,
@@ -654,12 +668,7 @@ mod tests {
             _max_tokens: u32,
         ) -> Result<String, CompactionFailure> {
             *self.calls.lock().unwrap() += 1;
-            Ok(self
-                .replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_default())
+            Ok(self.replies.lock().unwrap().pop_front().unwrap_or_default())
         }
     }
 
@@ -706,8 +715,8 @@ mod tests {
             ])),
             calls: std::sync::Mutex::new(0),
         });
-        let fit_stage = PromptCompactorStage::new("test.fit", Arc::clone(&fit_caller))
-            .with_condense_passes(1);
+        let fit_stage =
+            PromptCompactorStage::new("test.fit", Arc::clone(&fit_caller)).with_condense_passes(1);
         let fit_draft = fit_stage.compact(&job).await.unwrap();
         assert_eq!(*fit_caller.calls.lock().unwrap(), 1);
         assert!(fit_draft.text.contains("compact state"));
@@ -730,10 +739,25 @@ mod tests {
             .with_condense_passes(1);
         let retry_draft = retry_stage.compact(&job).await.unwrap();
         assert_eq!(*retry_caller.calls.lock().unwrap(), 2);
-        assert!(DefaultHeuristicEstimator.estimate(&retry_draft.text).estimated <= 120);
+        assert!(
+            DefaultHeuristicEstimator
+                .estimate(&retry_draft.text)
+                .estimated
+                <= 120
+        );
         assert!(retry_draft.text.contains("EU-only rule"));
         assert!(retry_draft.text.contains("TICKET-42"));
-        assert!(retry_draft.fact_slot_updates.iter().any(|(k, v)| k == "owner" && v == "Alice"));
-        assert!(retry_draft.fact_slot_updates.iter().any(|(k, v)| k == "status" && v == "open"));
+        assert!(
+            retry_draft
+                .fact_slot_updates
+                .iter()
+                .any(|(k, v)| k == "owner" && v == "Alice")
+        );
+        assert!(
+            retry_draft
+                .fact_slot_updates
+                .iter()
+                .any(|(k, v)| k == "status" && v == "open")
+        );
     }
 }

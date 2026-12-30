@@ -680,7 +680,6 @@ pub struct KernelSnapshot {
     pub next_branch_id: u64,
 }
 
-
 /// Host-supplied comparison of two versions of one assistant draft.
 /// The handles belong to the selected branch and are ordered by creation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -699,4 +698,3 @@ pub struct ViewOptions<'a> {
     pub ranking: Option<(&'a str, &'a crate::ranking::EvidenceRanker)>,
     pub draft_link: Option<DraftLink>,
 }
-

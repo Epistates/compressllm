@@ -1,6 +1,5 @@
 use compressllm_core::{
-    AtomId, BlobId, SourceSpan, TokenEstimator, segment::LogicalAtom,
-    segment::split_by_token_limit,
+    AtomId, BlobId, SourceSpan, TokenEstimator, segment::LogicalAtom, segment::split_by_token_limit,
 };
 
 /// Ensures every AST, log, or structured chunk respects `page_token_limit` cleanly across UTF-8 boundaries.

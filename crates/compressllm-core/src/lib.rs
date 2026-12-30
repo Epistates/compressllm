@@ -51,10 +51,10 @@ pub use kernel::{
     DecisionGuard, DecisionRequest, DecisionVerdict, DecisionView, DeltaStop, DraftLink,
     DroppedBranch, EditBatch, Effect, EventReport, EvidenceView, FieldCondition, FieldTest,
     FileEdit, HistoryEntry, InlineNote, KernelEvent, KernelOutput, KernelSnapshot, NoteEdit,
-    NoteOffer, NoteRef, NoteUpdate, ObservationField, OverflowObservation, PriorEvidence,
-    RecallPage, Recovery, RecoveryOffer, RecoveryTicket, RuleSelector, SessionConfig,
-    SessionKernel, StoredBlob, ToolObservation, TurnInput, Verification, ViewOptions, WorkItem,
-    WorkKind, WorkStatus, WorkUpdate, WorkspaceDelta, WorkspaceRevision, PrefixPolicy,
+    NoteOffer, NoteRef, NoteUpdate, ObservationField, OverflowObservation, PrefixPolicy,
+    PriorEvidence, RecallPage, Recovery, RecoveryOffer, RecoveryTicket, RuleSelector,
+    SessionConfig, SessionKernel, StoredBlob, ToolObservation, TurnInput, Verification,
+    ViewOptions, WorkItem, WorkKind, WorkStatus, WorkUpdate, WorkspaceDelta, WorkspaceRevision,
 };
 pub use scheduler::{PrefixCacheScheduler, RollDecision};
 pub use token::{

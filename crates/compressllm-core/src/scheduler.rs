@@ -149,10 +149,9 @@ impl PrefixCacheScheduler {
             .saturating_mul(cached_bps);
 
         if hard_cap_hit {
-            let net_tokens = u64::try_from(
-                future_savings_bps.saturating_sub(miss_cost_bps) / 10_000,
-            )
-            .unwrap_or(u64::MAX);
+            let net_tokens =
+                u64::try_from(future_savings_bps.saturating_sub(miss_cost_bps) / 10_000)
+                    .unwrap_or(u64::MAX);
             self.potential = 0;
             self.rolls_authorized = self.rolls_authorized.saturating_add(1);
             return RollDecision::CompactAndRoll {
@@ -172,10 +171,9 @@ impl PrefixCacheScheduler {
 
         let margin_bps = u128::from(self.config.hysteresis_margin_tokens).saturating_mul(10_000);
         if future_savings_bps > miss_cost_bps.saturating_add(margin_bps) {
-            let net_tokens = u64::try_from(
-                future_savings_bps.saturating_sub(miss_cost_bps) / 10_000,
-            )
-            .unwrap_or(u64::MAX);
+            let net_tokens =
+                u64::try_from(future_savings_bps.saturating_sub(miss_cost_bps) / 10_000)
+                    .unwrap_or(u64::MAX);
             self.potential = 0;
             self.rolls_authorized = self.rolls_authorized.saturating_add(1);
             RollDecision::CompactAndRoll {
@@ -264,7 +262,11 @@ mod tests {
 
         assert_eq!(sched.rolls_authorized(), 0);
         assert!(sched.deferred_count() > 0);
-        assert_eq!(sched.potential(), 10_000, "potential must be bounded at cap");
+        assert_eq!(
+            sched.potential(),
+            10_000,
+            "potential must be bounded at cap"
+        );
     }
 
     #[test]

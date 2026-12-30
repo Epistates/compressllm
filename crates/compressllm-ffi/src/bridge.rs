@@ -484,10 +484,8 @@ impl SessionBridge {
                 max_tokens,
                 weights,
             } => {
-                let weight_refs: Vec<(&str, u32)> = weights
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), *v))
-                    .collect();
+                let weight_refs: Vec<(&str, u32)> =
+                    weights.iter().map(|(k, v)| (k.as_str(), *v)).collect();
                 let packed = compressllm_core::packing::pack_markdown_sections_with_weights(
                     &text,
                     max_tokens,
@@ -1259,7 +1257,9 @@ mod tests {
         let make = |title: &str, pfx: &str| {
             let mut s = format!("## {title}\n");
             for i in 0..20 {
-                s.push_str(&format!("- {pfx}-{i}: active rule detail alpha beta gamma delta\n"));
+                s.push_str(&format!(
+                    "- {pfx}-{i}: active rule detail alpha beta gamma delta\n"
+                ));
             }
             s
         };

@@ -297,7 +297,6 @@ impl SessionKernel {
         })
     }
 
-
     /// Reconstructs the exact raw ingested byte stream in order while proving Merkle reachability (`I1`).
     pub fn reconstruct_raw(&self, branch_id: BranchId) -> Result<Vec<u8>, KernelError> {
         let b = self.branch(branch_id)?;
@@ -396,7 +395,10 @@ impl SessionKernel {
         Ok(new_id)
     }
 
-    pub(super) fn handle_drop_branch(&mut self, branch_id: BranchId) -> Result<DroppedBranch, KernelError> {
+    pub(super) fn handle_drop_branch(
+        &mut self,
+        branch_id: BranchId,
+    ) -> Result<DroppedBranch, KernelError> {
         if branch_id == BranchId::MAIN {
             return Err(KernelError::BranchNotDroppable(
                 "the main branch is the session's own".into(),
@@ -596,5 +598,4 @@ impl SessionKernel {
         self.evaluate_roll_watermarks(branch_id, estimator, &mut output)?;
         Ok(output)
     }
-
 }

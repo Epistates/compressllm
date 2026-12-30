@@ -413,7 +413,8 @@ pub fn pack_retrieved_turns(
         if selected.contains_key(&seq) {
             continue;
         }
-        let anchor_text = clip_turn_to_tokens(&turn.content, query, cfg.anchor_max_tokens, estimator);
+        let anchor_text =
+            clip_turn_to_tokens(&turn.content, query, cfg.anchor_max_tokens, estimator);
         let mut trial = selected.clone();
         trial.insert(
             seq,
@@ -575,9 +576,24 @@ mod tests {
         let essay = "background filler ".repeat(180);
         let mut turns = BTreeMap::new();
         for (seq, s_idx, date, content) in [
-            (20u64, 2usize, "2023/05/03", format!("Rank 0 long essay: {essay}")),
-            (5u64, 0usize, "2023/05/01", format!("Earlier answer: {essay} needle-alpha")),
-            (10u64, 1usize, "2023/05/02", format!("Mid answer: {essay} needle-beta")),
+            (
+                20u64,
+                2usize,
+                "2023/05/03",
+                format!("Rank 0 long essay: {essay}"),
+            ),
+            (
+                5u64,
+                0usize,
+                "2023/05/01",
+                format!("Earlier answer: {essay} needle-alpha"),
+            ),
+            (
+                10u64,
+                1usize,
+                "2023/05/02",
+                format!("Mid answer: {essay} needle-beta"),
+            ),
         ] {
             turns.insert(
                 seq,

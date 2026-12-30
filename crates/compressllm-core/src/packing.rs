@@ -95,7 +95,8 @@ where
         let mut repeats = 1usize;
         while start + (repeats + 1) * period <= items.len() {
             let block_start = start + repeats * period;
-            let matches = (0..period).all(|offset| eq(&items[start + offset], &items[block_start + offset]));
+            let matches =
+                (0..period).all(|offset| eq(&items[start + offset], &items[block_start + offset]));
             if matches {
                 repeats += 1;
             } else {
@@ -113,11 +114,7 @@ where
 ///
 /// First and final differing elements around every cycle remain untouched. Any trailing partial
 /// cycle after the final complete repetition is left unfolded so no data is silently dropped.
-pub fn fold_periodic_records<T, K, EqVal>(
-    items: &[T],
-    max_period: usize,
-    key: K,
-) -> Vec<FoldedRun>
+pub fn fold_periodic_records<T, K, EqVal>(items: &[T], max_period: usize, key: K) -> Vec<FoldedRun>
 where
     K: Fn(&T) -> EqVal,
     EqVal: PartialEq,
@@ -156,7 +153,8 @@ where
             while i + (repeats + 1) * period <= items.len() {
                 let block = i + repeats * period;
                 let ok = (0..period).all(|off| {
-                    allow_fold(&items[block + off]) && key(&items[i + off]) == key(&items[block + off])
+                    allow_fold(&items[block + off])
+                        && key(&items[i + off]) == key(&items[block + off])
                 });
                 if ok {
                     repeats += 1;
@@ -515,7 +513,9 @@ impl LaminarBudget {
         Self {
             global_cap,
             default_category_cap: default_category_cap.min(global_cap),
-            default_subject_cap: default_subject_cap.min(default_category_cap).min(global_cap),
+            default_subject_cap: default_subject_cap
+                .min(default_category_cap)
+                .min(global_cap),
             category_caps: BTreeMap::new(),
             subject_caps: BTreeMap::new(),
             global_spent: 0,
@@ -562,7 +562,11 @@ impl LaminarBudget {
                 continue;
             }
             let cat_cap = category_caps.get(cat).copied().unwrap_or(base_cat_cap);
-            let n_subj = subjects_per_cat.get(cat.as_str()).copied().unwrap_or(1).max(1);
+            let n_subj = subjects_per_cat
+                .get(cat.as_str())
+                .copied()
+                .unwrap_or(1)
+                .max(1);
             let subj_cap = if n_subj == 1 {
                 cat_cap
             } else {
@@ -1313,9 +1317,7 @@ pub fn pack_markdown_sections_with_weights(
                 let Some(li) = next_li else {
                     continue;
                 };
-                let insert_pos = kept_bodies[i]
-                    .binary_search(&li)
-                    .unwrap_or_else(|pos| pos);
+                let insert_pos = kept_bodies[i].binary_search(&li).unwrap_or_else(|pos| pos);
                 kept_bodies[i].insert(insert_pos, li);
                 let cand = build_rendered(&kept_bodies, &owned_clips);
                 if estimator.estimate(&cand).estimated <= max_tokens {

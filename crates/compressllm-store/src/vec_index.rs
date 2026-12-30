@@ -120,7 +120,10 @@ impl BranchVectorIndex {
             self.tables[t].entry(h).or_default().push(slot_u32);
         }
         self.key_to_slot.insert(key, slot);
-        self.blob_to_slots.entry(key.blob_id).or_default().push(slot);
+        self.blob_to_slots
+            .entry(key.blob_id)
+            .or_default()
+            .push(slot);
         self.live_count += 1;
     }
 

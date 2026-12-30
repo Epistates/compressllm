@@ -498,12 +498,13 @@ impl LocalTriangleEccStage {
     }
 
     #[must_use]
-    pub fn audit_plan(
-        &self,
-        raw_atoms: &[LogicalAtom],
-        candidate_text: &str,
-    ) -> TriangleAuditPlan {
-        sample_check_triangles(raw_atoms, candidate_text, &self.entity_states, self.max_triangles)
+    pub fn audit_plan(&self, raw_atoms: &[LogicalAtom], candidate_text: &str) -> TriangleAuditPlan {
+        sample_check_triangles(
+            raw_atoms,
+            candidate_text,
+            &self.entity_states,
+            self.max_triangles,
+        )
     }
 }
 

@@ -158,10 +158,7 @@ fn value_to_answer_string(v: &serde_json::Value) -> String {
     }
 }
 
-fn same_session_partner(
-    seq: u64,
-    meta_by_seq: &HashMap<u64, (usize, &str, &Turn)>,
-) -> Option<u64> {
+fn same_session_partner(seq: u64, meta_by_seq: &HashMap<u64, (usize, &str, &Turn)>) -> Option<u64> {
     let &(s_idx, _, turn) = meta_by_seq.get(&seq)?;
     let candidate = if turn.role == "assistant" {
         seq.checked_sub(1)?
@@ -518,8 +515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if turn.content.is_empty() {
                     continue;
                 }
-                let blob_id =
-                    BlobId(*blake3::hash(format!("c{ci}:t{seq}").as_bytes()).as_bytes());
+                let blob_id = BlobId(*blake3::hash(format!("c{ci}:t{seq}").as_bytes()).as_bytes());
                 let byte_end = turn.content.len().max(1) as u64;
                 let atom = LogicalAtom {
                     atom_id: AtomId(seq),
@@ -739,12 +735,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some((s, bid, AtomId(s), d, t.content.clone()))
                 })
                 .collect();
-            rank_temporal_candidates(
-                &temp_cands,
-                &window,
-                Some(&case.question),
-                CANDIDATE_LIMIT,
-            )
+            rank_temporal_candidates(&temp_cands, &window, Some(&case.question), CANDIDATE_LIMIT)
         } else {
             Vec::new()
         };
@@ -844,10 +835,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
         ref_scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let ref_turns: Vec<u64> = ref_scored
-            .into_iter()
-            .map(|(_, idx)| flat[idx].0)
-            .collect();
+        let ref_turns: Vec<u64> = ref_scored.into_iter().map(|(_, idx)| flat[idx].0).collect();
         let ref_ms = t_ref_start.elapsed().as_secs_f64() * 1000.0;
         arm_ref.record(&ref_turns, relevant, ref_ms);
 
@@ -865,9 +853,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let hydrate_vec: Vec<u64> = bm25_hydrate_seqs.iter().copied().collect();
-            let hydrated_atoms = store
-                .get_turn_atoms(&tenant, branch, &hydrate_vec)
-                .await?;
+            let hydrated_atoms = store.get_turn_atoms(&tenant, branch, &hydrate_vec).await?;
 
             let bm25_rank_turns: Vec<RankedTurnExport> = bm25_samples
                 .iter()
@@ -905,8 +891,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .chain(oracle_turns.iter())
                 .chain(tail_turns.iter())
-                .chain(temporal_v041.iter().take(CANDIDATE_LIMIT).map(|m| &m.turn_seq))
-                .chain(neural_temp_v042.iter().take(CANDIDATE_LIMIT).map(|m| &m.turn_seq))
+                .chain(
+                    temporal_v041
+                        .iter()
+                        .take(CANDIDATE_LIMIT)
+                        .map(|m| &m.turn_seq),
+                )
+                .chain(
+                    neural_temp_v042
+                        .iter()
+                        .take(CANDIDATE_LIMIT)
+                        .map(|m| &m.turn_seq),
+                )
             {
                 keep_seqs.insert(s);
                 if let Some(p) = same_session_partner(s, &meta_by_seq) {

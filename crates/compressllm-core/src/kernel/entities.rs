@@ -195,7 +195,11 @@ pub(super) fn extract_clause_subject_entity(clause: &str) -> Option<String> {
     extract_salient_proper_nouns(&head).into_iter().next()
 }
 
-pub(super) fn is_entity_fact_grounded_in_atoms(subject: &str, value: &str, raw_atoms: &[LogicalAtom]) -> bool {
+pub(super) fn is_entity_fact_grounded_in_atoms(
+    subject: &str,
+    value: &str,
+    raw_atoms: &[LogicalAtom],
+) -> bool {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "from", "into", "that", "this", "her", "his", "their", "she",
         "him", "they", "was", "were", "are", "has", "had", "have", "will", "did", "can", "not",
@@ -350,4 +354,3 @@ pub fn extract_deterministic_entities(text: &str, kind: &BlobKind) -> SmallVec<E
 
     out
 }
-

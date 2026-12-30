@@ -31,13 +31,13 @@ pub use checkpoint::{
     decode_receipt_work_key, encode_receipt_work_key, select_checkpoint_candidate, verify_rewrite,
     verify_rewrite_with_errors,
 };
-pub use ecc_stages::{
-    CheckTriangle, LocalTriangleEccStage, TriangleAuditPlan, sample_check_triangles,
-};
 #[cfg(feature = "connectllm")]
 pub use connectllm_adapter::{
     ConnectLlmCaller, ConnectLlmEmbedder, ConnectLlmRerankPrefetchRouter, ConnectLlmRouting,
     build_provider_client, pii_policy_for_sensitivity,
+};
+pub use ecc_stages::{
+    CheckTriangle, LocalTriangleEccStage, TriangleAuditPlan, sample_check_triangles,
 };
 pub use lookup::{LookupCompactor, LookupLimits};
 pub use ml_compactor::{

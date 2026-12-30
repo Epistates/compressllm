@@ -196,10 +196,9 @@ fn strict_append_only_never_mutates_or_evicts_prefix_on_queries_work_or_stalenes
         "stale block text must NOT be overwritten in place"
     );
     assert!(
-        p_stale
-            .history_l0
-            .iter()
-            .all(|b| !b.text.contains("[Historical observation superseded or stale]")),
+        p_stale.history_l0.iter().all(|b| !b
+            .text
+            .contains("[Historical observation superseded or stale]")),
         "legacy in-place staleness replacement must NOT appear in StrictAppendOnly"
     );
     assert!(
@@ -280,36 +279,37 @@ fn fidelity_meter_and_capacity_gate_enforce_extractive_floor() {
     let span = SourceSpan::new(blob_id, 0..100, 1..5, None).unwrap();
     let parent = PieceId([3; 32]);
 
-    let make_piece = |level: LsmLevel, generation: u8, confs: &[ProvenanceConfidence]| -> CompactedPiece {
-        let entries = confs
-            .iter()
-            .enumerate()
-            .map(|(idx, &confidence)| SpanMapping {
-                local_range: (idx as u32)..(idx as u32 + 1),
-                handle: HandleId::main((idx + 1) as u32),
-                sources: SmallVec::from([span.clone()]),
-                raw_total_tokens: 10,
-                confidence,
-            })
-            .collect();
-        CompactedPiece::new(
-            &tenant,
-            level,
-            generation,
-            0..2,
-            (1, 2),
-            "summary text",
-            SpanMap::new(entries).unwrap(),
-            SmallVec::from([parent]),
-            VersionVector::new(),
-            SmallVec::new(),
-            TrustMask::from_tier(AuthorityTier::Assistant),
-            SensitivityTier::Internal,
-            Vec::new(),
-            false,
-        )
-        .unwrap()
-    };
+    let make_piece =
+        |level: LsmLevel, generation: u8, confs: &[ProvenanceConfidence]| -> CompactedPiece {
+            let entries = confs
+                .iter()
+                .enumerate()
+                .map(|(idx, &confidence)| SpanMapping {
+                    local_range: (idx as u32)..(idx as u32 + 1),
+                    handle: HandleId::main((idx + 1) as u32),
+                    sources: SmallVec::from([span.clone()]),
+                    raw_total_tokens: 10,
+                    confidence,
+                })
+                .collect();
+            CompactedPiece::new(
+                &tenant,
+                level,
+                generation,
+                0..2,
+                (1, 2),
+                "summary text",
+                SpanMap::new(entries).unwrap(),
+                SmallVec::from([parent]),
+                VersionVector::new(),
+                SmallVec::new(),
+                TrustMask::from_tier(AuthorityTier::Assistant),
+                SensitivityTier::Internal,
+                Vec::new(),
+                false,
+            )
+            .unwrap()
+        };
 
     let gen0 = make_piece(LsmLevel::L3, 0, &[ProvenanceConfidence::ExactCitation]);
     assert_eq!(gen0.effective_fidelity_bps(), 10_000);
@@ -335,7 +335,10 @@ fn fidelity_meter_and_capacity_gate_enforce_extractive_floor() {
 
     let k = strict_kernel(16_000);
     assert!(k.can_lossy_compact(&[Piece::Compacted(gen0.clone())]));
-    assert!(k.can_lossy_compact(&[Piece::Compacted(gen1.clone()), Piece::Compacted(gen1.clone())]));
+    assert!(k.can_lossy_compact(&[
+        Piece::Compacted(gen1.clone()),
+        Piece::Compacted(gen1.clone())
+    ]));
     // Already at gen 2 -> cannot lossy-compact further.
     assert!(!k.can_lossy_compact(&[Piece::Compacted(gen2)]));
     // Five gen-1 pieces exceed cumulative resistance threshold (5 * 1_777 = 8_885 > 8_000).

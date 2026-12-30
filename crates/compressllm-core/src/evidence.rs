@@ -239,10 +239,10 @@ fn pack_evidence_lines(kept: &[&Line], rendered: &[String]) -> Vec<String> {
                 .map(|l| l.text.as_str())
                 .collect();
             let raw_owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
-            let overlaps_merged =
-                crate::packing::merge_overlapping_lines(&raw_owned, 12);
+            let overlaps_merged = crate::packing::merge_overlapping_lines(&raw_owned, 12);
             let refs: Vec<&str> = overlaps_merged.iter().map(String::as_str).collect();
-            let folded = crate::packing::fold_periodic_lines(&refs, crate::packing::MAX_FOLD_PERIOD);
+            let folded =
+                crate::packing::fold_periodic_lines(&refs, crate::packing::MAX_FOLD_PERIOD);
             for line in folded {
                 match tag {
                     Some(n) => merged.push(format!("{line} [{n}]")),

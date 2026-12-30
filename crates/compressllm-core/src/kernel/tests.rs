@@ -39,8 +39,7 @@ fn hard_cap_emergency_roll_schedules_upgrade_and_commits_optimistic_rebase() {
     );
 
     // Second larger turn leaps straight over hard_cap (>98% of l0_budget).
-    let big =
-        "Long assistant explanation mentioning Target store and Cartwheel app. ".repeat(18);
+    let big = "Long assistant explanation mentioning Target store and Cartwheel app. ".repeat(18);
     let out2 = kernel
         .step(
             KernelEvent::IngestTurn {
@@ -279,8 +278,7 @@ fn hard_cap_emergency_roll_replaces_mismatched_in_flight_and_schedules_upgrade()
     let mut first_soft_job = None;
     for idx in 1..=2 {
         let payload =
-            format!("Turn {idx}: setup note with enough words to advance watermark. ")
-                .repeat(2);
+            format!("Turn {idx}: setup note with enough words to advance watermark. ").repeat(2);
         let out = kernel
             .step(
                 KernelEvent::IngestTurn {
@@ -493,8 +491,7 @@ fn batched_l0_tool_output_masking_preserves_i4_between_rolls_and_lossless_recall
     );
 
     // Raw bytes remain 100% lossless in store & kernel (I1 + I6).
-    let reconstructed =
-        String::from_utf8(kernel.reconstruct_raw(BranchId::MAIN).unwrap()).unwrap();
+    let reconstructed = String::from_utf8(kernel.reconstruct_raw(BranchId::MAIN).unwrap()).unwrap();
     assert!(reconstructed.contains("END_TOOL_PAYLOAD_MARKER_77"));
     let handle = match &kernel.branch(BranchId::MAIN).unwrap().l0.to_vec()[0] {
         Piece::Verbatim(v) => v.handle.unwrap(),

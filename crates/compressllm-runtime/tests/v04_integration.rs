@@ -552,13 +552,7 @@ async fn prefix_scheduler_builder_and_anti_thrashing() {
 #[tokio::test]
 async fn compaction_profile_builder_preserves_configuration() {
     let dir = TempDir::new().unwrap();
-    let s1 = open_strict_session(
-        &dir,
-        0x55,
-        2048,
-        None,
-        Some(CompactionProfile::CodingAgent),
-    );
+    let s1 = open_strict_session(&dir, 0x55, 2048, None, Some(CompactionProfile::CodingAgent));
     assert_eq!(s1.compaction_profile(), &CompactionProfile::CodingAgent);
 
     let custom = CompactionProfile::Custom("Keep exact error codes and diffs.".into());

@@ -35,9 +35,7 @@ fn utf8_preview(bytes: &[u8], max_chars: usize) -> String {
         .collect()
 }
 
-
 const SNAPSHOT_VERSION: u16 = 9;
-
 
 mod config;
 pub use config::{MAX_CONFIG_TOKENS, PrefixPolicy, SessionConfig};
@@ -86,7 +84,6 @@ pub use work::{
     Verification, WorkItem, WorkKind, WorkState, WorkStatus, WorkUpdate, WorkspaceRevision,
 };
 
-
 /// Pure synchronous Sans-I/O kernel implementing the CompressLLM session state machine.
 pub struct SessionKernel {
     journal: Journal,
@@ -106,7 +103,6 @@ pub struct SessionKernel {
     next_job_id: u64,
     next_branch_id: u64,
 }
-
 
 impl SessionKernel {
     /// Creates a kernel after validating `config`.
@@ -219,7 +215,6 @@ impl SessionKernel {
             .canonical_root_hash(&self.config.tenant))
     }
 
-
     pub fn assemble(
         &self,
         branch_id: BranchId,
@@ -313,7 +308,6 @@ impl SessionKernel {
             .map(|view| view.prompt);
         Ok((full.prompt, compact))
     }
-
 
     /// Starts queueing every state-changing event for [`SessionKernel::drain_event_log`].
     ///
@@ -1334,7 +1328,6 @@ impl SessionKernel {
         }
         Ok(KernelOutput::empty())
     }
-
 }
 
 #[cfg(test)]

@@ -593,10 +593,8 @@ impl GeminiRenderer {
             },
         });
         if !tools.is_empty() {
-            let declarations: Vec<Value> = tools
-                .iter()
-                .map(to_gemini_function_declaration)
-                .collect();
+            let declarations: Vec<Value> =
+                tools.iter().map(to_gemini_function_declaration).collect();
             wire["tools"] = json!([{ "functionDeclarations": declarations }]);
         }
 
@@ -850,11 +848,9 @@ pub fn render_for_profile(
             AnthropicRenderer::default().render_wire(assembled, tools)
         }
         ProviderCacheProfile::OpenAi => OpenAiRenderer::default().render_wire(assembled, tools),
-        ProviderCacheProfile::Gemini => GeminiRenderer::default().render_wire_with(
-            assembled,
-            tools,
-            &NativeHistory::default(),
-        ),
+        ProviderCacheProfile::Gemini => {
+            GeminiRenderer::default().render_wire_with(assembled, tools, &NativeHistory::default())
+        }
         ProviderCacheProfile::VllmRadix => {
             VllmRadixRenderer::default().render_wire(assembled, tools)
         }

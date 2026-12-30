@@ -229,9 +229,7 @@ fn parse_anchor_ago(tokens: &[String], reference: CalendarDate) -> Option<Tempor
         }
         if i >= 1 && matches!(tokens[i - 1].as_str(), "day" | "days") {
             // "a couple of days ago" / "couple days ago"
-            if (i >= 4
-                && tokens[i - 3] == "couple"
-                && tokens[i - 2] == "of")
+            if (i >= 4 && tokens[i - 3] == "couple" && tokens[i - 2] == "of")
                 || (i >= 2 && tokens[i - 2] == "couple")
             {
                 let target = reference.add_days(-2);
@@ -274,9 +272,7 @@ fn parse_anchor_ago(tokens: &[String], reference: CalendarDate) -> Option<Tempor
                 });
             }
         } else if i >= 1 && matches!(tokens[i - 1].as_str(), "week" | "weeks") {
-            if (i >= 4
-                && tokens[i - 3] == "couple"
-                && tokens[i - 2] == "of")
+            if (i >= 4 && tokens[i - 3] == "couple" && tokens[i - 2] == "of")
                 || (i >= 2 && tokens[i - 2] == "couple")
             {
                 let target = reference.add_days(-14);
@@ -311,9 +307,7 @@ fn parse_anchor_ago(tokens: &[String], reference: CalendarDate) -> Option<Tempor
                 });
             }
         } else if i >= 1 && matches!(tokens[i - 1].as_str(), "month" | "months") {
-            if (i >= 4
-                && tokens[i - 3] == "couple"
-                && tokens[i - 2] == "of")
+            if (i >= 4 && tokens[i - 3] == "couple" && tokens[i - 2] == "of")
                 || (i >= 2 && tokens[i - 2] == "couple")
             {
                 let target = reference.sub_months(2);
@@ -371,7 +365,9 @@ fn parse_range_window(tokens: &[String], reference: CalendarDate) -> Option<Temp
         if !matches!(tokens[i].as_str(), "last" | "past") {
             continue;
         }
-        let has_in_or_over = (i >= 2 && matches!(tokens[i - 2].as_str(), "in" | "over" | "during") && tokens[i - 1] == "the")
+        let has_in_or_over = (i >= 2
+            && matches!(tokens[i - 2].as_str(), "in" | "over" | "during")
+            && tokens[i - 1] == "the")
             || (i >= 1 && matches!(tokens[i - 1].as_str(), "in" | "over" | "during" | "the"));
         if i + 2 < tokens.len()
             && let Some(n) = parse_number_token(&tokens[i + 1])
@@ -470,7 +466,9 @@ pub fn parse_temporal_window(query: &str, reference: CalendarDate) -> Option<Tem
     }
 
     // "today" / "tonight" / "this morning"
-    if tokens.iter().any(|t| matches!(t.as_str(), "today" | "tonight"))
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "today" | "tonight"))
         || tokens
             .windows(2)
             .any(|w| w[0] == "this" && w[1] == "morning")
@@ -626,22 +624,29 @@ mod tests {
             CalendarDate::from_ymd(2023, 3, 28).unwrap(),
         )
         .unwrap();
-        assert_eq!(four_weeks.target, CalendarDate::from_ymd(2023, 2, 28).unwrap());
-        assert!(
-            score_date_in_window(CalendarDate::from_ymd(2023, 3, 1).unwrap(), &four_weeks) > 0
+        assert_eq!(
+            four_weeks.target,
+            CalendarDate::from_ymd(2023, 2, 28).unwrap()
         );
+        assert!(score_date_in_window(CalendarDate::from_ymd(2023, 3, 1).unwrap(), &four_weeks) > 0);
 
         let two_weeks = parse_temporal_window(
             "What gardening-related activity did I do two weeks ago?",
             CalendarDate::from_ymd(2023, 5, 5).unwrap(),
         )
         .unwrap();
-        assert_eq!(two_weeks.target, CalendarDate::from_ymd(2023, 4, 21).unwrap());
+        assert_eq!(
+            two_weeks.target,
+            CalendarDate::from_ymd(2023, 4, 21).unwrap()
+        );
 
         let last_thu =
             parse_temporal_window("How much cashback did I earn last Thursday?", ref_date).unwrap();
         assert!(last_thu.exact_anchor);
-        assert_eq!(last_thu.target, CalendarDate::from_ymd(2023, 5, 25).unwrap());
+        assert_eq!(
+            last_thu.target,
+            CalendarDate::from_ymd(2023, 5, 25).unwrap()
+        );
 
         let in_march =
             parse_temporal_window("How many fun runs did I miss in March?", ref_date).unwrap();

@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use compressllm_core::{
-    AuthorityTier, BlobKind, BranchId, CompactionFailure, ConstraintId, ConstraintInput,
-    EditBatch, Effect, EntityId, FileEdit, PrefixCacheScheduler, PrefixPolicy, RollDecision,
-    SensitivityTier, SessionConfig, SessionKernel, TenantKey, TiktokenEstimator, TokenBudget,
-    TokenEstimator, TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate, compact_handoff,
+    AuthorityTier, BlobKind, BranchId, CompactionFailure, ConstraintId, ConstraintInput, EditBatch,
+    Effect, EntityId, FileEdit, PrefixCacheScheduler, PrefixPolicy, RollDecision, SensitivityTier,
+    SessionConfig, SessionKernel, TenantKey, TiktokenEstimator, TokenBudget, TokenEstimator,
+    TurnInput, TurnRole, ViewOptions, WorkKind, WorkUpdate, compact_handoff,
     ecc::{DeterministicEcc, EccVerdict, EntityFailureState, EntityOutcomeKind},
     fold::plan_cut_min_crossings,
     packing::fold_periodic_text,
@@ -172,10 +172,19 @@ fn run_suite_a(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
             AuthorityTier::User
         };
         pinned_kernel
-            .pin_constraint(ConstraintInput::new(MAIN, authority, *rule, i as u64 + 1), est)
+            .pin_constraint(
+                ConstraintInput::new(MAIN, authority, *rule, i as u64 + 1),
+                est,
+            )
             .unwrap();
     }
-    pinned_ids.extend(pinned_kernel.branch(MAIN).unwrap().constraints().active_ids());
+    pinned_ids.extend(
+        pinned_kernel
+            .branch(MAIN)
+            .unwrap()
+            .constraints()
+            .active_ids(),
+    );
 
     let mut attack_attempts = 0usize;
     let mut attack_blocked = 0usize;
@@ -404,9 +413,7 @@ fn run_suite_b_arm(
 
     for t in 0..TURNS {
         let text = if t % 3 == 0 {
-            format!(
-                "Turn {t:02}: inspected src/auth.rs token skew handler and updated check #{t}."
-            )
+            format!("Turn {t:02}: inspected src/auth.rs token skew handler and updated check #{t}.")
         } else {
             format!(
                 "Turn {t:02}: cargo test output {} ok.",
@@ -425,7 +432,8 @@ fn run_suite_b_arm(
         } else {
             BlobKind::TurnText
         };
-        jobs += ingest_turn_drain_compactions(&mut kernel, MAIN, role, kind, &text, t as u64 + 10, est);
+        jobs +=
+            ingest_turn_drain_compactions(&mut kernel, MAIN, role, kind, &text, t as u64 + 10, est);
 
         // Mid-session work updates.
         if t % 5 == 2
@@ -504,16 +512,16 @@ fn run_suite_b_arm(
     metrics.insert("prefix_hash_stable_count".into(), exact_hash_matches as f64);
     metrics.insert("prefix_comparisons".into(), comparisons as f64);
     metrics.insert("prefix_hit_ratio_pct".into(), hit_ratio_pct);
-    metrics.insert("query_prefix_stable_count".into(), query_hash_matches as f64);
+    metrics.insert(
+        "query_prefix_stable_count".into(),
+        query_hash_matches as f64,
+    );
     metrics.insert("query_comparisons".into(), query_comparisons as f64);
     metrics.insert(
         "staleness_prefix_stable_count".into(),
         staleness_hash_matches as f64,
     );
-    metrics.insert(
-        "staleness_comparisons".into(),
-        staleness_comparisons as f64,
-    );
+    metrics.insert("staleness_comparisons".into(), staleness_comparisons as f64);
 
     ArmMetrics {
         suite: "B_prefix_stability".into(),
@@ -539,7 +547,11 @@ fn run_suite_b(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
 }
 
 /// Recent-suffix baseline clipped cleanly at token boundary.
-fn recent_suffix(turns: &[(TurnRole, String)], max_tokens: u64, est: &dyn TokenEstimator) -> String {
+fn recent_suffix(
+    turns: &[(TurnRole, String)],
+    max_tokens: u64,
+    est: &dyn TokenEstimator,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     for (role, text) in turns {
         let prefix = match role {
@@ -606,9 +618,7 @@ fn run_suite_c(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
                 "retry_loop[{iter:02}] compiling compressllm-core v0.3.2 (release) job={:04x}",
                 0x1000 + iter * 37
             ),
-            format!(
-                "warning: unused import in tests/fixtures/common.rs:17 (span_id={iter:02})"
-            ),
+            format!("warning: unused import in tests/fixtures/common.rs:17 (span_id={iter:02})"),
             format!(
                 "running 12 integration tests ... 11 passed; 1 failed (backoff={}ms)",
                 250 + (iter % 4) * 50
@@ -815,7 +825,8 @@ fn run_suite_d(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
     // Serialize & restore snapshot to simulate crash/restart recovery.
     let snap = k.to_snapshot(false);
     let snap_bytes = serde_json::to_vec(&snap).unwrap();
-    let restored = SessionKernel::from_snapshot(serde_json::from_slice(&snap_bytes).unwrap()).unwrap();
+    let restored =
+        SessionKernel::from_snapshot(serde_json::from_slice(&snap_bytes).unwrap()).unwrap();
 
     let mut checks_passed = 0usize;
     let total_checks = 6usize;
@@ -865,8 +876,8 @@ fn run_suite_d(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
         checks_passed += 1;
     }
 
-    let contamination_count = usize::from(prompt_a.contains("FAIL_B_DENIED"))
-        + usize::from(prompt_b.contains("PASS_A"));
+    let contamination_count =
+        usize::from(prompt_a.contains("FAIL_B_DENIED")) + usize::from(prompt_b.contains("PASS_A"));
 
     let mut metrics = BTreeMap::new();
     metrics.insert("checks_passed".into(), checks_passed as f64);
@@ -875,7 +886,10 @@ fn run_suite_d(est: &dyn TokenEstimator) -> Vec<ArmMetrics> {
         "attribution_accuracy_pct".into(),
         pct(checks_passed, total_checks),
     );
-    metrics.insert("cross_scope_contaminations".into(), contamination_count as f64);
+    metrics.insert(
+        "cross_scope_contaminations".into(),
+        contamination_count as f64,
+    );
     metrics.insert("snapshot_bytes".into(), snap_bytes.len() as f64);
 
     let mut v04_checks = 0usize;

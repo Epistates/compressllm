@@ -16,7 +16,6 @@ fn archive_map(mut entries: Vec<SpanMapping>, text: &str) -> Result<SpanMap, Ker
     SpanMap::new(entries)
 }
 
-
 impl SessionKernel {
     pub(super) fn evaluate_roll_watermarks(
         &mut self,
@@ -1337,7 +1336,6 @@ impl SessionKernel {
 
         Ok(out)
     }
-
 
     pub fn eval_piece_staleness(
         &self,

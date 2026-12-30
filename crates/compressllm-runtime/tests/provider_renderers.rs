@@ -35,15 +35,45 @@ fn block(
 
 fn sample_assembled() -> AssembledPrompt {
     AssembledPrompt {
-        system_l_pin: vec![block(TurnRole::System, LsmLevel::LPin, "Stay concise.", None, None)],
+        system_l_pin: vec![block(
+            TurnRole::System,
+            LsmLevel::LPin,
+            "Stay concise.",
+            None,
+            None,
+        )],
         history_l3: vec![],
         history_l2: vec![],
         history_l1: vec![],
         history_l0: vec![
-            block(TurnRole::User, LsmLevel::L0, "First user part.", Some(1), None),
-            block(TurnRole::User, LsmLevel::L0, "Second user part.", Some(2), None),
-            block(TurnRole::Assistant, LsmLevel::L0, "First model reply.", Some(3), None),
-            block(TurnRole::Assistant, LsmLevel::L0, "Second model part.", Some(4), None),
+            block(
+                TurnRole::User,
+                LsmLevel::L0,
+                "First user part.",
+                Some(1),
+                None,
+            ),
+            block(
+                TurnRole::User,
+                LsmLevel::L0,
+                "Second user part.",
+                Some(2),
+                None,
+            ),
+            block(
+                TurnRole::Assistant,
+                LsmLevel::L0,
+                "First model reply.",
+                Some(3),
+                None,
+            ),
+            block(
+                TurnRole::Assistant,
+                LsmLevel::L0,
+                "Second model part.",
+                Some(4),
+                None,
+            ),
             block(
                 TurnRole::Tool,
                 LsmLevel::L0,
@@ -103,7 +133,11 @@ fn gemini_renderer_emits_tools_coalesces_roles_and_exposes_cache_metadata() {
 
     // Consecutive same-role blocks coalesced while preserving parts in order.
     let contents = wire.payload["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 3, "expected user, model, user; got {contents:?}");
+    assert_eq!(
+        contents.len(),
+        3,
+        "expected user, model, user; got {contents:?}"
+    );
     assert_eq!(contents[0]["role"], "user");
     assert_eq!(contents[0]["parts"].as_array().unwrap().len(), 2);
     assert_eq!(contents[0]["parts"][0]["text"], "First user part.");
@@ -121,8 +155,7 @@ fn gemini_renderer_emits_tools_coalesces_roles_and_exposes_cache_metadata() {
     );
 
     // render_for_profile wires tools through for Gemini.
-    let via_profile =
-        render_for_profile(ProviderCacheProfile::Gemini, &assembled, &tools).unwrap();
+    let via_profile = render_for_profile(ProviderCacheProfile::Gemini, &assembled, &tools).unwrap();
     assert_eq!(via_profile.payload["tools"], wire.payload["tools"]);
 }
 
@@ -145,8 +178,7 @@ fn gemini_renderer_substitutes_native_history_via_render_for_profile_with() {
     );
 
     let wire =
-        render_for_profile_with(ProviderCacheProfile::Gemini, &assembled, &tools, &native)
-            .unwrap();
+        render_for_profile_with(ProviderCacheProfile::Gemini, &assembled, &tools, &native).unwrap();
     let contents = wire.payload["contents"].as_array().unwrap();
     let last_parts = contents.last().unwrap()["parts"].as_array().unwrap();
     assert_eq!(last_parts[0]["functionResponse"]["name"], "ctx_read");
@@ -183,7 +215,10 @@ fn openai_responses_renderer_emits_instructions_input_tools_and_cache_key() {
         .unwrap();
 
     assert_eq!(wire.payload["instructions"], "Stay concise.");
-    assert_eq!(wire.payload["prompt_cache_key"], assembled.cache_key_material);
+    assert_eq!(
+        wire.payload["prompt_cache_key"],
+        assembled.cache_key_material
+    );
     assert_eq!(wire.payload["tools"].as_array().unwrap().len(), 1);
 
     let input = wire.payload["input"].as_array().unwrap();
@@ -214,8 +249,16 @@ fn openai_responses_renderer_spreads_array_native_history_items() {
         .render_wire_with(&assembled, &[], &native)
         .unwrap();
     let input = wire.payload["input"].as_array().unwrap();
-    assert!(input.iter().any(|i| i["type"] == "reasoning" && i["id"] == "rs_1"));
-    assert!(input.iter().any(|i| i["type"] == "function_call" && i["call_id"] == "call_5"));
+    assert!(
+        input
+            .iter()
+            .any(|i| i["type"] == "reasoning" && i["id"] == "rs_1")
+    );
+    assert!(
+        input
+            .iter()
+            .any(|i| i["type"] == "function_call" && i["call_id"] == "call_5")
+    );
     assert_eq!(
         input.iter().filter(|i| i["id"] == "rs_1").count(),
         1,

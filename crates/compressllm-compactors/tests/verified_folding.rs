@@ -7,8 +7,13 @@ use compressllm_compactors::{
 use compressllm_core::{
     AtomId, BlobId, BlobKind, BranchId, HandleId, SourceSpan, TenantKey, TurnRole,
     ecc::{DeterministicEcc, EccVerdict, EntityFailureState, EntityOutcomeKind},
-    fold::{AtomicUnit, CutOutcome, PinnedItem, plan_atomic_cut, plan_cut_min_crossings, render_pinned_report},
-    kernel::{KernelSnapshot, SessionConfig, SessionKernel, TurnInput, Verification, WorkKind, WorkUpdate},
+    fold::{
+        AtomicUnit, CutOutcome, PinnedItem, plan_atomic_cut, plan_cut_min_crossings,
+        render_pinned_report,
+    },
+    kernel::{
+        KernelSnapshot, SessionConfig, SessionKernel, TurnInput, Verification, WorkKind, WorkUpdate,
+    },
     segment::LogicalAtom,
     token::DefaultHeuristicEstimator,
 };
@@ -127,7 +132,10 @@ fn acceptance_1_two_checkouts_receipt_roundtrip_and_forged_stdout() {
 
     // Unrelated fold carries receipt forward via typed API, then serialize/restart/fold again.
     let first_receipt = notes.export_receipt();
-    assert_eq!(first_receipt.schema_version, FOLD_CONTROLLER_RECEIPT_VERSION);
+    assert_eq!(
+        first_receipt.schema_version,
+        FOLD_CONTROLLER_RECEIPT_VERSION
+    );
     assert!(first_receipt.validate_version());
     assert_eq!(first_receipt.unresolved.len(), 3); // B fail, B denied, B forged-fail
 
@@ -357,7 +365,11 @@ fn acceptance_2_whole_request_candidate_selection() {
 
 #[test]
 fn acceptance_3_pinned_required_loss_observability() {
-    let clause = format!("{} do not publish {}", "alpha ".repeat(10), "omega ".repeat(10));
+    let clause = format!(
+        "{} do not publish {}",
+        "alpha ".repeat(10),
+        "omega ".repeat(10)
+    );
 
     // When per_item_chars is smaller than the clause but total_chars fits verbatim:
     // required item is retained verbatim without clipping!
@@ -378,10 +390,7 @@ fn acceptance_3_pinned_required_loss_observability() {
 
     // When total_chars cannot fit the required item verbatim: explicit overflow_required!
     let overflow = render_pinned_report(
-        &[
-            PinnedItem::optional("short"),
-            PinnedItem::required(&clause),
-        ],
+        &[PinnedItem::optional("short"), PinnedItem::required(&clause)],
         24,
         60,
     );
@@ -396,9 +405,15 @@ fn acceptance_4_atomic_cuts_and_deterministic_replan() {
     let interleaved = vec![
         AtomicUnit::new(400).with_label("old-turn"),
         AtomicUnit::new(150).with_label("call-1"),
-        AtomicUnit::new(150).with_legal_cut_before(false).with_label("call-2"),
-        AtomicUnit::new(200).with_legal_cut_before(false).with_label("result-2"),
-        AtomicUnit::new(250).with_legal_cut_before(false).with_label("result-1"),
+        AtomicUnit::new(150)
+            .with_legal_cut_before(false)
+            .with_label("call-2"),
+        AtomicUnit::new(200)
+            .with_legal_cut_before(false)
+            .with_label("result-2"),
+        AtomicUnit::new(250)
+            .with_legal_cut_before(false)
+            .with_label("result-1"),
     ];
     let plan = plan_atomic_cut(&interleaved, 800);
     assert_eq!(plan.cut_index, 1);
@@ -422,7 +437,9 @@ fn acceptance_4_atomic_cuts_and_deterministic_replan() {
     // Pending call marked protected prevents folding past it.
     let pending = vec![
         AtomicUnit::new(600).with_label("old"),
-        AtomicUnit::new(300).with_protected(true).with_label("pending-call"),
+        AtomicUnit::new(300)
+            .with_protected(true)
+            .with_label("pending-call"),
         AtomicUnit::new(200).with_label("pending-tail"),
     ];
     let pending_plan = plan_atomic_cut(&pending, 250);
@@ -451,11 +468,14 @@ fn min_crossings_cut_avoids_severing_entity_threads() {
     //   3: [billing]  cost 100   <-- cut=3 crosses `billing` (tail=200)
     //   4: [billing]  cost 100   <-- cut=4 crosses `billing` (tail=100)
     let costs = [100, 100, 100, 100, 100];
-    let entities: [&[&str]; 5] = [&["auth"], &["auth"], &["billing"], &["billing"], &["billing"]];
-    assert_eq!(
-        plan_cut_min_crossings(&costs, &entities, 100, 350),
-        Some(2)
-    );
+    let entities: [&[&str]; 5] = [
+        &["auth"],
+        &["auth"],
+        &["billing"],
+        &["billing"],
+        &["billing"],
+    ];
+    assert_eq!(plan_cut_min_crossings(&costs, &entities, 100, 350), Some(2));
 
     // Ties break toward smaller cut (keeping more recent units).
     let no_entities: [&[&str]; 4] = [&[], &[], &[], &[]];
@@ -466,10 +486,19 @@ fn min_crossings_cut_avoids_severing_entity_threads() {
 
     // Mismatched or impossible windows return None.
     assert_eq!(plan_cut_min_crossings(&[], &[], 0, 100), None);
-    assert_eq!(plan_cut_min_crossings(&[100, 100], &entities[..1], 0, 100), None);
+    assert_eq!(
+        plan_cut_min_crossings(&[100, 100], &entities[..1], 0, 100),
+        None
+    );
     assert_eq!(plan_cut_min_crossings(&costs, &entities, 300, 100), None);
-    assert_eq!(plan_cut_min_crossings(&[0, 0, 100], &[&[], &[], &[]], 50, 150), None);
-    assert_eq!(plan_cut_min_crossings(&[1, u64::MAX], &[&[], &[]], u64::MAX, u64::MAX), Some(1));
+    assert_eq!(
+        plan_cut_min_crossings(&[0, 0, 100], &[&[], &[], &[]], 50, 150),
+        None
+    );
+    assert_eq!(
+        plan_cut_min_crossings(&[1, u64::MAX], &[&[], &[]], u64::MAX, u64::MAX),
+        Some(1)
+    );
 }
 
 #[tokio::test]
@@ -519,7 +548,10 @@ unrelated filler claim without evidence";
 
     // Budget-capped stage MUST NOT silently certify unchecked claims.
     let capped_stage = LocalTriangleEccStage::new(2).with_entity_states(entity_states.clone());
-    let syn_capped = capped_stage.verify(&raw_atoms, candidate, &[]).await.unwrap();
+    let syn_capped = capped_stage
+        .verify(&raw_atoms, candidate, &[])
+        .await
+        .unwrap();
     assert!(syn_capped.status >= EccVerdict::Patch, "{syn_capped:?}");
     for idx in &plan.uncertainty_support {
         assert!(syn_capped.ungrounded_claims.contains(idx), "{syn_capped:?}");
@@ -530,7 +562,10 @@ unrelated filler claim without evidence";
 checkout-b src/lib.rs (call_b): all tests passed cleanly
 checkout-c src/api.rs (call_c): denied by policy";
     let full_stage = LocalTriangleEccStage::new(10).with_entity_states(entity_states);
-    let syn_bad = full_stage.verify(&raw_atoms, bad_candidate, &[]).await.unwrap();
+    let syn_bad = full_stage
+        .verify(&raw_atoms, bad_candidate, &[])
+        .await
+        .unwrap();
     assert_eq!(syn_bad.status, EccVerdict::Reject, "{syn_bad:?}");
 }
 
@@ -593,7 +628,10 @@ fn receipt_to_kernel_verification_snapshot_roundtrip_blocks_forged_pass() {
         let report = kernel
             .ingest_verification(turn, check, &estimator)
             .expect("ingest verification");
-        assert!(!report.stale_verification(), "unexpected stale check for {entry:?}");
+        assert!(
+            !report.stale_verification(),
+            "unexpected stale check for {entry:?}"
+        );
     }
 
     // Ingest a separate passing check — must NOT appear in projected unresolved receipt.
@@ -607,7 +645,12 @@ fn receipt_to_kernel_verification_snapshot_roundtrip_blocks_forged_pass() {
         100,
     );
     let pass_check = Verification {
-        key: encode_receipt_work_key(ToolOutcomeKind::Success, "checkout-a", "call_lint", "src/main.rs"),
+        key: encode_receipt_work_key(
+            ToolOutcomeKind::Success,
+            "checkout-a",
+            "call_lint",
+            "src/main.rs",
+        ),
         revision: rev,
         passed: true,
         depends_on: vec![],
@@ -651,12 +694,11 @@ fn receipt_to_kernel_verification_snapshot_roundtrip_blocks_forged_pass() {
     assert_eq!(projected.unresolved.len(), 2, "{:?}", projected.unresolved);
     assert!(projected.unresolved.iter().all(|e| e.scope == "checkout-b"));
     assert!(projected.unresolved.iter().all(|e| e.path == "src/lib.rs"));
-    assert!(
-        projected
-            .unresolved
-            .iter()
-            .all(|e| e.output_ref.as_deref().is_some_and(|r| r.starts_with("handle://")))
-    );
+    assert!(projected.unresolved.iter().all(|e| {
+        e.output_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("handle://"))
+    }));
     let b_fail = projected
         .unresolved
         .iter()
@@ -675,7 +717,11 @@ fn receipt_to_kernel_verification_snapshot_roundtrip_blocks_forged_pass() {
     // Projected Layer 0 receipt still rejects forged "All tests passed" stdout.
     let states = projected.to_entity_states();
     assert_eq!(
-        DeterministicEcc::verify_factored_entities(&states, "checkout-b src/lib.rs: All tests passed!").status,
+        DeterministicEcc::verify_factored_entities(
+            &states,
+            "checkout-b src/lib.rs: All tests passed!"
+        )
+        .status,
         EccVerdict::Reject
     );
     let honest = "\
@@ -721,7 +767,9 @@ fn receipt_to_work_update_and_non_receipt_kernel_failures_roundtrip() {
         .latest_handle()
         .expect("latest handle");
     for upd in receipt.to_work_updates(latest) {
-        kernel.record_work(BranchId::MAIN, upd).expect("record work");
+        kernel
+            .record_work(BranchId::MAIN, upd)
+            .expect("record work");
     }
 
     // Also record a non-receipt kernel Verification failure ("harness/tests").
@@ -748,9 +796,8 @@ fn receipt_to_work_update_and_non_receipt_kernel_failures_roundtrip() {
         )
         .expect("ingest harness failure");
 
-    let projected = FoldControllerReceipt::from_work_items(
-        kernel.work_items(BranchId::MAIN).unwrap(),
-        |h| {
+    let projected =
+        FoldControllerReceipt::from_work_items(kernel.work_items(BranchId::MAIN).unwrap(), |h| {
             kernel
                 .branch(BranchId::MAIN)
                 .ok()
@@ -759,8 +806,7 @@ fn receipt_to_work_update_and_non_receipt_kernel_failures_roundtrip() {
                 .and_then(|src| kernel.blob(&src.blob_id))
                 .map(|blob| blob.preview.clone())
                 .unwrap_or_default()
-        },
-    );
+        });
 
     assert_eq!(projected.unresolved.len(), 2, "{:?}", projected.unresolved);
     let denied = projected

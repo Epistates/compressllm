@@ -321,7 +321,30 @@ fn push_subtoken(out: &mut Vec<String>, buf: &mut String) {
 fn is_align_stopword(token: &str) -> bool {
     matches!(
         token,
-        "the" | "and" | "for" | "with" | "from" | "that" | "this" | "into" | "onto" | "was" | "are" | "has" | "had" | "have" | "in" | "on" | "at" | "to" | "of" | "by" | "is" | "as" | "an" | "or"
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "into"
+            | "onto"
+            | "was"
+            | "are"
+            | "has"
+            | "had"
+            | "have"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "by"
+            | "is"
+            | "as"
+            | "an"
+            | "or"
     )
 }
 

@@ -271,7 +271,8 @@ impl CompactedPiece {
             a
         }
         let base_num = 10_000u128 * 10_000u128;
-        let base_den = u128::from(Self::PER_GEN_FIDELITY_BPS) * u128::from(Self::PER_GEN_FIDELITY_BPS);
+        let base_den =
+            u128::from(Self::PER_GEN_FIDELITY_BPS) * u128::from(Self::PER_GEN_FIDELITY_BPS);
         let g = gcd(base_num, base_den);
         let step_num = base_num / g;
         let step_den = base_den / g;

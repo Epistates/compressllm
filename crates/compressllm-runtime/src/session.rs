@@ -2218,8 +2218,7 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
                             fused.iter().map(|m| m.turn_seq).collect();
                         let mut novel = Vec::new();
                         for list in &hop2_lists {
-                            if let Some(m) =
-                                list.iter().find(|m| !seen_turns.contains(&m.turn_seq))
+                            if let Some(m) = list.iter().find(|m| !seen_turns.contains(&m.turn_seq))
                             {
                                 seen_turns.insert(m.turn_seq);
                                 novel.push(m.clone());
@@ -2525,7 +2524,9 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
             let missing_blobs: Vec<BlobId> = new_blob_ids
                 .iter()
                 .copied()
-                .filter(|id| !redacted.contains(id) && k.blob(id).is_some_and(|b| b.payload_evicted))
+                .filter(|id| {
+                    !redacted.contains(id) && k.blob(id).is_some_and(|b| b.payload_evicted)
+                })
                 .collect();
             (
                 k.config().tenant.clone(),
@@ -2715,7 +2716,11 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
         };
 
         let atoms = match blob_filter {
-            Some(blob_id) => self.store.list_blob_atoms(&tenant, branch_id, blob_id).await?,
+            Some(blob_id) => {
+                self.store
+                    .list_blob_atoms(&tenant, branch_id, blob_id)
+                    .await?
+            }
             None => {
                 self.store
                     .list_branch_atoms_for_map(&tenant, branch_id, max_atoms.saturating_add(1))
@@ -2725,7 +2730,11 @@ impl<S: BlobStore + RefStore + FtsIndex + 'static> ContextSession<S> {
 
         let mut result = CtxMapResult::default();
         for atom in atoms {
-            if result.scanned_atoms.saturating_add(result.blocked_by_sensitivity) >= max_atoms {
+            if result
+                .scanned_atoms
+                .saturating_add(result.blocked_by_sensitivity)
+                >= max_atoms
+            {
                 result.truncated = true;
                 break;
             }

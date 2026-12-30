@@ -420,16 +420,8 @@ mod tests {
         assert!(stats.output_edges <= cfg.max_edges);
         assert!(stats.output_edges < stats.input_edges);
         // The unique cut edge into component B must survive.
-        assert!(
-            sparse
-                .iter()
-                .any(|(t, e)| *t == 20 && e == "bridge_key")
-        );
-        assert!(
-            sparse
-                .iter()
-                .any(|(t, e)| *t == 30 && e == "bridge_key")
-        );
+        assert!(sparse.iter().any(|(t, e)| *t == 20 && e == "bridge_key"));
+        assert!(sparse.iter().any(|(t, e)| *t == 30 && e == "bridge_key"));
     }
 
     #[test]

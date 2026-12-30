@@ -499,9 +499,9 @@ impl DeterministicEcc {
                     )
                 } else {
                     let matches_outcome = match state.outcome {
-                        EntityOutcomeKind::Failed => check_clauses
-                            .iter()
-                            .any(|c| claims::mentions_failure(c)),
+                        EntityOutcomeKind::Failed => {
+                            check_clauses.iter().any(|c| claims::mentions_failure(c))
+                        }
                         EntityOutcomeKind::Denied => {
                             check_clauses.iter().any(|c| mentions_denial(c))
                         }
