@@ -16,7 +16,7 @@ The command runs the folding tests and prints JSON. [The evaluator](challenges/p
 
 ## Compare an edit with AptLLM
 
-Use Git, Node.js 24+ and the [verified AptLLM CLI 0.6.1](https://github.com/aptllm/aptllm-cli/tree/v0.6.1#install). Review the manifest and both solutions before running them in an isolated checkout without credentials. The CLI runs project code with your permissions.
+Use Git, Node.js 24+ and the [verified AptLLM CLI 0.14.1](https://github.com/aptllm/aptllm-cli/tree/v0.14.1#install). Review the manifest and both solutions before running them in an isolated checkout without credentials. The CLI runs project code with your permissions.
 
 ```sh
 aptllm scan .
@@ -27,6 +27,8 @@ aptllm --challenge pins baseline
 aptllm --challenge pins compare --base HEAD --dry-run
 aptllm --challenge pins compare --base HEAD --repeat 3 --progress
 ```
+
+For `pins`, the evaluator needs only a shell and Rust. The other four evaluators use a temporary Cargo workspace. See the [staged build checks](challenges/README.md#check-the-staged-build) for Python and dependency setup. A successful comparison can still be a tie. Check the outcome of every pair and the secondary metrics before proposing a change.
 
 | Challenge | Editable production file | What to improve |
 | --- | --- | --- |
