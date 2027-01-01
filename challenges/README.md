@@ -32,17 +32,32 @@ python3 -I -B scripts/retention.py
 
 For a faster run without reference methods, `python3 -I -B scripts/retention.py --aptllm` builds and tests the local writer and emits the two recall percentages. This flag selects the adapter output format. It requires no CLI or manifest. Use separate Cargo target directories for different checkouts.
 
+## Check the staged build
+
+For a quick start with Rust alone, [try pins](../CONTRIBUTING.md#compare-an-edit-with-aptllm). For coding, continuity and recovery, install Python 3.11 or newer and run `cargo fetch --locked` once. For E2, follow the Python 3.13 setup above.
+
+A valid fingerprint tells you which files were selected. Run a baseline to check that those files can actually build and score. After reviewing the code, use an isolated checkout without credentials.
+
+```sh
+python3 -I -B challenges/test_stage.py
+aptllm check --all
+aptllm --challenge coding baseline
+```
+
+After E2 setup, `aptllm baseline --all` exercises all five tasks. This can take several minutes. The [staging helper](stage.py) builds a temporary copy with the original lockfile, source, integration tests and scoring programs. It omits unrelated Cargo example targets and the optional AST test target in the compactors crate from the temporary manifests. Run the full workspace tests above to cover the other targets. Adding a module or a new Cargo target requires reviewing the fixed inputs. Run the checks above before sharing a result.
+
 ## Compare an identifier edit with AptLLM
 
-Use Git, Node.js 24+ and the [checksum-verified AptLLM CLI v0.6.1](https://github.com/aptllm/aptllm-cli/tree/v0.6.1#install). Keep the Python environment active. Review the [manifest](e2/aptllm.json) and both solutions. Run trusted revisions in an isolated environment without credentials. The CLI stages files in a temporary directory and executes code with your permissions.
+Use Git, Node.js 24+ and the [checksum-verified AptLLM CLI v0.14.1](https://github.com/aptllm/aptllm-cli/tree/v0.14.1#install). Keep the Python environment active. Review the [manifest](e2/aptllm.json) and both solutions. Run trusted revisions in an isolated environment without credentials. The CLI stages files in a temporary directory and executes code with your permissions.
 
 ```sh
 aptllm --challenge e2 check
+aptllm --challenge e2 baseline
 aptllm --challenge e2 compare --base HEAD --dry-run
 aptllm --challenge e2 compare --base HEAD --repeat 3 --progress
 ```
 
-The [native comparison](https://github.com/aptllm/aptllm-cli/tree/v0.6.1#compare-an-edit-without-a-checkout) reads the base file directly from Git and snapshots the working file and evaluator. The command above runs three pairs, alternating which version goes first. It records the base commit, both file hashes, fingerprint, raw scores and gains in percentage points. Use `--base origin/main` with a current local ref for a committed change. Matching solution hashes mean the two runs tested identical code. AptLLM leaves Git refs, the index and the working tree alone. Check `changedInputs` for differences in the fixed inputs between the working tree and base.
+The [native comparison](https://github.com/aptllm/aptllm-cli/tree/v0.14.1#compare-an-edit-without-a-checkout) reads the base file directly from Git and snapshots the working file and evaluator. The command above runs three pairs, alternating which version goes first. It records the base commit, both file hashes, fingerprint, raw scores and gains in percentage points. Use `--base origin/main` with a current local ref for a committed change. Matching solution hashes mean the two runs tested identical code. AptLLM leaves Git refs, the index and the working tree alone. Check `changedInputs` for differences in the fixed inputs between the working tree and base.
 
 To replay the [identifier ranking experiment](../docs/public-benchmarks.md#identifier-ranking), run `aptllm --challenge e2 compare --base 7e64c61 --repeat 3 --progress` from this revision with the base commit in local Git history. The base predates the challenge, so AptLLM reports the new manifest and revised adapter in `changedInputs`. Progress goes to stderr and the paired JSON goes to stdout.
 
